@@ -129,6 +129,7 @@ hyper = { version = "1.8.1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.19", features = ["server"] }
 vmm-sys-util = { workspace = true }
 tempfile = "3"
+proptest = { workspace = true }
 tar = "0.4.46"
 regex = "1.7.0"
 toml = "1.1.2"
@@ -151,6 +152,8 @@ harness = false
 required-features = ["backend-s3"]
 
 [features]
+# Exposes parser entry points for the cargo-fuzz targets in `fuzz/`.
+fuzzing = []
 backend-localdisk = []
 backend-localdisk-gpt = ["gpt", "backend-localdisk"]
 backend-localfs = []

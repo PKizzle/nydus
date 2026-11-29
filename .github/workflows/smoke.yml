@@ -127,16 +127,13 @@ jobs:
           containerd-nydus
 
   nydusd-build-macos:
-    runs-on: ${{ matrix.runner }}
+    # Both targets build on the Intel runner, arm64 cross-compiled: hosted macOS arm64 runners
+    # are capacity-limited, and a job that no runner picks up is cancelled after ~15 minutes.
+    runs-on: macos-15-intel
     timeout-minutes: 60
     strategy:
       matrix:
-        include:
-          # Native runner per arch: macos-15 is arm64-only.
-          - arch: amd64
-            runner: macos-15-intel
-          - arch: arm64
-            runner: macos-15
+        arch: [amd64, arm64]
     steps:
     - uses: actions/checkout@v6
     - name: Cache cargo
@@ -147,7 +144,7 @@ jobs:
         save-if: ${{ github.ref == 'refs/heads/production' }}
     - uses: dsherret/rust-toolchain-file@v1
     - name: Install protoc
-      run: bash misc/install-protoc.sh ${{matrix.arch}} osx
+      run: bash misc/install-protoc.sh
     - name: build
       run: |
         if [[ "${{matrix.arch}}" == "amd64" ]]; then
@@ -283,6 +280,16 @@ jobs:
       run: |
         export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
         bash misc/sudo-env.sh PATH RUSTUP_HOME 'CARGO_*' -- make ut-nextest RUSTUP="$(command -v rustup)"
+    # The vendored fuse-backend-rs is not a workspace member, so `make ut-nextest` skips its tests.
+    # Root, because one of them mounts a FUSE session.
+    - name: Unit Test (vendored fuse-backend-rs)
+      run: |
+        export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+        for features in fusedev fusedev,async-io; do
+          bash misc/sudo-env.sh PATH RUSTUP_HOME 'CARGO_*' -- cargo test \
+            --manifest-path third_party/fuse-backend-rs/Cargo.toml \
+            --target-dir target/fuse-backend-rs --lib --no-default-features --features "$features"
+        done
 
   nydus-unit-test-coverage:
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
@@ -858,10 +865,18 @@ jobs:
       run: |
         sudo NYDUS_IMAGE=$PWD/target/release/nydus-image NYDUSD=$PWD/target/release/nydusd \
           bash misc/fusedev/disk-pressure.sh
+    # File handles reopen after the kernel evicts their dentries (FUSE EXPORT_SUPPORT).
+    - name: File handles after dentry eviction
+      if: ${{ !cancelled() }}
+      run: |
+        sudo NYDUS_IMAGE=$PWD/target/release/nydus-image NYDUSD=$PWD/target/release/nydusd \
+          bash misc/fusedev/file-handles.sh
     - name: Dump nydusd log
       if: failure()
       run: |
         sudo cat /var/tmp/fusedev-disk-pressure/nydusd.log || true
+        sudo cat /var/tmp/fusedev-file-handles/nydusd.log || true
+        sudo cat /var/tmp/fusedev-file-handles/nydusd-api.log || true
 
   takeover-test:
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
