@@ -508,6 +508,7 @@ mod tests {
     /// only then: before FUSE init (the root mount), and on a daemon without export support.
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support openat with O_PATH")]
     fn generationless_mounts_are_refused_under_export_support() {
         let dir = tempfile::TempDir::new().unwrap();
         let svc = |fs_type, init| {
