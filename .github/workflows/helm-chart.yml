@@ -25,6 +25,14 @@ jobs:
       - name: Lint and render
         run: misc/helm/chart-test.sh
       - name: hostSystemd installer against systemd
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          IMAGE="ghcr.io/pkizzle/nydus:v$(yq .appVersion deploy/helm/nydus-snapshotter/Chart.yaml)" \
-            misc/helm/host-systemd-test.sh
+          IMAGE="ghcr.io/pkizzle/nydus:v$(yq .appVersion deploy/helm/nydus-snapshotter/Chart.yaml)"
+          # A release PR bumps appVersion before its image is built; the installer is what this
+          # tests, so take the latest release's image then.
+          if ! docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+            IMAGE="ghcr.io/pkizzle/nydus:$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
+            echo "::notice::appVersion image not published yet; testing with $IMAGE"
+          fi
+          IMAGE="$IMAGE" misc/helm/host-systemd-test.sh
