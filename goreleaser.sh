@@ -8,9 +8,13 @@ fi
 
 cat <<EOF > .goreleaser.yml
 version: 2
+# release.yml publishes the release before this runs: goreleaser only adds its assets, so it
+# must leave the draft flag, title and notes alone.
 release:
-  draft: true
+  draft: false
   replace_existing_draft: true
+  mode: keep-existing
+  name_template: "Nydus Image Service {{ .Tag }}"
 
 before:
   hooks:
