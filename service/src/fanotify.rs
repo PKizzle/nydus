@@ -648,7 +648,9 @@ pub(crate) fn mount_erofs_with(bootstrap: &Path, mountpoint: &Path, options: &st
     })();
     if configured.is_err() {
         // With the new mount API the kernel logs the reason for a refused parameter into the
-        // context fd rather than dmesg; surface it, leaving the returned errno untouched.
+        // context fd rather than dmesg; surface it, leaving the returned errno untouched. INFO,
+        // not WARN: the caller reports the failure itself, and the inode_share self-test refuses
+        // a mount on purpose at every start.
         let mut buf = [0u8; 512];
         loop {
             // SAFETY: `buf` is writable for `buf.len()` bytes and `fs` is the live fs-context fd.
@@ -656,7 +658,7 @@ pub(crate) fn mount_erofs_with(bootstrap: &Path, mountpoint: &Path, options: &st
             if n <= 0 {
                 break;
             }
-            warn!(
+            info!(
                 "fanotify: EROFS mount of {}: {}",
                 mountpoint.display(),
                 String::from_utf8_lossy(&buf[..n as usize]).trim_end()
@@ -3310,10 +3312,17 @@ mod tests {
             "a refused bootstrap re-linked the device files"
         );
 
-        open(BLOB.as_bytes().try_into().unwrap())
-            .0
-            .expect("the bootstrap's own layer is accepted");
-        assert!(work.path().join("blob_0").exists());
+        // Accepting goes on to reopen the blob caches through a private fanotify group, which
+        // needs CAP_SYS_ADMIN; the refusal above is decided before that.
+        match open(BLOB.as_bytes().try_into().unwrap()).0 {
+            Err(e) if nydus_utils::source_errno(&e) == Some(libc::EPERM) => {
+                eprintln!("skipping the accepted half without CAP_SYS_ADMIN: {e}")
+            }
+            accepted => {
+                accepted.expect("the bootstrap's own layer is accepted");
+                assert!(work.path().join("blob_0").exists());
+            }
+        }
     }
 
     #[test]
