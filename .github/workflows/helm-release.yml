@@ -1,14 +1,12 @@
 name: Release Helm Chart
 
 # Packages the nydus-snapshotter Helm chart, pushes it to the GHCR OCI registry, attaches the
-# archive to the GitHub Release, and publishes a classic Helm repository via GitHub Pages. Runs
-# after a GitHub Release is published (the existing release.yml creates the release on tag push),
-# or manually against an existing tag.
+# archive to the GitHub Release, and publishes a classic Helm repository via GitHub Pages.
+# docker.yml dispatches it on the tag once the image is pushed; it can also be run manually
+# against an existing tag.
 
 on:
   workflow_dispatch:
-  release:
-    types: [published]
 
 permissions:
   contents: write
@@ -93,7 +91,7 @@ jobs:
           helm push "${CHART_NAME}-${VERSION}.tgz" "oci://${REGISTRY}/${OWNER}/nydus/helm"
 
       - name: Attach chart to GitHub Release
-        if: github.event_name == 'release'
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ github.ref_name }}
