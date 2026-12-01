@@ -300,8 +300,6 @@ jobs:
       contents: write
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
     timeout-minutes: 60
-    outputs:
-      hashes: ${{ steps.hash.outputs.hashes }}
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -352,22 +350,45 @@ jobs:
             checksum_file=$(echo "$ARTIFACTS" | jq -r '.[] | select (.type=="Checksum") | .path')
             hashes=$(cat $checksum_file | base64 -w0)
           fi
-          echo "hashes=$hashes" >> $GITHUB_OUTPUT
+          echo "$hashes" | base64 -d > "hashes-${{ matrix.arch }}.txt"
+      # A matrix job's outputs come from one leg only, so each arch hands its subjects over as a
+      # file and provenance-subjects joins them.
+      - name: Upload subject
+        uses: actions/upload-artifact@v6
+        with:
+          name: goreleaser-hashes-${{ matrix.arch }}
+          path: hashes-${{ matrix.arch }}.txt
 
       - name: Set tag output
         id: tag
         run: echo "tag_name=${GITHUB_REF#refs/*/}" >> "$GITHUB_OUTPUT"
 
-  provenance:
+  provenance-subjects:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     needs: [goreleaser]
+    runs-on: ubuntu-latest
+    outputs:
+      hashes: ${{ steps.hash.outputs.hashes }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: goreleaser-hashes-*
+          merge-multiple: true
+      - name: Join the subjects of all arches
+        id: hash
+        run: echo "hashes=$(cat hashes-*.txt | base64 -w0)" >> "$GITHUB_OUTPUT"
+
+  provenance:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: [provenance-subjects]
     permissions:
       actions: read # To read the workflow path.
       id-token: write # To sign the provenance.
       contents: write # To add assets to a release.
     uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
     with:
-      base64-subjects: "${{ needs.goreleaser.outputs.hashes }}"
-      upload-assets: true # upload to a new release
+      base64-subjects: "${{ needs.provenance-subjects.outputs.hashes }}"
+      upload-assets: true
       upload-tag-name: "${{ github.ref_name }}"
-      draft-release: true
+      # create-release has published the release already; a draft flag would unpublish it.
+      draft-release: false
