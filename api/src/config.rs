@@ -11,6 +11,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -851,6 +852,14 @@ impl CacheConfigV2 {
             _ => return false,
         }
 
+        if self
+            .file_cache
+            .as_ref()
+            .is_some_and(|c| c.pending_fill_timeout().is_err())
+        {
+            return false;
+        }
+
         if self.prefetch.enable {
             if self.prefetch.batch_size > 0x10000000 {
                 return false;
@@ -929,12 +938,35 @@ pub struct FileCacheConfig {
     /// cache's own digest before use. Empty turns borrowing off.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub borrow_from: Vec<String>,
+    /// Seconds a read waits for other readers' fills of the chunks it needs before it fails,
+    /// one deadline per run of adjacent chunks the read covers, so a read spanning several runs
+    /// can wait that long for each; 1 to [MAX_PENDING_FILL_TIMEOUT_SECS], unset is 120. A longer
+    /// wait lets a slow link finish a large fill instead of failing its other readers, but on the
+    /// fanotify path such a reader stays blocked in the kernel that long when the backend stalls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_fill_timeout_secs: Option<u64>,
 }
+
+/// The longest `pending_fill_timeout_secs` accepted: an hour.
+pub const MAX_PENDING_FILL_TIMEOUT_SECS: u64 = 3600;
 
 impl FileCacheConfig {
     /// Get the working directory.
     pub fn get_work_dir(&self) -> ConfigResult<&str> {
         ensure_work_dir(&self.work_dir, "cache.filecache.work_dir")
+    }
+
+    /// The configured wait for other readers' fills, `None` for the default.
+    pub fn pending_fill_timeout(&self) -> ConfigResult<Option<Duration>> {
+        match self.pending_fill_timeout_secs {
+            None => Ok(None),
+            Some(secs @ 1..=MAX_PENDING_FILL_TIMEOUT_SECS) => Ok(Some(Duration::from_secs(secs))),
+            Some(secs) => Err(ConfigError::InvalidValue {
+                field: "cache.filecache.pending_fill_timeout_secs",
+                value: secs.to_string(),
+                reason: format!("expected 1 to {MAX_PENDING_FILL_TIMEOUT_SECS} seconds"),
+            }),
+        }
     }
 }
 
@@ -2034,6 +2066,38 @@ mod tests {
             serde_json::from_str("{\"work_dir\":\"/proc/mounts\",\"disable_indexed_map\":true}")
                 .unwrap();
         assert!(config.get_work_dir().is_err());
+    }
+
+    #[test]
+    fn test_pending_fill_timeout() {
+        let config: FileCacheConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.pending_fill_timeout().unwrap(), None);
+        assert!(
+            !serde_json::to_string(&config)
+                .unwrap()
+                .contains("pending_fill")
+        );
+
+        let config: FileCacheConfig =
+            serde_json::from_str("{\"pending_fill_timeout_secs\":600}").unwrap();
+        assert_eq!(
+            config.pending_fill_timeout().unwrap(),
+            Some(Duration::from_secs(600))
+        );
+
+        let cache = |secs: u64| CacheConfigV2 {
+            cache_type: "filecache".to_string(),
+            file_cache: Some(FileCacheConfig {
+                work_dir: "/tmp".to_string(),
+                pending_fill_timeout_secs: Some(secs),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(cache(1).validate());
+        assert!(cache(MAX_PENDING_FILL_TIMEOUT_SECS).validate());
+        assert!(!cache(0).validate());
+        assert!(!cache(MAX_PENDING_FILL_TIMEOUT_SECS + 1).validate());
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use nydus_api::{CacheConfigV2, MetadataSource};
 use nydus_utils::crypt;
@@ -21,7 +22,7 @@ use crate::cache::state::{
     BlobStateMap, ChunkMap, DigestedChunkMap, IndexedChunkMap, NoopChunkMap,
 };
 use crate::cache::worker::{AsyncPrefetchConfig, AsyncWorkerMgr};
-use crate::cache::{BlobCache, BlobCacheMgr};
+use crate::cache::{BlobCache, BlobCacheMgr, SINGLE_INFLIGHT_WAIT_TIMEOUT};
 use crate::device::{BlobFeatures, BlobInfo};
 use crate::utils::get_path_from_file;
 use crate::{StorageError, StorageResult};
@@ -51,6 +52,7 @@ pub struct FileCacheMgr {
     user_io_batch_size: u32,
     metadata_source: MetadataSource,
     borrow_from: Vec<String>,
+    fill_wait: Duration,
 }
 
 impl FileCacheMgr {
@@ -68,6 +70,10 @@ impl FileCacheMgr {
         let work_dir = blob_cfg
             .get_work_dir()
             .map_err(|e| StorageError::InvalidArgument(e.to_string()))?;
+        let fill_wait = blob_cfg
+            .pending_fill_timeout()
+            .map_err(|e| StorageError::InvalidArgument(e.to_string()))?
+            .unwrap_or(Duration::from_millis(SINGLE_INFLIGHT_WAIT_TIMEOUT));
         let metrics = BlobcacheMetrics::new(id, work_dir);
         let prefetch_config: Arc<AsyncPrefetchConfig> = Arc::new((&config.prefetch).into());
         let worker_mgr = AsyncWorkerMgr::new(metrics.clone(), prefetch_config.clone())
@@ -91,6 +97,7 @@ impl FileCacheMgr {
             user_io_batch_size,
             metadata_source,
             borrow_from: blob_cfg.borrow_from.clone(),
+            fill_wait,
         })
     }
 
@@ -267,8 +274,9 @@ impl FileCacheEntry {
                 .read(true)
                 .open(blob_file_path)
                 .map_err(|e| StorageError::cache_io("open the blob cache file", e))?;
-            let chunk_map =
-                Arc::new(BlobStateMap::from(NoopChunkMap::new(true))) as Arc<dyn ChunkMap>;
+            let chunk_map = Arc::new(
+                BlobStateMap::from(NoopChunkMap::new(true)).with_wait_limit(mgr.fill_wait),
+            ) as Arc<dyn ChunkMap>;
             (file, None, chunk_map, true, true, false, None)
         } else {
             let suffix = if mgr.cache_raw_data {
@@ -487,6 +495,7 @@ impl FileCacheEntry {
             own_ctime: AtomicU64::new(0),
             user_io_batch_size: mgr.user_io_batch_size,
             prefetch_config,
+            fill_wait: mgr.fill_wait,
         })
     }
 
@@ -536,13 +545,16 @@ impl FileCacheEntry {
             || blob_info.has_feature(BlobFeatures::_V5_NO_EXT_BLOB_TABLE)
         {
             direct_chunkmap = false;
-            Arc::new(BlobStateMap::from(DigestedChunkMap::new()))
+            Arc::new(BlobStateMap::from(DigestedChunkMap::new()).with_wait_limit(mgr.fill_wait))
         } else {
-            Arc::new(BlobStateMap::from(IndexedChunkMap::new(
-                &format!("{}{}", blob_file, BLOB_DATA_FILE_SUFFIX),
-                blob_info.chunk_count(),
-                true,
-            )?))
+            Arc::new(
+                BlobStateMap::from(IndexedChunkMap::new(
+                    &format!("{}{}", blob_file, BLOB_DATA_FILE_SUFFIX),
+                    blob_info.chunk_count(),
+                    true,
+                )?)
+                .with_wait_limit(mgr.fill_wait),
+            )
         };
 
         Ok((chunk_map, direct_chunkmap))
@@ -1085,6 +1097,81 @@ mod tests {
         // Once the last reference goes, it becomes collectable again.
         drop(cache);
         assert!(mgr.gc(None), "the manager should be collectable once idle");
+    }
+
+    /// `pending_fill_timeout_secs` bounds a reader's wait on another reader's fill, in the chunk
+    /// map and in the entry's own request deadline; an out-of-range value fails the manager.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
+    fn configured_pending_fill_timeout_is_honoured() {
+        use crate::cache::state::PendingOwner;
+        use crate::device::BlobFeatures;
+        use crate::test::{MockBackend, MockChunkInfo};
+        use nydus_api::CacheConfigV2;
+        use nydus_utils::metrics::BackendMetrics;
+        use std::time::Instant;
+        use tempfile::TempDir;
+
+        let tmp_dir = TempDir::new().unwrap();
+        let config = |secs| CacheConfigV2 {
+            cache_type: "filecache".to_string(),
+            file_cache: Some(nydus_api::FileCacheConfig {
+                work_dir: tmp_dir.path().to_str().unwrap().to_owned(),
+                pending_fill_timeout_secs: secs,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mgr = |secs| {
+            let backend = Arc::new(MockBackend {
+                metrics: BackendMetrics::new("fill-timeout-test", "mock"),
+            });
+            FileCacheMgr::new(
+                &config(secs),
+                backend,
+                "fill-timeout-test",
+                0,
+                MetadataSource::default(),
+            )
+        };
+        assert!(mgr(Some(0)).is_err());
+        assert_eq!(
+            mgr(None).unwrap().fill_wait,
+            Duration::from_millis(SINGLE_INFLIGHT_WAIT_TIMEOUT)
+        );
+
+        let mgr = mgr(Some(1)).unwrap();
+        mgr.init().unwrap();
+        let blob_info = Arc::new(BlobInfo::new(
+            0,
+            "fill-timeout-blob".to_string(),
+            8192,
+            8192,
+            4096,
+            2,
+            BlobFeatures::empty(),
+        ));
+        let entry = mgr.get_or_create_cache_entry(&blob_info).unwrap();
+        assert_eq!(entry.fill_wait, Duration::from_secs(1));
+
+        let chunk = MockChunkInfo {
+            index: 0,
+            ..Default::default()
+        };
+        let map = entry.get_chunk_map();
+        let (filler, waiter) = (PendingOwner::new(), PendingOwner::new());
+        assert!(!map.check_ready_and_mark_pending(&chunk, filler).unwrap());
+        let started = Instant::now();
+        assert!(matches!(
+            map.check_ready_and_mark_pending(&chunk, waiter),
+            Err(StorageError::Timeout)
+        ));
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(1) && waited < Duration::from_secs(10),
+            "waited {waited:?}"
+        );
+        map.clear_pending(&chunk, filler);
     }
 
     #[test]

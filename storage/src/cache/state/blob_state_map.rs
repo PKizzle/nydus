@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use loom::sync::{Condvar, Mutex, WaitTimeoutResult};
 
 use crate::cache::SINGLE_INFLIGHT_WAIT_TIMEOUT;
-use crate::cache::state::{BlobRangeMap, ChunkIndexGetter, ChunkMap, IndexedChunkMap, RangeMap};
+use crate::cache::state::{
+    BlobRangeMap, ChunkIndexGetter, ChunkMap, IndexedChunkMap, PendingOwner, RangeMap,
+};
 use crate::device::BlobChunkInfo;
 use crate::{StorageError, StorageResult};
 
@@ -29,13 +31,15 @@ enum Status {
 struct Slot {
     state: Mutex<Status>,
     condvar: Condvar,
+    owner: PendingOwner,
 }
 
 impl Slot {
-    fn new() -> Self {
+    fn new(owner: PendingOwner) -> Self {
         Slot {
             state: Mutex::new(Status::Inflight),
             condvar: Condvar::new(),
+            owner,
         }
     }
 
@@ -79,14 +83,74 @@ impl Slot {
 pub struct BlobStateMap<C, I> {
     c: C,
     inflight_tracer: Mutex<HashMap<I, Arc<Slot>>>,
-    /// How long a reader waits for another thread's fill, [SINGLE_INFLIGHT_WAIT_TIMEOUT].
+    /// How long a reader waits for another thread's fill, [SINGLE_INFLIGHT_WAIT_TIMEOUT] unless
+    /// set by [Self::with_wait_limit].
     wait_limit: Duration,
 }
 
 impl<C, I> BlobStateMap<C, I> {
+    /// Wait at most `limit` for another thread's fill of the chunks a request needs.
+    pub fn with_wait_limit(mut self, limit: Duration) -> Self {
+        self.wait_limit = limit;
+        self
+    }
+
     /// The deadline of a wait for in-flight fills starting now.
     fn wait_deadline(&self) -> Instant {
         Instant::now() + self.wait_limit
+    }
+}
+
+impl<C, I: Eq + Hash> BlobStateMap<C, I> {
+    /// Remove the marks of `indices` and wake their waiters: every mark for `owner` `None`,
+    /// which only a caller that has just set the entries ready may pass, else only those
+    /// `owner` made.
+    fn clear_slots(&self, indices: impl Iterator<Item = I>, owner: Option<PendingOwner>) {
+        let mut guard = self.inflight_tracer.lock().unwrap();
+        for index in indices {
+            let owned = guard
+                .get(&index)
+                .is_some_and(|s| owner.is_none_or(|owner| s.owner == owner));
+            if owned && let Some(slot) = guard.remove(&index) {
+                slot.done();
+            }
+        }
+    }
+}
+
+impl<C, I> BlobStateMap<C, I>
+where
+    C: RangeMap<I = I>,
+    I: Copy + Eq + Hash + From<u8>,
+{
+    /// Mark the entries of the range that are neither ready nor in flight for `owner`.
+    fn claim_range(
+        &self,
+        start: I,
+        count: I,
+        owner: PendingOwner,
+    ) -> StorageResult<Option<Vec<I>>> {
+        let pending = match self
+            .c
+            .check_range_ready_and_mark_pending(start, count, owner)?
+        {
+            None => return Ok(None),
+            Some(v) if v.is_empty() => return Ok(None),
+            Some(v) => v,
+        };
+
+        let mut res = Vec::with_capacity(pending.len());
+        let mut guard = self.inflight_tracer.lock().unwrap();
+        for index in pending {
+            // Double check to close the window where prior slot was just removed after backend
+            // IO returned.
+            if !guard.contains_key(&index) && !self.c.is_range_ready(index, I::from(1))? {
+                guard.insert(index, Arc::new(Slot::new(owner)));
+                res.push(index);
+            }
+        }
+
+        Ok(Some(res))
     }
 }
 
@@ -118,18 +182,21 @@ where
         Ok(self.inflight_tracer.lock().unwrap().get(&index).is_some())
     }
 
-    fn check_ready_and_mark_pending(&self, chunk: &dyn BlobChunkInfo) -> StorageResult<bool> {
-        self.check_ready_and_mark_pending_until(chunk, self.wait_deadline())
+    fn check_ready_and_mark_pending(
+        &self,
+        chunk: &dyn BlobChunkInfo,
+        owner: PendingOwner,
+    ) -> StorageResult<bool> {
+        self.check_ready_and_mark_pending_until(chunk, self.wait_deadline(), owner)
     }
 
     fn check_ready_and_mark_pending_until(
         &self,
         chunk: &dyn BlobChunkInfo,
         deadline: Instant,
+        owner: PendingOwner,
     ) -> StorageResult<bool> {
-        let mut ready = self.c.is_ready(chunk)?;
-
-        if ready {
+        if self.c.is_ready(chunk)? {
             return Ok(true);
         }
 
@@ -150,32 +217,26 @@ where
             } else {
                 // Check if the chunk is ready in local cache again. It should be READY
                 // since wait_for_inflight must return OK in this branch by one more check.
-                self.check_ready_and_mark_pending_until(chunk, deadline)
+                self.check_ready_and_mark_pending_until(chunk, deadline, owner)
             }
-        } else {
+        } else if self.c.is_ready(chunk)? {
             // Double check to close the window where prior slot was just removed after backend IO
             // returned.
-            if self.c.is_ready(chunk)? {
-                ready = true;
-            } else {
-                guard.insert(index, Arc::new(Slot::new()));
-            }
-            Ok(ready)
+            Ok(true)
+        } else {
+            guard.insert(index, Arc::new(Slot::new(owner)));
+            Ok(false)
         }
     }
 
     fn set_ready_and_clear_pending(&self, chunk: &dyn BlobChunkInfo) -> StorageResult<()> {
         let res = self.c.set_ready_and_clear_pending(chunk);
-        self.clear_pending(chunk);
+        self.clear_slots(std::iter::once(C::get_index(chunk)), None);
         res
     }
 
-    fn clear_pending(&self, chunk: &dyn BlobChunkInfo) {
-        let index = C::get_index(chunk);
-        let mut guard = self.inflight_tracer.lock().unwrap();
-        if let Some(i) = guard.remove(&index) {
-            i.done();
-        }
+    fn clear_pending(&self, chunk: &dyn BlobChunkInfo, owner: PendingOwner) {
+        self.clear_slots(std::iter::once(C::get_index(chunk)), Some(owner))
     }
 
     fn is_persist(&self) -> bool {
@@ -214,6 +275,7 @@ impl RangeMap for BlobStateMap<IndexedChunkMap, u32> {
         index: u32,
         discard: &mut dyn FnMut() -> StorageResult<()>,
     ) -> StorageResult<()> {
+        let owner = PendingOwner::new();
         {
             let mut guard = self.inflight_tracer.lock().unwrap();
             if guard.contains_key(&index) {
@@ -221,10 +283,10 @@ impl RangeMap for BlobStateMap<IndexedChunkMap, u32> {
                 // there is nothing cached to revoke.
                 return Ok(());
             }
-            guard.insert(index, Arc::new(Slot::new()));
+            guard.insert(index, Arc::new(Slot::new(owner)));
         }
         let result = self.c.clear_ready(index).and_then(|()| discard());
-        self.clear_range_pending(index, 1);
+        self.clear_range_pending(index, 1, owner);
         result
     }
 
@@ -268,32 +330,9 @@ impl RangeMap for BlobStateMap<IndexedChunkMap, u32> {
         &self,
         start: Self::I,
         count: Self::I,
+        owner: PendingOwner,
     ) -> StorageResult<Option<Vec<Self::I>>> {
-        let pending = match self.c.check_range_ready_and_mark_pending(start, count) {
-            Err(e) => return Err(e),
-            Ok(None) => return Ok(None),
-            Ok(Some(v)) => {
-                if v.is_empty() {
-                    return Ok(None);
-                }
-                v
-            }
-        };
-
-        let mut res = Vec::with_capacity(pending.len());
-        let mut guard = self.inflight_tracer.lock().unwrap();
-        for index in pending.iter() {
-            if guard.get(index).is_none() {
-                // Double check to close the window where prior slot was just removed after backend
-                // IO returned.
-                if !self.c.is_range_ready(*index, 1)? {
-                    guard.insert(*index, Arc::new(Slot::new()));
-                    res.push(*index);
-                }
-            }
-        }
-
-        Ok(Some(res))
+        self.claim_range(start, count, owner)
     }
 
     fn set_range_ready_and_clear_pending(
@@ -302,20 +341,14 @@ impl RangeMap for BlobStateMap<IndexedChunkMap, u32> {
         count: Self::I,
     ) -> StorageResult<()> {
         let res = self.c.set_range_ready_and_clear_pending(start, count);
-        self.clear_range_pending(start, count);
+        let count = std::cmp::min(count, u32::MAX - start);
+        self.clear_slots(start..start + count, None);
         res
     }
 
-    fn clear_range_pending(&self, start: Self::I, count: Self::I) {
+    fn clear_range_pending(&self, start: Self::I, count: Self::I, owner: PendingOwner) {
         let count = std::cmp::min(count, u32::MAX - start);
-        let end = start + count;
-        let mut guard = self.inflight_tracer.lock().unwrap();
-
-        for index in start..end {
-            if let Some(i) = guard.remove(&index) {
-                i.done();
-            }
-        }
+        self.clear_slots(start..start + count, Some(owner))
     }
 
     fn wait_for_range_ready(&self, start: Self::I, count: Self::I) -> StorageResult<bool> {
@@ -372,32 +405,9 @@ impl RangeMap for BlobStateMap<BlobRangeMap, u64> {
         &self,
         start: Self::I,
         count: Self::I,
+        owner: PendingOwner,
     ) -> StorageResult<Option<Vec<Self::I>>> {
-        let pending = match self.c.check_range_ready_and_mark_pending(start, count) {
-            Err(e) => return Err(e),
-            Ok(None) => return Ok(None),
-            Ok(Some(v)) => {
-                if v.is_empty() {
-                    return Ok(None);
-                }
-                v
-            }
-        };
-
-        let mut res = Vec::with_capacity(pending.len());
-        let mut guard = self.inflight_tracer.lock().unwrap();
-        for index in pending.iter() {
-            if guard.get(index).is_none() {
-                // Double check to close the window where prior slot was just removed after backend
-                // IO returned.
-                if !self.c.is_range_ready(*index, 1)? {
-                    guard.insert(*index, Arc::new(Slot::new()));
-                    res.push(*index);
-                }
-            }
-        }
-
-        Ok(Some(res))
+        self.claim_range(start, count, owner)
     }
 
     fn set_range_ready_and_clear_pending(
@@ -406,26 +416,12 @@ impl RangeMap for BlobStateMap<BlobRangeMap, u64> {
         count: Self::I,
     ) -> StorageResult<()> {
         let res = self.c.set_range_ready_and_clear_pending(start, count);
-        self.clear_range_pending(start, count);
+        self.clear_range_slots(start, count, None);
         res
     }
 
-    fn clear_range_pending(&self, start: Self::I, count: Self::I) {
-        let (start_index, end_index) = match self.c.get_range(start, count) {
-            Ok(v) => v,
-            Err(_) => {
-                debug_assert!(false);
-                return;
-            }
-        };
-
-        let mut guard = self.inflight_tracer.lock().unwrap();
-        for index in start_index..end_index {
-            let idx = (index as u64) << self.c.shift;
-            if let Some(i) = guard.remove(&idx) {
-                i.done();
-            }
-        }
+    fn clear_range_pending(&self, start: Self::I, count: Self::I, owner: PendingOwner) {
+        self.clear_range_slots(start, count, Some(owner))
     }
 
     fn wait_for_range_ready(&self, start: Self::I, count: Self::I) -> StorageResult<bool> {
@@ -468,6 +464,23 @@ impl RangeMap for BlobStateMap<BlobRangeMap, u64> {
 }
 
 impl BlobStateMap<BlobRangeMap, u64> {
+    /// [Self::clear_slots] for the entries covering the byte range.
+    fn clear_range_slots(&self, start: u64, count: u64, owner: Option<PendingOwner>) {
+        let (start_index, end_index) = match self.c.get_range(start, count) {
+            Ok(v) => v,
+            Err(_) => {
+                debug_assert!(false);
+                return;
+            }
+        };
+
+        let shift = self.c.shift;
+        self.clear_slots(
+            (start_index..end_index).map(|index| (index as u64) << shift),
+            owner,
+        )
+    }
+
     /// Create a new instance of `BlobStateMap` from a `BlobRangeMap` object.
     pub fn from_range_map(map: BlobRangeMap) -> Self {
         Self {
@@ -480,6 +493,9 @@ impl BlobStateMap<BlobRangeMap, u64> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// The owner of every mark these tests make and clear.
+    const ME: PendingOwner = PendingOwner(u64::MAX);
+
     use std::sync::Arc;
     use std::thread;
     use std::time::Instant;
@@ -632,7 +648,7 @@ pub(crate) mod tests {
             let chunk = Chunk::new(idx);
 
             let has_ready = indexed_chunk_map3
-                .check_ready_and_mark_pending(chunk.as_ref())
+                .check_ready_and_mark_pending(chunk.as_ref(), ME)
                 .unwrap();
             if idx % skip_index == 0 {
                 if has_ready {
@@ -653,7 +669,7 @@ pub(crate) mod tests {
         for idx in 0..chunk_count {
             assert!(
                 chunk_map
-                    .check_ready_and_mark_pending(chunks[idx as usize].as_ref())
+                    .check_ready_and_mark_pending(chunks[idx as usize].as_ref(), ME)
                     .unwrap(),
             );
         }
@@ -720,18 +736,18 @@ pub(crate) mod tests {
             IndexedChunkMap::new(tmp_file.as_path().to_str().unwrap(), 10, true).unwrap(),
         )));
         index_map
-            .check_ready_and_mark_pending(chunk_1.as_ref())
+            .check_ready_and_mark_pending(chunk_1.as_ref(), ME)
             .unwrap();
         assert_eq!(index_map.inflight_tracer.lock().unwrap().len(), 1);
         index_map
-            .check_ready_and_mark_pending(chunk_2.as_ref())
+            .check_ready_and_mark_pending(chunk_2.as_ref(), ME)
             .unwrap();
         assert_eq!(index_map.inflight_tracer.lock().unwrap().len(), 2);
         index_map
-            .check_ready_and_mark_pending(chunk_1.as_ref())
+            .check_ready_and_mark_pending(chunk_1.as_ref(), ME)
             .unwrap_err();
         index_map
-            .check_ready_and_mark_pending(chunk_2.as_ref())
+            .check_ready_and_mark_pending(chunk_2.as_ref(), ME)
             .unwrap_err();
         assert_eq!(index_map.inflight_tracer.lock().unwrap().len(), 2);
 
@@ -740,27 +756,27 @@ pub(crate) mod tests {
             .unwrap();
         assert!(
             index_map
-                .check_ready_and_mark_pending(chunk_1.as_ref())
+                .check_ready_and_mark_pending(chunk_1.as_ref(), ME)
                 .unwrap(),
         );
         assert_eq!(index_map.inflight_tracer.lock().unwrap().len(), 1);
 
-        index_map.clear_pending(chunk_2.as_ref());
+        index_map.clear_pending(chunk_2.as_ref(), ME);
         assert_eq!(index_map.inflight_tracer.lock().unwrap().len(), 0);
         assert!(
             !index_map
-                .check_ready_and_mark_pending(chunk_2.as_ref())
+                .check_ready_and_mark_pending(chunk_2.as_ref(), ME)
                 .unwrap(),
         );
         assert_eq!(index_map.inflight_tracer.lock().unwrap().len(), 1);
-        index_map.clear_pending(chunk_2.as_ref());
+        index_map.clear_pending(chunk_2.as_ref(), ME);
         assert_eq!(index_map.inflight_tracer.lock().unwrap().len(), 0);
         index_map
             .set_ready_and_clear_pending(chunk_2.as_ref())
             .unwrap();
         assert!(
             index_map
-                .check_ready_and_mark_pending(chunk_2.as_ref())
+                .check_ready_and_mark_pending(chunk_2.as_ref(), ME)
                 .unwrap(),
         );
         assert_eq!(index_map.inflight_tracer.lock().unwrap().len(), 0);
@@ -768,34 +784,34 @@ pub(crate) mod tests {
         // digested ChunkMap
         let digest_map = Arc::new(short_wait(BlobStateMap::from(DigestedChunkMap::new())));
         digest_map
-            .check_ready_and_mark_pending(chunk_1.as_ref())
+            .check_ready_and_mark_pending(chunk_1.as_ref(), ME)
             .unwrap();
         assert_eq!(digest_map.inflight_tracer.lock().unwrap().len(), 1);
         digest_map
-            .check_ready_and_mark_pending(chunk_2.as_ref())
+            .check_ready_and_mark_pending(chunk_2.as_ref(), ME)
             .unwrap();
         assert_eq!(digest_map.inflight_tracer.lock().unwrap().len(), 2);
         digest_map
-            .check_ready_and_mark_pending(chunk_1.as_ref())
+            .check_ready_and_mark_pending(chunk_1.as_ref(), ME)
             .unwrap_err();
         digest_map
-            .check_ready_and_mark_pending(chunk_2.as_ref())
+            .check_ready_and_mark_pending(chunk_2.as_ref(), ME)
             .unwrap_err();
         digest_map
             .set_ready_and_clear_pending(chunk_1.as_ref())
             .unwrap();
         assert!(
             digest_map
-                .check_ready_and_mark_pending(chunk_1.as_ref())
+                .check_ready_and_mark_pending(chunk_1.as_ref(), ME)
                 .unwrap(),
         );
-        digest_map.clear_pending(chunk_2.as_ref());
+        digest_map.clear_pending(chunk_2.as_ref(), ME);
         assert!(
             !digest_map
-                .check_ready_and_mark_pending(chunk_2.as_ref())
+                .check_ready_and_mark_pending(chunk_2.as_ref(), ME)
                 .unwrap(),
         );
-        digest_map.clear_pending(chunk_2.as_ref());
+        digest_map.clear_pending(chunk_2.as_ref(), ME);
         assert_eq!(digest_map.inflight_tracer.lock().unwrap().len(), 0);
     }
 
@@ -815,7 +831,7 @@ pub(crate) mod tests {
 
         assert!(
             !map.as_ref()
-                .check_ready_and_mark_pending(chunk_4.as_ref())
+                .check_ready_and_mark_pending(chunk_4.as_ref(), ME)
                 .unwrap(),
         );
         let map_cloned = map.clone();
@@ -826,7 +842,7 @@ pub(crate) mod tests {
             .spawn(move || {
                 for _ in 0..4 {
                     let ready = map_cloned
-                        .check_ready_and_mark_pending(chunk_4_cloned.as_ref())
+                        .check_ready_and_mark_pending(chunk_4_cloned.as_ref(), ME)
                         .unwrap();
                     assert!(ready);
                 }
@@ -839,7 +855,7 @@ pub(crate) mod tests {
             .spawn(move || {
                 for _ in 0..2 {
                     let ready = map_cloned_2
-                        .check_ready_and_mark_pending(chunk_4_cloned_2.as_ref())
+                        .check_ready_and_mark_pending(chunk_4_cloned_2.as_ref(), ME)
                         .unwrap();
                     assert!(ready);
                 }
@@ -882,7 +898,7 @@ pub(crate) mod tests {
         });
 
         map.as_ref()
-            .check_ready_and_mark_pending(chunk_4.as_ref())
+            .check_ready_and_mark_pending(chunk_4.as_ref(), ME)
             .unwrap();
         let map_cloned = map.clone();
 
@@ -893,7 +909,7 @@ pub(crate) mod tests {
             .spawn(move || {
                 for _ in 0..4 {
                     map_cloned
-                        .check_ready_and_mark_pending(chunk_4_cloned.as_ref())
+                        .check_ready_and_mark_pending(chunk_4_cloned.as_ref(), ME)
                         .unwrap_err();
                 }
             })
@@ -904,11 +920,11 @@ pub(crate) mod tests {
         assert_eq!(map.inflight_tracer.lock().unwrap().len(), 1);
 
         map.as_ref()
-            .check_ready_and_mark_pending(chunk_4.as_ref())
+            .check_ready_and_mark_pending(chunk_4.as_ref(), ME)
             .unwrap_err();
         assert_eq!(map.inflight_tracer.lock().unwrap().len(), 1);
 
-        map.clear_pending(chunk_4.as_ref());
+        map.clear_pending(chunk_4.as_ref(), ME);
         assert_eq!(map.inflight_tracer.lock().unwrap().len(), 0);
     }
 
@@ -925,14 +941,17 @@ pub(crate) mod tests {
         assert!(!map.is_range_ready(9, 1).unwrap());
         assert!(map.is_range_ready(10, 1).is_err());
         assert_eq!(
-            map.check_range_ready_and_mark_pending(0, 2).unwrap(),
+            map.check_range_ready_and_mark_pending(0, 2, ME).unwrap(),
             Some(vec![0, 1])
         );
         map.set_range_ready_and_clear_pending(0, 2).unwrap();
-        assert_eq!(map.check_range_ready_and_mark_pending(0, 2).unwrap(), None);
+        assert_eq!(
+            map.check_range_ready_and_mark_pending(0, 2, ME).unwrap(),
+            None
+        );
         map.wait_for_range_ready(0, 2).unwrap();
         assert_eq!(
-            map.check_range_ready_and_mark_pending(1, 2).unwrap(),
+            map.check_range_ready_and_mark_pending(1, 2, ME).unwrap(),
             Some(vec![2])
         );
         map.set_range_ready_and_clear_pending(2, 1).unwrap();
@@ -960,14 +979,14 @@ pub(crate) mod tests {
         let slow = Duration::from_millis(4500);
 
         assert_eq!(
-            map.check_range_ready_and_mark_pending(0, 1).unwrap(),
+            map.check_range_ready_and_mark_pending(0, 1, ME).unwrap(),
             Some(vec![0])
         );
         let range_waiter = {
             let map = map.clone();
             thread::spawn(move || {
                 assert_eq!(
-                    map.check_range_ready_and_mark_pending(0, 1).unwrap(),
+                    map.check_range_ready_and_mark_pending(0, 1, ME).unwrap(),
                     Some(vec![])
                 );
                 map.wait_for_range_ready(0, 1)
@@ -975,7 +994,7 @@ pub(crate) mod tests {
         };
         let chunk_waiter = {
             let map = map.clone();
-            thread::spawn(move || map.check_ready_and_mark_pending(&chunk(0)))
+            thread::spawn(move || map.check_ready_and_mark_pending(&chunk(0), ME))
         };
         thread::sleep(slow);
         map.set_range_ready_and_clear_pending(0, 1).unwrap();
@@ -990,7 +1009,7 @@ pub(crate) mod tests {
 
         // A fill that fails: waiters return at once, not ready, and the next one fills.
         assert_eq!(
-            map.check_range_ready_and_mark_pending(1, 1).unwrap(),
+            map.check_range_ready_and_mark_pending(1, 1, ME).unwrap(),
             Some(vec![1])
         );
         let started = Instant::now();
@@ -999,11 +1018,52 @@ pub(crate) mod tests {
             thread::spawn(move || map.wait_for_range_ready(1, 1))
         };
         thread::sleep(Duration::from_millis(200));
-        map.clear_range_pending(1, 1);
+        map.clear_range_pending(1, 1, ME);
         assert!(!range_waiter.join().unwrap().unwrap());
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(!map.check_ready_and_mark_pending(&chunk(1)).unwrap());
-        map.clear_pending(&chunk(1));
+        assert!(!map.check_ready_and_mark_pending(&chunk(1), ME).unwrap());
+        map.clear_pending(&chunk(1), ME);
+    }
+
+    /// A clear by an owner whose mark is gone leaves the mark another owner made since, on both
+    /// range maps; setting the range ready clears any mark.
+    fn check_range_owner_clear<C, I>(map: BlobStateMap<C, I>, start: I, count: I)
+    where
+        I: Copy + Eq + Hash + std::fmt::Debug,
+        BlobStateMap<C, I>: RangeMap<I = I>,
+    {
+        let (a, b) = (PendingOwner::new(), PendingOwner::new());
+        let marked = |owner| map.check_range_ready_and_mark_pending(start, count, owner);
+        assert_eq!(marked(a).unwrap(), Some(vec![start]));
+        assert_eq!(marked(b).unwrap(), Some(vec![]));
+        map.clear_range_pending(start, count, b);
+        assert_eq!(map.inflight_tracer.lock().unwrap().len(), 1);
+        map.clear_range_pending(start, count, a);
+
+        assert_eq!(marked(b).unwrap(), Some(vec![start]));
+        map.clear_range_pending(start, count, a);
+        assert_eq!(map.inflight_tracer.lock().unwrap().len(), 1);
+        map.set_range_ready_and_clear_pending(start, count).unwrap();
+        assert!(map.inflight_tracer.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
+    fn test_range_owner_clear() {
+        let tmp_file = TempFile::new().unwrap();
+        let path = tmp_file.as_path().to_str().unwrap();
+        check_range_owner_clear(
+            BlobStateMap::from(IndexedChunkMap::new(path, 2, true).unwrap()),
+            0,
+            1,
+        );
+        let tmp_file = TempFile::new().unwrap();
+        let path = tmp_file.as_path().to_str().unwrap();
+        check_range_owner_clear(
+            BlobStateMap::from_range_map(BlobRangeMap::new(path, 2, 12).unwrap()),
+            0,
+            4096,
+        );
     }
 }
 
@@ -1013,6 +1073,8 @@ pub(crate) mod tests {
 /// hiding behind `SINGLE_INFLIGHT_WAIT_TIMEOUT`.
 #[cfg(all(test, nydus_loom))]
 mod loom_tests {
+    const ME: PendingOwner = PendingOwner(u64::MAX);
+
     use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use loom::thread;
 
@@ -1049,7 +1111,7 @@ mod loom_tests {
     /// A reader as the blob cache drives one: fetch the chunk when handed the slot, else wait.
     fn read(map: &Map, fetches: &AtomicUsize) {
         let chunk = MockChunkInfo::new();
-        if !map.check_ready_and_mark_pending(&chunk).unwrap() {
+        if !map.check_ready_and_mark_pending(&chunk, ME).unwrap() {
             fetches.fetch_add(1, Ordering::Relaxed);
             map.set_ready_and_clear_pending(&chunk).unwrap();
         }
@@ -1089,8 +1151,8 @@ mod loom_tests {
                 let map = map.clone();
                 thread::spawn(move || {
                     let chunk = MockChunkInfo::new();
-                    if !map.check_ready_and_mark_pending(&chunk).unwrap() {
-                        map.clear_pending(&chunk);
+                    if !map.check_ready_and_mark_pending(&chunk, ME).unwrap() {
+                        map.clear_pending(&chunk, ME);
                     }
                 })
             };

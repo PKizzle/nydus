@@ -55,6 +55,10 @@ retention_idle_limit = "auto"   # or a duration such as "7d"
 # this node, checked against the image's own chunk digest (docs/nydus-fanotify.md,
 # "Borrowing"). Saves fetches and decompression, not disk.
 borrow = false
+# Seconds a read waits for another reader's fill of the same chunks before it
+# fails (1-3600, default 120). Raise it on slow links; on the fanotify path a
+# reader stays blocked in the kernel this long when the backend stalls.
+# pending_fill_timeout_secs = 120
 
 # Optional cgroup v2 memory controls for the snapshotter and its in-process
 # daemons. The process remains in its systemd service cgroup. memory_high is

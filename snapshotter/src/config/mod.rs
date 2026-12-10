@@ -449,6 +449,8 @@ pub enum ConfigError {
         value: String,
         reason: String,
     },
+    #[error("invalid [snapshotter.cache].pending_fill_timeout_secs")]
+    InvalidPendingFillTimeout(#[source] nydus_api::ConfigError),
     #[error("invalid [snapshotter.cgroup].{field} value {value:?}: {reason}")]
     InvalidCgroupMemorySetting {
         field: &'static str,
@@ -627,6 +629,11 @@ pub struct CacheConfig {
     /// checking it against the image's own chunk digest, instead of fetching it again.
     #[serde(default)]
     pub borrow: bool,
+    /// Seconds a read waits for other readers' fills of the chunks it needs before failing,
+    /// 1 to 3600; unset is 120. Raise it for slow links, but on the fanotify path a reader
+    /// stays blocked in the kernel this long when the backend stalls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_fill_timeout_secs: Option<u64>,
 }
 
 impl Default for CacheConfig {
@@ -643,6 +650,7 @@ impl Default for CacheConfig {
             retention_min_free: default_retention_min_free(),
             retention_idle_limit: default_retention_idle_limit(),
             borrow: false,
+            pending_fill_timeout_secs: None,
         }
     }
 }
@@ -1463,6 +1471,9 @@ impl SnapshotterConfig {
         self.backends.validate()?;
         self.snapshotter.cgroup.memory_controls()?;
         crate::retention::Policy::from_config(&self.snapshotter.cache)?;
+        crate::daemon::config_builder::file_cache_options(self)
+            .pending_fill_timeout()
+            .map_err(ConfigError::InvalidPendingFillTimeout)?;
         for rule in &self.snapshotter.referrer_trust.rules {
             crate::source::trust::validate_rule(rule).map_err(|source| {
                 ConfigError::InvalidReferrerTrustRule {
@@ -2491,6 +2502,32 @@ dir = "/var/lib/blobs"
         let config: SnapshotterConfig = toml::from_str(toml_str).expect("parse");
         let err = config.validate().expect_err("localfs must be rejected");
         assert!(matches!(err, ConfigError::LocalFsNotAPullBackend));
+    }
+
+    #[test]
+    fn config_pending_fill_timeout_is_parsed_and_validated() {
+        let parse = |cache: &str| -> SnapshotterConfig {
+            toml::from_str(&format!("[snapshotter]\n\n[snapshotter.cache]\n{cache}\n"))
+                .expect("parse")
+        };
+        let config = parse("");
+        assert_eq!(config.snapshotter.cache.pending_fill_timeout_secs, None);
+        config.validate().unwrap();
+
+        let config = parse("pending_fill_timeout_secs = 600");
+        assert_eq!(
+            config.snapshotter.cache.pending_fill_timeout_secs,
+            Some(600)
+        );
+        config.validate().unwrap();
+
+        for bad in [0, 3601] {
+            let config = parse(&format!("pending_fill_timeout_secs = {bad}"));
+            assert!(matches!(
+                config.validate(),
+                Err(ConfigError::InvalidPendingFillTimeout(_))
+            ));
+        }
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::cache::state::RangeMap;
 use crate::cache::state::persist_map::PersistMap;
+use crate::cache::state::{PendingOwner, RangeMap};
 use crate::{StorageError, StorageResult};
 
 /// The name suffix of blob chunk_map file, named $blob_id.chunk_map.
@@ -84,6 +84,7 @@ impl RangeMap for BlobRangeMap {
         &self,
         start: u64,
         count: u64,
+        _owner: PendingOwner,
     ) -> StorageResult<Option<Vec<u64>>> {
         if self.is_range_all_ready() {
             Ok(None)
@@ -207,7 +208,7 @@ mod tests {
 
         let map = BlobRangeMap::new(&blob_path, range_count, 0).unwrap();
         assert_eq!(
-            map.check_range_ready_and_mark_pending(1, 10)
+            map.check_range_ready_and_mark_pending(1, 10, PendingOwner::new())
                 .unwrap()
                 .unwrap()
                 .len(),
@@ -215,7 +216,7 @@ mod tests {
         );
         assert!(map.set_range_ready_and_clear_pending(1, 10).is_ok());
         assert!(
-            map.check_range_ready_and_mark_pending(1, 10)
+            map.check_range_ready_and_mark_pending(1, 10, PendingOwner::new())
                 .unwrap()
                 .is_none()
         );

@@ -131,6 +131,10 @@ config:
   # Fill a chunk an image misses from another image's cache of the same blob on the node,
   # checked against the image's own chunk digest (docs/nydus-fanotify.md, "Borrowing").
   borrow: false
+  # Seconds a read waits for another reader's fill of the same chunks before it fails
+  # (1-3600; unset is 120). Raise it on slow links; on the fanotify path a reader stays
+  # blocked in the kernel this long when the backend stalls.
+  pendingFillTimeoutSecs: null
   # Ordered fallback chain; the probe picks the first viable driver. fanotify needs kernel >= 6.14
   # and a systemd unit with an fd store (Type=notify, FileDescriptorStoreMax= > 0): available with
   # deploymentMode=hostSystemd; in pod mode the probe always skips it and takes the next driver.

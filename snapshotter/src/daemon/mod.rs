@@ -41,8 +41,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::{FsDriverType, SnapshotterConfig};
 use crate::daemon::config_builder::{
-    borrow_patterns, build_backend_config, build_blob_cache_entry, build_daemon_config,
-    build_fanotify_blob_cache_entry, inode_share_domain, localfs_backend,
+    build_backend_config, build_blob_cache_entry, build_daemon_config,
+    build_fanotify_blob_cache_entry, file_cache_options, inode_share_domain, localfs_backend,
 };
 use crate::daemon::image_ref::{ImageRef, parse_image_ref};
 use crate::local_accel::NodeViewError;
@@ -1636,7 +1636,7 @@ impl DaemonSupervisor {
             slug,
             &stage_dir.join("bootstrap"),
             domain,
-            borrow_patterns(&self.config),
+            file_cache_options(&self.config),
         )?;
         Ok(serde_json::json!({ "blobs": [entry] }))
     }

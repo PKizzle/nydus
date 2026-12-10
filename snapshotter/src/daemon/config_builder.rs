@@ -70,6 +70,16 @@ pub fn borrow_patterns(cfg: &SnapshotterConfig) -> Vec<String> {
     ]
 }
 
+/// The file cache options every daemon takes from `[snapshotter.cache]`, whatever its driver;
+/// the caller fills in `work_dir`.
+pub fn file_cache_options(cfg: &SnapshotterConfig) -> FileCacheConfig {
+    FileCacheConfig {
+        borrow_from: borrow_patterns(cfg),
+        pending_fill_timeout_secs: cfg.snapshotter.cache.pending_fill_timeout_secs,
+        ..Default::default()
+    }
+}
+
 /// Build a `ConfigV2` for the daemon pull path: the storage backend selected
 /// from the unified `[backends.*]` TOML config, paired with a filecache.
 ///
@@ -97,10 +107,7 @@ pub fn build_daemon_config(
         file_cache: Some(FileCacheConfig {
             work_dir: cache_work_dir.display().to_string(),
             disable_indexed_map: cfg.snapshotter.cache.disable_indexed,
-            enable_encryption: false,
-            enable_convergent_encryption: false,
-            encryption_key: Default::default(),
-            borrow_from: borrow_patterns(cfg),
+            ..file_cache_options(cfg)
         }),
         fanotify: None,
     };
@@ -401,14 +408,15 @@ pub fn localfs_backend(dir: &Path) -> BackendConfigV2 {
 /// `FAN_PRE_ACCESS`, fetching from `backend`.
 ///
 /// `daemon_mountpoint` is the mountpoint the snapshotter hands back to
-/// containerd; the EROFS mount lands on it.
+/// containerd; the EROFS mount lands on it. `file_cache` is [`file_cache_options`];
+/// its `work_dir` becomes `stage_dir`.
 pub fn build_fanotify_config(
     backend: BackendConfigV2,
     stage_dir: &Path,
     daemon_mountpoint: &Path,
     daemon_id: &str,
     inode_share_domain: Option<String>,
-    borrow_from: Vec<String>,
+    file_cache: FileCacheConfig,
 ) -> ConfigV2 {
     let cache = CacheConfigV2 {
         cache_type: "fanotify".to_string(),
@@ -418,8 +426,7 @@ pub fn build_fanotify_config(
         // The fanotify cache is a file cache whose `.blob.data` files are the EROFS devices.
         file_cache: Some(FileCacheConfig {
             work_dir: stage_dir.display().to_string(),
-            borrow_from,
-            ..Default::default()
+            ..file_cache
         }),
         fanotify: Some(FanotifyConfig {
             work_dir: stage_dir.display().to_string(),
@@ -462,7 +469,7 @@ pub fn build_fanotify_blob_cache_entry(
     daemon_id: &str,
     bootstrap: &Path,
     inode_share_domain: Option<String>,
-    borrow_from: Vec<String>,
+    file_cache: FileCacheConfig,
 ) -> anyhow::Result<BlobCacheEntry> {
     let cfg_v2 = build_fanotify_config(
         backend,
@@ -470,7 +477,7 @@ pub fn build_fanotify_blob_cache_entry(
         daemon_mountpoint,
         daemon_id,
         inode_share_domain,
-        borrow_from,
+        file_cache,
     );
     let entry_config = BlobCacheEntryConfigV2 {
         version: cfg_v2.version,
@@ -616,12 +623,43 @@ mod tests {
             &dir,
             "x",
             None,
-            borrow_patterns(&cfg),
+            file_cache_options(&cfg),
         );
         assert_eq!(
             fanotify.cache.unwrap().file_cache.unwrap().borrow_from,
             patterns
         );
+    }
+
+    /// `pending_fill_timeout_secs` reaches the file cache of every driver's daemon.
+    #[test]
+    fn pending_fill_timeout_reaches_every_driver_config() {
+        let image = parse_image_ref("docker.io/library/nginx:latest").unwrap();
+        let mut cfg = SnapshotterConfig::default();
+        let timeouts = |cfg: &SnapshotterConfig| {
+            let dir = PathBuf::from("/r/daemons/x/stage");
+            [
+                build_daemon_config(cfg, &image, Path::new("/c/x"), None, "x").unwrap(),
+                build_fanotify_config(
+                    localfs_backend(&dir),
+                    &dir,
+                    &dir,
+                    "x",
+                    None,
+                    file_cache_options(cfg),
+                ),
+            ]
+            .map(|c| {
+                c.cache
+                    .unwrap()
+                    .file_cache
+                    .unwrap()
+                    .pending_fill_timeout_secs
+            })
+        };
+        assert_eq!(timeouts(&cfg), [None, None]);
+        cfg.snapshotter.cache.pending_fill_timeout_secs = Some(600);
+        assert_eq!(timeouts(&cfg), [Some(600), Some(600)]);
     }
 
     #[test]
@@ -1103,7 +1141,7 @@ mod tests {
                 &dir,
                 "d",
                 shared,
-                Vec::new()
+                Default::default()
             ))
             .as_deref(),
             Some(NODE_LOCAL_INODE_SHARE_DOMAIN)
@@ -1121,7 +1159,8 @@ mod tests {
         let backend =
             build_backend_config(&cfg, &dummy_image(), Some("dXNlcjpwYXNz".to_string())).unwrap();
         let dir = PathBuf::from("/tmp/x");
-        let fanotify = build_fanotify_config(backend.clone(), &dir, &dir, "d", None, Vec::new());
+        let fanotify =
+            build_fanotify_config(backend.clone(), &dir, &dir, "d", None, Default::default());
         assert_eq!(fanotify.backend.as_ref(), Some(&backend));
         let registry = fanotify.backend.unwrap().registry.unwrap();
         assert_eq!(
