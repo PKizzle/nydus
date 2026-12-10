@@ -107,6 +107,9 @@ pub enum RegistryBackendError {
     /// The registry refused, or did not supply, an authentication token.
     #[error("registry authentication failed, {0}")]
     Auth(String),
+    /// An https registry named a non-https token realm, which would receive the credentials.
+    #[error("refusing to send registry credentials to the non-https token realm {0}")]
+    InsecureTokenRealm(String),
     /// The backend could not be set up from its configuration.
     #[error("{0}")]
     Config(String),
@@ -612,6 +615,16 @@ impl RegistryState {
 
         let config_auth = self.get_config_auth();
         if !config_auth.is_empty() {
+            // The challenge names the realm, so a registry reached over https could otherwise
+            // steer the credentials onto a cleartext connection. Only a registry the operator
+            // already put on plain http may send them there.
+            let realm_is_https = auth
+                .realm
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+            if !realm_is_https && self.scheme.0.load(Ordering::Relaxed) {
+                return Err(RegistryBackendError::InsecureTokenRealm(auth.realm.clone()));
+            }
             headers.insert(
                 HEADER_AUTHORIZATION,
                 format!("Basic {}", config_auth).parse().unwrap(),
@@ -2825,6 +2838,50 @@ mod tests {
             err.to_string().contains("206") && err.to_string().contains("bytes 0-4/20"),
             "{err}"
         );
+    }
+
+    #[cfg(feature = "backend-registry")]
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support io_uring")]
+    fn test_credentials_never_go_to_a_cleartext_realm_of_an_https_registry() {
+        let token = r#"{"token":"t","expires_in":300}"#;
+        let (addr, shutdown) = serve_canned(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{token}",
+            token.len()
+        ));
+        let auth = BearerAuth {
+            realm: format!("http://{addr}/token"),
+            service: "registry".to_string(),
+            scope: "repository:library/test:pull".to_string(),
+        };
+        let fetch = |scheme: &str, id: &str| {
+            let config = RegistryConfig {
+                scheme: scheme.to_string(),
+                host: "registry.realm.test".to_string(),
+                repo: "library/test".to_string(),
+                auth: Some(nydus_api::RedactedString::new("dGVzdDpwYXNz")),
+                retry_limit: 0,
+                timeout: 5,
+                connect_timeout: 5,
+                ..Default::default()
+            };
+            let registry = Registry::new(&config, Some(id)).unwrap();
+            registry
+                .state
+                .fetch_token(&auth, &registry.request, Method::GET)
+                .map(|_| ())
+        };
+
+        let refused = fetch("https", "test-realm-https");
+        // A plain-http registry already sends its credentials in cleartext.
+        let allowed = fetch("http", "test-realm-http");
+        shutdown.store(true, Ordering::Relaxed);
+        assert!(
+            matches!(refused, Err(RegistryBackendError::InsecureTokenRealm(ref r)) if *r == auth.realm),
+            "{refused:?}"
+        );
+        allowed.unwrap();
     }
 
     #[test]
