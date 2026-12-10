@@ -1104,6 +1104,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
     fn configured_pending_fill_timeout_is_honoured() {
+        use crate::cache::state::PendingOwner;
         use crate::device::BlobFeatures;
         use crate::test::{MockBackend, MockChunkInfo};
         use nydus_api::CacheConfigV2;
@@ -1158,10 +1159,11 @@ mod tests {
             ..Default::default()
         };
         let map = entry.get_chunk_map();
-        assert!(!map.check_ready_and_mark_pending(&chunk).unwrap());
+        let (filler, waiter) = (PendingOwner::new(), PendingOwner::new());
+        assert!(!map.check_ready_and_mark_pending(&chunk, filler).unwrap());
         let started = Instant::now();
         assert!(matches!(
-            map.check_ready_and_mark_pending(&chunk),
+            map.check_ready_and_mark_pending(&chunk, waiter),
             Err(StorageError::Timeout)
         ));
         let waited = started.elapsed();
@@ -1169,7 +1171,7 @@ mod tests {
             waited >= Duration::from_secs(1) && waited < Duration::from_secs(10),
             "waited {waited:?}"
         );
-        map.clear_pending(&chunk);
+        map.clear_pending(&chunk, filler);
     }
 
     #[test]

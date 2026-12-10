@@ -10,7 +10,7 @@
 //! So it supports concurrent downloading.
 
 use crate::cache::state::persist_map::PersistMap;
-use crate::cache::state::{ChunkIndexGetter, ChunkMap, RangeMap};
+use crate::cache::state::{ChunkIndexGetter, ChunkMap, PendingOwner, RangeMap};
 use crate::device::BlobChunkInfo;
 use crate::{StorageError, StorageResult};
 
@@ -133,6 +133,7 @@ impl RangeMap for IndexedChunkMap {
         &self,
         start_index: u32,
         count: u32,
+        _owner: PendingOwner,
     ) -> StorageResult<Option<Vec<u32>>> {
         if self.is_range_all_ready() {
             return Ok(None);
