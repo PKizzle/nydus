@@ -396,10 +396,53 @@ const DIGESTS_MAGIC: &[u8; 8] = b"NYDDGST1";
 /// Mismatches on one blob after which each further one is logged as an error.
 const DIGEST_MISMATCHES_TO_ESCALATE: u32 = 3;
 
+/// Per chunk, 32 bytes of digest, 12 of extent and a bit: a node holds one table per blob of
+/// every fanotify image, so the layout is kept tight.
 #[derive(Clone, Default, PartialEq)]
 struct DigestTable {
-    digests: Vec<Option<RafsDigest>>,
-    extents: Vec<Option<(u64, u32)>>,
+    /// Zero for none, as in the file: no data hashes to it.
+    digests: Vec<RafsDigest>,
+    /// Meaningful only where `placed` has the chunk's bit.
+    extents: Vec<Extent>,
+    /// One bit per chunk: whether a bootstrap of this daemon references it, at `extents`.
+    placed: Vec<u64>,
+}
+
+/// A chunk's uncompressed offset and size, without the padding `(u64, u32)` carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C, packed(4))]
+struct Extent {
+    offset: u64,
+    size: u32,
+}
+
+impl DigestTable {
+    fn digest(&self, index: usize) -> Option<RafsDigest> {
+        self.digests
+            .get(index)
+            .copied()
+            .filter(|d| *d != RafsDigest::default())
+    }
+
+    fn extent(&self, index: usize) -> Option<Extent> {
+        let placed = self
+            .placed
+            .get(index / 64)
+            .is_some_and(|w| w & (1 << (index % 64)) != 0);
+        placed.then(|| self.extents[index])
+    }
+
+    fn resize(&mut self, chunk_count: usize) {
+        self.digests.resize(chunk_count, RafsDigest::default());
+        self.extents.resize(chunk_count, Extent::default());
+        self.placed.resize(chunk_count.div_ceil(64), 0);
+    }
+
+    fn set(&mut self, index: usize, digest: RafsDigest, extent: Extent) {
+        self.digests[index] = digest;
+        self.extents[index] = extent;
+        self.placed[index / 64] |= 1 << (index % 64);
+    }
 }
 
 impl BootstrapDigests {
@@ -418,7 +461,7 @@ impl BootstrapDigests {
         let found = data.is_some();
         let table = DigestTable {
             digests: data.unwrap_or_default(),
-            extents: Vec::new(),
+            ..Default::default()
         };
         Ok((
             BootstrapDigests {
@@ -429,19 +472,19 @@ impl BootstrapDigests {
         ))
     }
 
-    fn encode(digests: &[Option<RafsDigest>]) -> Vec<u8> {
+    fn encode(digests: &[RafsDigest]) -> Vec<u8> {
         let mut data = Vec::with_capacity(DIGESTS_MAGIC.len() + 4 + digests.len() * 32 + 32);
         data.extend_from_slice(DIGESTS_MAGIC);
         data.extend_from_slice(&(digests.len() as u32).to_le_bytes());
         for digest in digests {
-            data.extend_from_slice(&digest.unwrap_or_default().data);
+            data.extend_from_slice(&digest.data);
         }
         let sum = RafsDigest::from_buf(&data, digest::Algorithm::Sha256);
         data.extend_from_slice(&sum.data);
         data
     }
 
-    fn decode(data: &[u8], chunk_count: usize) -> Option<Vec<Option<RafsDigest>>> {
+    fn decode(data: &[u8], chunk_count: usize) -> Option<Vec<RafsDigest>> {
         let header = DIGESTS_MAGIC.len() + 4;
         if data.len() != header + chunk_count * 32 + 32
             || &data[..DIGESTS_MAGIC.len()] != DIGESTS_MAGIC
@@ -458,11 +501,8 @@ impl BootstrapDigests {
         Some(
             body[header..]
                 .chunks_exact(32)
-                .map(|d| {
-                    let digest = RafsDigest {
-                        data: d.try_into().unwrap(),
-                    };
-                    (digest != RafsDigest::default()).then_some(digest)
+                .map(|d| RafsDigest {
+                    data: d.try_into().unwrap(),
                 })
                 .collect(),
         )
@@ -473,22 +513,21 @@ impl BootstrapDigests {
     fn get(&self, chunk: &dyn BlobChunkInfo) -> Option<RafsDigest> {
         let table = self.table.read().unwrap();
         let index = chunk.id() as usize;
-        let extent = (chunk.uncompressed_offset(), chunk.uncompressed_size());
-        if table.extents.get(index).copied().flatten() != Some(extent) {
+        let extent = Extent {
+            offset: chunk.uncompressed_offset(),
+            size: chunk.uncompressed_size(),
+        };
+        if table.extent(index) != Some(extent) {
             return None;
         }
-        table.digests.get(index).copied().flatten()
+        table.digest(index)
     }
 
     /// Whether no bootstrap of this daemon references chunk `index`, which is known only once
     /// one has supplied its digests.
     fn is_unreferenced(&self, index: u32) -> bool {
         let table = self.table.read().unwrap();
-        !table.extents.is_empty()
-            && table
-                .extents
-                .get(index as usize)
-                .is_none_or(Option::is_none)
+        !table.placed.is_empty() && table.extent(index as usize).is_none()
     }
 
     /// Add `entries`, refusing all of them if one contradicts the digest or extent recorded for
@@ -501,21 +540,22 @@ impl BootstrapDigests {
     ) -> StorageResult<()> {
         let mut table = self.table.write().unwrap();
         let mut merged = table.clone();
-        merged.digests.resize(entries.len(), None);
-        merged.extents.resize(entries.len(), None);
+        merged.resize(entries.len());
         for (index, entry) in entries.iter().enumerate() {
             let Some(entry) = entry else { continue };
-            let extent = (entry.uncompressed_offset, entry.uncompressed_size);
-            let differs = merged.digests[index].is_some_and(|d| d != entry.digest)
-                || merged.extents[index].is_some_and(|e| e != extent);
+            let extent = Extent {
+                offset: entry.uncompressed_offset,
+                size: entry.uncompressed_size,
+            };
+            let differs = merged.digest(index).is_some_and(|d| d != entry.digest)
+                || merged.extent(index).is_some_and(|e| e != extent);
             if differs && is_ready(index as u32) {
                 return Err(StorageError::InvalidData(format!(
                     "blob {blob_id} chunk {index}: the bootstrap describes a cached chunk \
                      differently from the digest it was validated against"
                 )));
             }
-            merged.digests[index] = Some(entry.digest);
-            merged.extents[index] = Some(extent);
+            merged.set(index, entry.digest, extent);
         }
         if merged == *table {
             return Ok(());
@@ -3048,6 +3088,40 @@ mod tests {
 
         // A file for another chunk count is not trusted.
         assert!(!BootstrapDigests::open(path, 4).unwrap().1);
+    }
+
+    /// The table costs 44 bytes and a bit per chunk, against 57 with `Option` wrappers, and tracks
+    /// chunks past the first bitmap word.
+    #[test]
+    fn digest_table_is_compact() {
+        use std::mem::size_of;
+        assert_eq!(
+            size_of::<Option<RafsDigest>>() + size_of::<Option<(u64, u32)>>(),
+            57
+        );
+        assert_eq!(size_of::<RafsDigest>() + size_of::<Extent>(), 44);
+
+        let count = 40_000;
+        let mut table = DigestTable::default();
+        table.resize(count);
+        let bytes = table.digests.capacity() * size_of::<RafsDigest>()
+            + table.extents.capacity() * size_of::<Extent>()
+            + table.placed.capacity() * size_of::<u64>();
+        assert!(bytes <= count * 44 + count / 8 + 8, "{bytes} bytes");
+
+        let extent = Extent {
+            offset: 0x1000,
+            size: 0x1000,
+        };
+        table.set(count - 1, RafsDigest { data: [7; 32] }, extent);
+        // A zero digest reads as none, as it does once persisted, but still places the chunk.
+        table.set(64, RafsDigest::default(), extent);
+        assert_eq!(table.extent(count - 1), Some(extent));
+        assert_eq!(table.digest(count - 1), Some(RafsDigest { data: [7; 32] }));
+        assert_eq!(table.extent(64), Some(extent));
+        assert_eq!(table.digest(64), None);
+        assert_eq!(table.extent(63), None);
+        assert_eq!(table.extent(count), None);
     }
 
     #[test]
