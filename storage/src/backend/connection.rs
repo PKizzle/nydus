@@ -725,13 +725,13 @@ impl Connection {
 
         // TLS trust: `skip_verify` wins (verification is off entirely, extra
         // roots would be meaningless), then `ca_cert_files` extends the
-        // platform store, then the cyper default (platform store only).
+        // platform store, then the process-wide platform-store config.
         cb = if config.skip_verify {
             cb.use_rustls_default().danger_accept_invalid_certs(true)
         } else if !config.ca_cert_files.is_empty() {
             cb.use_rustls(client_config_with_extra_roots(&config.ca_cert_files)?)
         } else {
-            cb.use_rustls_default()
+            cb.use_rustls(default_client_config()?)
         };
 
         if !proxy.is_empty() {
@@ -1133,6 +1133,25 @@ fn client_config_with_extra_roots(
     Ok(std::sync::Arc::new(config))
 }
 
+/// Process-wide rustls `ClientConfig` trusting the platform store only — what
+/// cyper's `use_rustls_default()` builds, including its `SSLKEYLOGFILE` hook.
+/// cyper builds that config per client, and on Linux the platform verifier
+/// reads and parses the whole system CA bundle into a root store of its own
+/// each time; clients are cached per thread, connection and proxy/direct
+/// route, so sharing one config keeps a single copy. The system bundle is
+/// therefore read once per process: CA bundle updates apply on restart.
+fn default_client_config() -> ConnectionResult<Arc<rustls::ClientConfig>> {
+    use std::sync::OnceLock;
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(config.clone());
+    }
+    // A failed build is not cached, so a later client retries it.
+    let mut config = Arc::unwrap_or_clone(client_config_with_extra_roots(&[])?);
+    config.key_log = Arc::new(rustls::KeyLogFile::new());
+    Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
@@ -1398,5 +1417,36 @@ mod tests {
         );
 
         conn.shutdown();
+    }
+
+    /// Throwaway self-signed EC P-256 CA (the registry-client TLS fixture);
+    /// the platform verifier DER-decodes extra roots, so it must parse.
+    const TEST_CA_PEM: &str = r"-----BEGIN CERTIFICATE-----
+MIIBljCCAT2gAwIBAgIUH2CY6EpcCSul24kgqnvRpR867GAwCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWbnlkdXMtcGVlci1taXJyb3ItdGVzdDAeFw0yNjA3MTUwMDQ1
+NDFaFw00NjA3MTAwMDQ1NDFaMCExHzAdBgNVBAMMFm55ZHVzLXBlZXItbWlycm9y
+LXRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAR6ofTJvnpenmDK8aFi8wcE
+GvWJ03vGhxeVcetw/dA4TnmDJDPwl26sgyeAe4VzdC7cuFJZ6wKt3mmp3Ic4V0oZ
+o1MwUTAdBgNVHQ4EFgQU0PD3NalGUUvozo7afVumnT+IWNwwHwYDVR0jBBgwFoAU
+0PD3NalGUUvozo7afVumnT+IWNwwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQD
+AgNHADBEAiA3gE3QTKdoVKS3mxs9cuZIWjc8o1fZDOzU1bYmKlJtygIgUmvFA6jX
+TPkOLsyiOpBJ239612rqvYAon3DdwuFIUmU=
+-----END CERTIFICATE-----
+";
+
+    /// Default-trust clients share one `ClientConfig` (one parsed system CA
+    /// bundle per process); a `ca_cert_files` config gets its own.
+    #[test]
+    fn test_default_tls_config_is_shared() {
+        let a = default_client_config().unwrap();
+        let b = default_client_config().unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, TEST_CA_PEM).unwrap();
+        let custom = client_config_with_extra_roots(&[ca.to_string_lossy().into_owned()]).unwrap();
+        assert!(!Arc::ptr_eq(&a, &custom));
     }
 }

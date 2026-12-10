@@ -376,6 +376,12 @@ each device table entry to cover its whole blob, since the kernel locates data o
 addresses. `runtime-test.sh` and `export-block-test.sh` take `BLOCK_SIZE=` to verify a block size
 in the kernel.
 
+The superblock uuid (`s_uuid`) is the first 16 bytes of the SHA-256 of the image rendered with an
+all-zero uuid, so builds stay reproducible while images with different contents get different
+uuids. overlayfs needs that: it records a copied-up file's origin as the lower filesystem's uuid
+plus a nid, and an upper directory kept over another image must not resolve that nid in it
+(`misc/fanotify/overlay-upper-reuse-test.sh`).
+
 With pages larger than the block, a pre-content event spans several chunks, among them chunks the
 image no longer references (see [Fill validation](#fill-validation)), so a change to the fanotify
 or fill path must pass on a large-page kernel, not only on a 4K one. The gate is the

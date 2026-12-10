@@ -52,7 +52,8 @@ pub use borrow::{BORROW_IDENTITY_FILE, BorrowCounters, borrow_counters, release_
 pub use dummycache::DummyCacheMgr;
 pub use filecache::{BLOB_DATA_FILE_SUFFIX, BLOB_RAW_FILE_SUFFIX, FileCacheMgr};
 
-/// Longest time in milliseconds a reader waits for another thread's fill of the chunks it needs.
+/// Default longest time in milliseconds a reader waits for another thread's fill of the chunks it
+/// needs; `pending_fill_timeout_secs` in the file cache config overrides it.
 ///
 /// Every way a fill ends (data cached, an error, an unwind) clears its pending marks and wakes
 /// its waiters at once, so this bounds only a fill stuck in the backend. It stays far above a

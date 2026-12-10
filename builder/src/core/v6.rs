@@ -17,10 +17,10 @@ use nydus_rafs::metadata::chunk::ChunkWrapper;
 use nydus_rafs::metadata::layout::v6::{
     EROFS_BLOCK_BITS_9, EROFS_BLOCK_SIZE_512, EROFS_DEVTABLE_OFFSET, EROFS_INODE_CHUNK_BASED,
     EROFS_INODE_FLAT_INLINE, EROFS_INODE_FLAT_PLAIN, EROFS_INODE_SLOT_SIZE, EROFS_SUPER_BLOCK_SIZE,
-    EROFS_SUPER_OFFSET, RAFSV6_ISHARE_XATTR_NAME, RafsV6BlobTable, RafsV6Device, RafsV6Dirent,
-    RafsV6InodeChunkAddr, RafsV6InodeChunkHeader, RafsV6OndiskInode, RafsV6PrefetchTable,
-    RafsV6SuperBlock, RafsV6SuperBlockExt, align_offset, block_bits_from_size, calculate_nid,
-    ishare_fingerprint, ishare_xattr_prefix_table, new_v6_inode,
+    EROFS_SUPER_OFFSET, EROFS_SUPER_UUID_OFFSET, RAFSV6_ISHARE_XATTR_NAME, RafsV6BlobTable,
+    RafsV6Device, RafsV6Dirent, RafsV6InodeChunkAddr, RafsV6InodeChunkHeader, RafsV6OndiskInode,
+    RafsV6PrefetchTable, RafsV6SuperBlock, RafsV6SuperBlockExt, align_offset, block_bits_from_size,
+    calculate_nid, ishare_fingerprint, ishare_xattr_prefix_table, new_v6_inode,
 };
 use nydus_storage::device::{BlobFeatures, BlobInfo};
 use nydus_utils::digest;
@@ -972,6 +972,28 @@ impl Bootstrap {
         blob_table
             .store(bootstrap_ctx.writer.as_mut())
             .context("failed to store extended blob table")?;
+
+        // Last, over the complete image: the uuid is a hash of everything else, so equal input
+        // keeps giving byte-identical output while images that number inodes differently get
+        // distinct uuids, which overlayfs needs to resolve copied-up files' origins correctly.
+        let uuid = {
+            let image = bootstrap_ctx
+                .writer
+                .as_bytes()
+                .context("failed to read back bootstrap for its uuid")?;
+            let digest = digest::RafsDigest::from_buf(&image, digest::Algorithm::Sha256);
+            let mut uuid = [0u8; 16];
+            uuid.copy_from_slice(&digest.data[..16]);
+            uuid
+        };
+        bootstrap_ctx
+            .writer
+            .seek_offset(EROFS_SUPER_UUID_OFFSET)
+            .context("failed to seek to superblock uuid")?;
+        bootstrap_ctx
+            .writer
+            .write_all(&uuid)
+            .context("failed to store superblock uuid")?;
 
         Ok(())
     }
