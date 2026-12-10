@@ -48,7 +48,7 @@ use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 // containerd's typeurl names protobuf messages by their full name, without the
 // `type.googleapis.com/` prefix.
@@ -339,7 +339,16 @@ fn answer_auth(request: &Any) -> Result<Any> {
         bail!("unexpected message on auth stream: {}", request.type_url);
     }
     let request = AuthRequest::decode(request.value.as_slice()).context("decode AuthRequest")?;
+    // containerd asks on behalf of the host that issued the challenge: a hosts.toml mirror or
+    // a redirect target must not receive the origin registry's credentials.
     let stored = parse_image_ref(&request.reference)
+        .filter(|image| {
+            let ours = is_registry_host(image, &request.host);
+            if !ours {
+                debug!(host = %request.host, registry = %image.host, "auth challenge from another host; fetching anonymously");
+            }
+            ours
+        })
         .and_then(|image| crate::daemon::auth::runtime_auth(&image));
     let response = match stored.as_deref().map(decode_docker_auth) {
         Some(Some((username, secret))) => AuthResponse {
@@ -355,6 +364,18 @@ fn answer_auth(request: &Any) -> Result<Any> {
         None => AuthResponse::default(),
     };
     Ok(to_any(AUTH_RESPONSE_TYPE, &response))
+}
+
+/// Whether `host` (as containerd names it, port included) is the reference's own registry.
+fn is_registry_host(image: &ImageRef, host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    if image.host == "docker.io" {
+        return matches!(
+            host.as_str(),
+            "docker.io" | "registry-1.docker.io" | "index.docker.io"
+        );
+    }
+    host == image.host.to_ascii_lowercase() || host == image.api_host.to_ascii_lowercase()
 }
 
 /// Split a Docker-style base64 `user:password` value.
@@ -416,10 +437,14 @@ mod tests {
     }
 
     fn auth_request(reference: &str) -> Any {
+        auth_request_from("registry.backfill.test", reference)
+    }
+
+    fn auth_request_from(host: &str, reference: &str) -> Any {
         to_any(
             AUTH_REQUEST_TYPE,
             &AuthRequest {
-                host: "registry.backfill.test".to_string(),
+                host: host.to_string(),
                 reference: reference.to_string(),
                 wwwauthenticate: vec![],
             },
@@ -456,6 +481,39 @@ mod tests {
         );
         assert_eq!(response.auth_type, AuthType::None as i32);
         assert!(response.username.is_empty() && response.secret.is_empty());
+    }
+
+    #[test]
+    fn credentials_go_only_to_the_reference_registry() {
+        let stored = base64::engine::general_purpose::STANDARD.encode("robot:s3cret");
+        set_runtime_auth(vec![
+            RuntimeAuthRequest {
+                registry: "origin.hostcheck.test:5000".to_string(),
+                auth: stored.clone(),
+                expires_in_seconds: None,
+            },
+            RuntimeAuthRequest {
+                registry: "docker.io/hostcheck/app".to_string(),
+                auth: stored,
+                expires_in_seconds: None,
+            },
+        ])
+        .unwrap();
+        let answer = |host: &str, reference: &str| {
+            decode_response(answer_auth(&auth_request_from(host, reference)).unwrap()).auth_type
+        };
+        let credentials = AuthType::Credentials as i32;
+        let anonymous = AuthType::None as i32;
+
+        let origin = "origin.hostcheck.test:5000/team/app:1";
+        assert_eq!(answer("origin.hostcheck.test:5000", origin), credentials);
+        assert_eq!(answer("mirror.hostcheck.test", origin), anonymous);
+        assert_eq!(answer("origin.hostcheck.test:5001", origin), anonymous);
+
+        let hub = "docker.io/hostcheck/app:3";
+        assert_eq!(answer("registry-1.docker.io", hub), credentials);
+        assert_eq!(answer("docker.io", hub), credentials);
+        assert_eq!(answer("mirror.hostcheck.test", hub), anonymous);
     }
 
     #[test]

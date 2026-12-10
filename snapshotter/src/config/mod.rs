@@ -432,6 +432,11 @@ pub enum ConfigError {
          drive the daemon. Remove the extra section(s)."
     )]
     MultiplePullBackends { configured: String },
+    #[error(
+        "[backends.registry].mirrors is not supported: the daemon pulls blobs from the \
+         image's own registry. Remove the setting."
+    )]
+    RegistryMirrorsUnsupported,
     #[error("[snapshotter.cgroup].memory_high ({memory_high}) exceeds memory_max ({memory_max})")]
     CgroupMemoryHighExceedsMax {
         memory_high: String,
@@ -1447,11 +1452,20 @@ impl BackendsConfig {
     /// - `[backends.localfs]` is reserved for the auto-accel sidecar path and is
     ///   never wired into the pull path, so a stray section is rejected rather
     ///   than ignored.
+    /// - `[backends.registry].mirrors` has no implementation in the storage
+    ///   registry backend, so a non-empty list is rejected.
     /// - At most one pull backend (registry / s3 / oss / http-proxy) may drive
     ///   the daemon; more than one is ambiguous.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.localfs.is_some() {
             return Err(ConfigError::LocalFsNotAPullBackend);
+        }
+        if self
+            .registry
+            .as_ref()
+            .is_some_and(|r| !r.mirrors.is_empty())
+        {
+            return Err(ConfigError::RegistryMirrorsUnsupported);
         }
         let pulls = self.pull_backends();
         if pulls.len() > 1 {
@@ -1489,7 +1503,9 @@ impl SnapshotterConfig {
 /// Registry backend configuration.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RegistryBackendConfig {
-    /// Mirror endpoints.
+    /// Not supported: the storage registry backend pulls from the image's own
+    /// registry only. Must stay empty; a non-empty list is rejected by
+    /// [`BackendsConfig::validate`] so no configured mirror is silently skipped.
     #[serde(default)]
     pub mirrors: Vec<String>,
     /// Skip TLS verification. Disables validation of the registry's serving
@@ -2502,6 +2518,23 @@ dir = "/var/lib/blobs"
         let config: SnapshotterConfig = toml::from_str(toml_str).expect("parse");
         let err = config.validate().expect_err("localfs must be rejected");
         assert!(matches!(err, ConfigError::LocalFsNotAPullBackend));
+    }
+
+    #[test]
+    fn validate_rejects_registry_mirrors() {
+        let toml_str = r#"
+[snapshotter]
+
+[backends.registry]
+mirrors = ["https://mirror.example.test"]
+"#;
+        let config: SnapshotterConfig = toml::from_str(toml_str).expect("parse");
+        let err = config.validate().expect_err("mirrors must be rejected");
+        assert!(matches!(err, ConfigError::RegistryMirrorsUnsupported));
+
+        let config: SnapshotterConfig =
+            toml::from_str("[snapshotter]\n\n[backends.registry]\n").expect("parse");
+        config.validate().expect("no mirrors is valid");
     }
 
     #[test]

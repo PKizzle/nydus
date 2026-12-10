@@ -1416,7 +1416,16 @@ impl DaemonSupervisor {
     /// Cache slugs that must never be garbage-collected: every in-memory
     /// instance plus every live persisted record. Records count because a
     /// crash-restart gap must not expose a rebuildable daemon's blobs to a
-    /// concurrently-ticking GC.
+    /// concurrently-ticking GC. So does every image whose start lock is held: a
+    /// daemon being (re)started opens its cache files before it is inserted or
+    /// recorded live, and evicting a data file under it while its chunk map
+    /// survives would serve the recreated sparse file's holes as data.
+    ///
+    /// The steps are ordered so a start finishing meanwhile is still caught: it
+    /// inserts and records itself live before releasing its lock, and the
+    /// records are read after the locks. Callers run the GC pass without
+    /// awaiting after this returns, so no start begins in between on the
+    /// supervisor's runtime thread.
     pub async fn protected_cache_slugs(&self) -> HashSet<String> {
         let mut protected: HashSet<String> = {
             let instances = self.instances.read().await;
@@ -1425,6 +1434,11 @@ impl DaemonSupervisor {
                 .map(|image_ref| slug_for(image_ref))
                 .collect()
         };
+        for (image_ref, lock) in self.start_locks.lock().await.iter() {
+            if lock.try_lock().is_none() {
+                protected.insert(slug_for(image_ref));
+            }
+        }
         for record in self.read_persisted_records() {
             if record.live {
                 protected.insert(record.slug);
@@ -7507,6 +7521,24 @@ mod tests {
         assert!(supervisor.evict_retained(&stopped).await.unwrap());
         assert!(!dir.exists());
         assert_eq!(supervisor.read_persisted_records(), vec![stopped]);
+    }
+
+    /// A daemon being started is neither inserted nor recorded live yet, so only its held start
+    /// lock keeps cache GC off the files it is opening.
+    #[compio::test]
+    async fn cache_gc_spares_an_image_being_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SnapshotterConfig::default();
+        config.snapshotter.root = tmp.path().to_path_buf();
+        let supervisor = DaemonSupervisor::new(config);
+        let image_ref = "registry.local/team/starting:1";
+        let slug = slug_for(image_ref);
+
+        let start_lock = supervisor.start_lock(image_ref).await;
+        let starting = start_lock.lock().await;
+        assert!(supervisor.protected_cache_slugs().await.contains(&slug));
+        drop(starting);
+        assert!(!supervisor.protected_cache_slugs().await.contains(&slug));
     }
 
     /// An explicit spawn waits for the image's start lock, so it cannot stage or mount while an

@@ -210,7 +210,7 @@ nydusd \
 
 On a node whose active driver is fanotify, the snapshotter serves both node-local auto-accel
 sidecars (localfs backend over containerd's content store) and nydus images pulled from a
-registry or object store (the configured pull backend, with the same credentials, mirrors and
+registry or object store (the configured pull backend, with the same credentials and
 timeouts the FUSE path uses) through fanotify. A pulled image is checked first
 (`serving_driver` and `kernel_mount_unfit`, `snapshotter/src/daemon/mod.rs`) at every start of
 its daemon, including restarts, recoveries, rebuilds and upgrades, and takes FUSE instead when
