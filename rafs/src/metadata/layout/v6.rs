@@ -84,6 +84,13 @@ pub fn block_bits_from_size(size: u64) -> Option<u8> {
 pub const EROFS_SUPER_OFFSET: u16 = 1024;
 /// Size of EROFS super block.
 pub const EROFS_SUPER_BLOCK_SIZE: u16 = 128;
+/// Image offset of the superblock's 16-byte `s_uuid`.
+///
+/// overlayfs records a copied-up file's origin as the lower filesystem's uuid plus an EROFS file
+/// handle (a nid), so the builder makes the uuid unique per image: the first 16 bytes of the
+/// SHA-256 of the image rendered with an all-zero uuid.
+pub const EROFS_SUPER_UUID_OFFSET: u64 =
+    EROFS_SUPER_OFFSET as u64 + std::mem::offset_of!(RafsV6SuperBlock, s_uuid) as u64;
 /// Size of extended super block, used for rafs v6 specific fields
 pub const EROFS_EXT_SUPER_BLOCK_SIZE: u16 = 256;
 /// EROFS device table offset.

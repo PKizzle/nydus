@@ -2420,6 +2420,9 @@ mod tests {
         fn as_any(&self) -> &dyn std::any::Any {
             &self.0
         }
+        fn as_bytes(&mut self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> {
+            Ok(std::borrow::Cow::Borrowed(self.0.get_ref()))
+        }
     }
 
     // A short write must be retried, not leave the rest of a directory or symlink unwritten.

@@ -235,17 +235,29 @@ mod tests {
     use super::*;
     use crate::attributes::Attributes;
     use crate::{Builder, ConversionType, Features, Prefetch, TarballBuilder, WhiteoutSpec};
+    use nydus_rafs::metadata::layout::v6::EROFS_SUPER_UUID_OFFSET;
 
     fn build_tar_with_name(version: RafsVersion, name: &str) -> Result<()> {
         let tmp = TempDir::new().unwrap();
-        let tar_path = tmp.path().join("layer.tar");
+        build_tar(tmp.path(), version, &[name]).map(|_| ())
+    }
+
+    // Builds a bootstrap of empty files `dir/<name>` in `dir`, returning its path.
+    fn build_tar(
+        dir: &std::path::Path,
+        version: RafsVersion,
+        names: &[&str],
+    ) -> Result<std::path::PathBuf> {
+        let tar_path = dir.join("layer.tar");
         let mut tar = tar::Builder::new(std::fs::File::create(&tar_path).unwrap());
-        let mut header = tar::Header::new_gnu();
-        header.set_size(0);
-        header.set_mode(0o644);
-        header.set_entry_type(tar::EntryType::Regular);
-        tar.append_data(&mut header, format!("dir/{name}"), &[][..])
-            .unwrap();
+        for name in names {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            tar.append_data(&mut header, format!("dir/{name}"), &[][..])
+                .unwrap();
+        }
         tar.into_inner().unwrap();
 
         let mut ctx = BuildContext::new(
@@ -267,13 +279,45 @@ mod tests {
             Attributes::default(),
         );
         ctx.fs_version = version;
-        let bootstrap = tmp.path().join("bootstrap");
+        let bootstrap = dir.join("bootstrap");
         let mut bootstrap_mgr =
-            BootstrapManager::new(Some(ArtifactStorage::SingleFile(bootstrap)), None);
+            BootstrapManager::new(Some(ArtifactStorage::SingleFile(bootstrap.clone())), None);
         let mut blob_mgr = BlobManager::new(digest::Algorithm::Sha256, false);
         TarballBuilder::new(ConversionType::TarToRafs)
             .build(&mut ctx, &mut bootstrap_mgr, &mut blob_mgr)
-            .map(|_| ())
+            .map(|_| bootstrap)
+    }
+
+    fn v6_uuid(image: &[u8]) -> [u8; 16] {
+        let at = EROFS_SUPER_UUID_OFFSET as usize;
+        image[at..at + 16].try_into().unwrap()
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "leaves a thread running at exit, which Miri reports as a leak"
+    )]
+    fn test_v6_uuid_is_hash_of_zero_uuid_image() {
+        let build = |names: &[&str]| {
+            let tmp = TempDir::new().unwrap();
+            std::fs::read(build_tar(tmp.path(), RafsVersion::V6, names).unwrap()).unwrap()
+        };
+        let a = build(&["f1", "f2", "f3"]);
+        let b = build(&["f0", "f1", "f2"]);
+
+        // Same input, byte-identical output.
+        assert_eq!(a, build(&["f1", "f2", "f3"]));
+        // Different trees, different uuids.
+        assert_ne!(v6_uuid(&a), v6_uuid(&b));
+
+        let uuid = v6_uuid(&a);
+        assert_ne!(uuid, [0u8; 16]);
+        let mut zeroed = a.clone();
+        let at = EROFS_SUPER_UUID_OFFSET as usize;
+        zeroed[at..at + 16].fill(0);
+        let digest = RafsDigest::from_buf(&zeroed, digest::Algorithm::Sha256);
+        assert_eq!(uuid, digest.data[..16]);
     }
 
     #[test]
