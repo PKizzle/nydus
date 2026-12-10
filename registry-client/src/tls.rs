@@ -60,6 +60,23 @@ pub fn client_config_with_extra_roots(
     Ok(Arc::new(config))
 }
 
+/// Process-wide rustls `ClientConfig` trusting the platform store only — what
+/// cyper's `use_rustls_default()` builds, including its `SSLKEYLOGFILE` hook.
+/// cyper builds that config per client, and on Linux the platform verifier
+/// reads and parses the whole system CA bundle each time; sharing one config
+/// keeps a single copy. CA bundle updates apply on restart.
+pub fn default_client_config() -> Result<Arc<rustls::ClientConfig>> {
+    use std::sync::OnceLock;
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(config.clone());
+    }
+    // A failed build is not cached, so a later client retries it.
+    let mut config = Arc::unwrap_or_clone(client_config_with_extra_roots(&[])?);
+    config.key_log = Arc::new(rustls::KeyLogFile::new());
+    Ok(CONFIG.get_or_init(|| Arc::new(config)).clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +114,20 @@ TPkOLsyiOpBJ239612rqvYAon3DdwuFIUmU=
     fn empty_input_still_builds_platform_config() {
         // No extra roots is valid: the platform store alone applies.
         assert!(client_config_with_extra_roots(&[]).is_ok());
+    }
+
+    #[test]
+    fn default_config_is_shared_and_custom_ca_is_not() {
+        let a = default_client_config().unwrap();
+        assert!(Arc::ptr_eq(&a, &default_client_config().unwrap()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, TEST_CA_PEM).unwrap();
+        assert!(!Arc::ptr_eq(
+            &a,
+            &client_config_with_extra_roots(&[ca]).unwrap()
+        ));
     }
 
     #[test]

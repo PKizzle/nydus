@@ -258,7 +258,7 @@ impl RegistryClient {
                 &opts.ca_cert_files,
             )?)
         } else {
-            Client::builder().use_rustls_default()
+            Client::builder().use_rustls(crate::tls::default_client_config()?)
         };
         // Use Cyper's portable resolver instead of relying on the OS resolver
         // implementation. In particular, macOS's dynamic resolver configuration
