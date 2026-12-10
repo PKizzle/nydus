@@ -61,6 +61,7 @@ run takeover-test "==== FANOTIFY TAKEOVER: PASS ===="
 run mount-health-probe-test "==== MOUNT-HEALTH PROBE: PASS ===="
 run precontent-cases "==== FANOTIFY PRE-CONTENT CASES: PASS ===="
 run export-block-test "==== EXPORT BLOCK (4096): PASS"
+run overlay-upper-reuse-test "==== OVERLAY UPPER REUSE: PASS ===="
 # Skips only on kernels without the feature (< 7.0, or built without page cache sharing).
 run inode-share-test "==== INODE SHARE: PASS ====" "==== INODE SHARE: SKIP (kernel $(uname -r) "
 

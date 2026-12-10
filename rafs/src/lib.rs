@@ -272,7 +272,8 @@ pub trait RafsIoWrite: Write + Seek + 'static {
 
     /// Return a slice to get all data written.
     ///
-    /// No more data should be written after calling as_bytes().
+    /// The bytes are a snapshot and the write position is unspecified afterwards: seek before
+    /// writing again.
     fn as_bytes(&mut self) -> std::io::Result<Cow<'_, [u8]>> {
         unimplemented!()
     }

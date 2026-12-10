@@ -966,7 +966,7 @@ mod tests {
             )]
         );
         assert_eq!(builder.blob_size, Some(4128));
-        tmp_dir.push("a99f3500c172fdd8314fa3303f528a7fc8d80126980393f4331547868c068cfd");
+        tmp_dir.push("f510b63ded8b1c14dfa1d8486606e35e04096cd289f1cbc69bce3ab5abd99a8b");
         assert_eq!(
             builder.bootstrap_path.unwrap(),
             tmp_dir.to_str().unwrap().to_string()
