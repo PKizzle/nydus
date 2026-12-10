@@ -1676,6 +1676,11 @@ pub async fn serve_with_supervisor(
     ));
     let (auto_zran, auto_accel_discovery, containerd_lookup_for_discovery, content_store_for_recon) =
         if config.snapshotter.auto_zran.enable {
+            let discovery = crate::auto_accel_sidecar::AutoAccelDiscovery::new(
+                content_store.clone(),
+                &config.snapshotter.root,
+                &config.snapshotter.peer_mirror,
+            );
             let deps = crate::auto_zran::ConversionDeps {
                 content_store: content_store.clone(),
                 containerd: config.snapshotter.containerd.clone(),
@@ -1685,6 +1690,7 @@ pub async fn serve_with_supervisor(
                     &config.snapshotter.containerd,
                     content_store.clone(),
                 ),
+                sidecar_locator: discovery.locator.clone(),
             };
             let auto_zran = AutoZranManager::start(&config.snapshotter.auto_zran, deps);
             // Back-fill the access_tracer's auto_zran link now that the
@@ -1714,11 +1720,6 @@ pub async fn serve_with_supervisor(
             {
                 compio::runtime::spawn(async move { selfcheck.run_loop().await }).detach();
             }
-            let discovery = crate::auto_accel_sidecar::AutoAccelDiscovery::new(
-                content_store.clone(),
-                &config.snapshotter.root,
-                &config.snapshotter.peer_mirror,
-            );
             (
                 auto_zran,
                 Some(discovery),

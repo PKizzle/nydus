@@ -96,6 +96,11 @@ pub struct SidecarLocator {
 }
 
 impl SidecarLocator {
+    /// Whether [`Self::resolve_or_pull`] can reach peers at all.
+    pub fn peer_mirror_enabled(&self) -> bool {
+        self.peer_mirror.is_some()
+    }
+
     pub fn new(
         content_store: ContentStoreClient,
         snapshotter_root: &Path,

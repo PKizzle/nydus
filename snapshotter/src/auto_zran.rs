@@ -15,6 +15,7 @@
 //! original, unchanged gzip layers — no tag change, no sha256 churn.
 
 use crate::access_tracer::AccessTracer;
+use crate::auto_accel_sidecar::SidecarLocator;
 use crate::config::{AutoZranConfig, ContainerdConfig, SchedClass as ConfigSchedClass};
 use crate::containerd_grpc::ContainerdFault;
 use crate::containerd_lookup::{ContainerdLookup, ManifestInfo, MissingLayers};
@@ -140,6 +141,7 @@ pub struct ConversionDeps {
     pub containerd_lookup: Arc<ContainerdLookup>,
     pub access_tracer: Arc<AccessTracer>,
     pub layer_backfill: LayerBackfill,
+    pub sidecar_locator: Arc<SidecarLocator>,
 }
 
 /// Which half of the two-stage conversion a job represents.
@@ -1071,6 +1073,26 @@ async fn run_conversion(
         return Ok(ConversionOutcome::Deferred);
     }
 
+    // A peer may already hold the finished sidecar while the prepare-time lookup missed it
+    // (a transient peer-mirror failure). Pulling it is far cheaper than converting locally.
+    let existing = if existing == SidecarState::Absent
+        && deps.sidecar_locator.peer_mirror_enabled()
+        && await_peer_sidecar(PEER_SIDECAR_ATTEMPTS, PEER_SIDECAR_RETRY, async || {
+            match deps.sidecar_locator.resolve_or_pull(&manifest_digest).await {
+                Ok(found) => found.is_some(),
+                Err(e) => {
+                    debug!(image = %job.image, error = %format!("{e:#}"), "auto-zran peer sidecar lookup failed");
+                    false
+                }
+            }
+        })
+        .await
+    {
+        existing_sidecar_state(deps, &image_name).await.0
+    } else {
+        existing
+    };
+
     info!(
         image = %job.image,
         stage = job.stage.tag(),
@@ -1108,6 +1130,30 @@ async fn run_conversion(
         }
     }
     .map(|()| ConversionOutcome::Completed)
+}
+
+/// Peer lookups before a job converts locally: the first runs at once, the others
+/// [`PEER_SIDECAR_RETRY`] apart. Spegel can resolve a provider without addresses for minutes
+/// after its peerstore drops them, and the wait also keeps the conversion off the node while
+/// the image's own pull and container start are still settling.
+const PEER_SIDECAR_ATTEMPTS: u32 = 6;
+const PEER_SIDECAR_RETRY: Duration = Duration::from_secs(60);
+
+/// Runs `probe` up to `attempts` times, `delay` apart, until it reports a sidecar.
+async fn await_peer_sidecar(
+    attempts: u32,
+    delay: Duration,
+    mut probe: impl AsyncFnMut() -> bool,
+) -> bool {
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            compio::time::sleep(delay).await;
+        }
+        if probe().await {
+            return true;
+        }
+    }
+    false
 }
 
 /// Stage 1: create + merge with an EMPTY prefetch list → a fully servable base
@@ -1767,6 +1813,23 @@ fn stage_key(stage: AutoZranStage, job_key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_sidecar_lookup_retries_until_found_or_out_of_attempts() {
+        let run = |found_on: u32, attempts: u32| {
+            let calls = std::cell::Cell::new(0);
+            let found = compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(await_peer_sidecar(attempts, Duration::ZERO, async || {
+                    calls.set(calls.get() + 1);
+                    calls.get() == found_on
+                }));
+            (found, calls.get())
+        };
+        assert_eq!(run(1, 3), (true, 1));
+        assert_eq!(run(3, 3), (true, 3));
+        assert_eq!(run(4, 3), (false, 3));
+    }
     use crate::nri::AccessProfileRecord;
 
     fn missing(digests: &[&str]) -> anyhow::Error {
