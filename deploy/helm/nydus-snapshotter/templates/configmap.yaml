@@ -28,6 +28,9 @@ data:
     retention_min_free = {{ .Values.config.retention.minFree | quote }}
     retention_idle_limit = {{ .Values.config.retention.idleLimit | quote }}
     borrow = {{ .Values.config.borrow }}
+    {{- with .Values.config.pendingFillTimeoutSecs }}
+    pending_fill_timeout_secs = {{ int . }}
+    {{- end }}
 
     [snapshotter.features]
     referrer_detect = {{ .Values.config.features.referrerDetect }}

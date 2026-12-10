@@ -174,6 +174,25 @@ Borrowing happens only between caches of the same backend: each cache dir names 
 the first time briefly creates a fanotify group (one of `fs.fanotify.max_user_groups`); an open
 that fails for such a limit is retried later with a backoff.
 
+## Waiting on another reader's fill
+
+When two reads need the same chunk, one fetches it and the other waits for that fill. The wait
+has a deadline: one per read request, however many chunks it waits on. A request still waiting
+at the deadline fails with a timeout (on the fanotify path the reader gets `EIO`). The default is
+120 seconds:
+
+```toml
+[snapshotter.cache]
+pending_fill_timeout_secs = 120   # 1 to 3600; unset is 120
+```
+
+Raise it when a slow link makes a single large fill take longer than that, so readers waiting on
+it are not failed while it is still making progress. The trade-off is on the fanotify path: a
+reader there is blocked in the kernel for as long as it waits, so when the backend stalls, a
+container's read hangs up to this long before it fails. The Helm chart sets it with
+`config.pendingFillTimeoutSecs`. The value reaches every daemon (fanotify, FUSE, block device)
+as `pending_fill_timeout_secs` in its file cache config when the daemon starts.
+
 ## CPU profiling: `perf` and `samply`
 
 For actual CPU profiling (where is the process spending time?), use a system sampling profiler

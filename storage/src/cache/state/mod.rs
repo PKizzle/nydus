@@ -55,6 +55,17 @@ mod noop_chunk_map;
 mod persist_map;
 mod range_map;
 
+/// Who made a pending mark: clearing by owner never removes a mark another reader made after
+/// the owner's was resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingOwner(u64);
+
+impl PendingOwner {
+    /// The owner of marks made by a map that does not track owners; clearing by it clears the
+    /// mark whoever made it.
+    pub const UNTRACKED: PendingOwner = PendingOwner(0);
+}
+
 /// Trait to track chunk readiness state.
 pub trait ChunkMap: Any + Send + Sync {
     /// Check whether the chunk is ready for use.
@@ -95,6 +106,17 @@ pub trait ChunkMap: Any + Send + Sync {
         self.check_ready_and_mark_pending(chunk)
     }
 
+    /// [Self::check_ready_and_mark_pending_until], returning the owner of the mark this call
+    /// made, or `None` if the chunk is ready.
+    fn check_ready_and_claim_until(
+        &self,
+        chunk: &dyn BlobChunkInfo,
+        deadline: Instant,
+    ) -> StorageResult<Option<PendingOwner>> {
+        let ready = self.check_ready_and_mark_pending_until(chunk, deadline)?;
+        Ok((!ready).then_some(PendingOwner::UNTRACKED))
+    }
+
     /// Set the chunk to ready for use and clear the pending state.
     fn set_ready_and_clear_pending(&self, _chunk: &dyn BlobChunkInfo) -> StorageResult<()> {
         panic!("no support of check_ready_and_mark_pending()");
@@ -103,6 +125,12 @@ pub trait ChunkMap: Any + Send + Sync {
     /// Clear the pending state of the chunk.
     fn clear_pending(&self, _chunk: &dyn BlobChunkInfo) {
         panic!("no support of clear_pending()");
+    }
+
+    /// [Self::clear_pending], only while the mark standing is `owner`'s: once it is resolved,
+    /// another reader's later mark of the chunk is not its to clear.
+    fn clear_pending_owned(&self, chunk: &dyn BlobChunkInfo, _owner: PendingOwner) {
+        self.clear_pending(chunk)
     }
 
     /// Check whether the implementation supports state persistence.
@@ -161,8 +189,26 @@ pub trait RangeMap: Send + Sync {
         Err(StorageError::Unsupported)
     }
 
+    /// [Self::check_range_ready_and_mark_pending], also returning the owner of the marks this
+    /// call made.
+    #[allow(clippy::type_complexity)]
+    fn check_range_ready_and_claim(
+        &self,
+        start: Self::I,
+        count: Self::I,
+    ) -> StorageResult<Option<(Vec<Self::I>, PendingOwner)>> {
+        Ok(self
+            .check_range_ready_and_mark_pending(start, count)?
+            .map(|marked| (marked, PendingOwner::UNTRACKED)))
+    }
+
     /// Clear the pending state for all chunks or data in the range.
     fn clear_range_pending(&self, _start: Self::I, _count: Self::I) {}
+
+    /// [Self::clear_range_pending], only for the marks in the range that are still `owner`'s.
+    fn clear_range_pending_owned(&self, start: Self::I, count: Self::I, _owner: PendingOwner) {
+        self.clear_range_pending(start, count)
+    }
 
     /// Wait for all chunks or data in the range to be ready until timeout.
     fn wait_for_range_ready(&self, _start: Self::I, _count: Self::I) -> StorageResult<bool> {

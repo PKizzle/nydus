@@ -32,7 +32,7 @@ use nydus_utils::{DelayType, Delayer, FileRangeReader, compress, round_up_usize}
 
 use crate::backend::BlobReader;
 use crate::cache::borrow::{Lender, count_borrowed, has_data};
-use crate::cache::state::{ChunkMap, RangeMap};
+use crate::cache::state::{ChunkMap, PendingOwner, RangeMap};
 use crate::cache::worker::{AsyncPrefetchConfig, AsyncPrefetchMessage, AsyncWorkerMgr};
 use crate::cache::{BlobCache, BlobIoMergeState, CasMgr};
 use crate::device::{
@@ -331,6 +331,8 @@ pub(crate) struct FileCacheEntry {
     // Amplified user IO request batch size to read data from remote storage backend / local cache.
     pub(crate) user_io_batch_size: u32,
     pub(crate) prefetch_config: Arc<AsyncPrefetchConfig>,
+    // How long one request waits for other threads' fills, the same limit `chunk_map` applies.
+    pub(crate) fill_wait: Duration,
 }
 
 /// Whether chunk `index` of `count`, as `get` returns them, starts after the previous chunk ends
@@ -536,12 +538,6 @@ impl BootstrapDigests {
     }
 }
 
-/// The deadline for one request's waits on other threads' fills, however many chunks it waits
-/// for: see [SINGLE_INFLIGHT_WAIT_TIMEOUT](crate::cache::SINGLE_INFLIGHT_WAIT_TIMEOUT).
-fn fill_wait_deadline() -> Instant {
-    Instant::now() + Duration::from_millis(crate::cache::SINGLE_INFLIGHT_WAIT_TIMEOUT)
-}
-
 /// A data file's change time and size as one value, for [RangeMap::is_verified].
 pub(crate) fn data_file_stamp(file: &File) -> StorageResult<u64> {
     data_file_times(file).map(|(_, stamp)| stamp)
@@ -560,6 +556,12 @@ fn data_file_times(file: &File) -> StorageResult<(u64, u64)> {
 }
 
 impl FileCacheEntry {
+    /// The deadline for one request's waits on other threads' fills, however many chunks it
+    /// waits for.
+    fn fill_wait_deadline(&self) -> Instant {
+        Instant::now() + self.fill_wait
+    }
+
     fn data_stamp(&self) -> StorageResult<u64> {
         data_file_stamp(&self.file)
     }
@@ -1226,7 +1228,8 @@ impl BlobCache for FileCacheEntry {
 
     fn prefetch_range(&self, range: &BlobIoRange) -> StorageResult<usize> {
         let mut pending = Vec::with_capacity(range.chunks.len());
-        let deadline = fill_wait_deadline();
+        let mut owners = Vec::with_capacity(range.chunks.len());
+        let deadline = self.fill_wait_deadline();
         if !self.chunk_map.is_persist() {
             let mut d_size = 0;
             for c in range.chunks.iter() {
@@ -1237,13 +1240,12 @@ impl BlobCache for FileCacheEntry {
             for c in range.chunks.iter() {
                 // Only a chunk this call marked is its to fill: one that is ready, or still in
                 // another thread's fill at the deadline, is skipped, never filled or released here.
-                if !matches!(
-                    self.chunk_map
-                        .check_ready_and_mark_pending_until(c.as_ref(), deadline),
-                    Ok(false)
-                ) {
+                let Ok(Some(owner)) = self
+                    .chunk_map
+                    .check_ready_and_claim_until(c.as_ref(), deadline)
+                else {
                     continue;
-                }
+                };
 
                 // For digested chunk map, we must check whether the cached data is valid because
                 // the digested chunk map cannot persist readiness state.
@@ -1252,18 +1254,21 @@ impl BlobCache for FileCacheEntry {
                     // The cached data is valid, set the chunk as ready.
                     Ok(_v) => self.update_chunk_pending_status(c.as_ref(), true),
                     // The cached data is invalid, queue the chunk for reading from backend.
-                    Err(_e) => pending.push(c.clone()),
+                    Err(_e) => {
+                        pending.push(c.clone());
+                        owners.push(owner);
+                    }
                 }
             }
         } else {
             for c in range.chunks.iter() {
                 // As above: fill only the chunks this call marked.
-                if matches!(
-                    self.chunk_map
-                        .check_ready_and_mark_pending_until(c.as_ref(), deadline),
-                    Ok(false)
-                ) {
+                if let Ok(Some(owner)) = self
+                    .chunk_map
+                    .check_ready_and_claim_until(c.as_ref(), deadline)
+                {
                     pending.push(c.clone());
+                    owners.push(owner);
                 }
             }
         }
@@ -1271,7 +1276,7 @@ impl BlobCache for FileCacheEntry {
         // Readers of a chunk whose mark nobody clears wait for a fill that never comes.
         let mut marks = PendingMarks::new(
             self.chunk_map.as_ref(),
-            pending.iter().map(|c| c.as_ref()).collect(),
+            pending.iter().map(|c| c.as_ref()).zip(owners).collect(),
         );
         let mut total_size = 0;
         let mut start = 0;
@@ -1371,23 +1376,26 @@ impl BlobCache for FileCacheEntry {
             return Ok(false);
         }
 
-        // Mark as pending (returns true if already ready, false if now pending)
-        match self.chunk_map.check_ready_and_mark_pending(chunk) {
-            Ok(true) => return Ok(false), // Already ready
-            Ok(false) => {}               // Marked pending, proceed
+        // Mark as pending (`None` if already ready)
+        let owner = match self
+            .chunk_map
+            .check_ready_and_claim_until(chunk, self.fill_wait_deadline())
+        {
+            Ok(None) => return Ok(false), // Already ready
+            Ok(Some(owner)) => owner,     // Marked pending, proceed
             Err(e) => {
                 return Err(StorageError::InvalidState(format!(
                     "failed to mark chunk pending: {:?}",
                     e
                 )));
             }
-        }
+        };
 
         // All fallible operations are inside this closure so that
         // update_chunk_pending_status is always called on any error path,
         // preventing chunks from being permanently stuck in pending state;
         // the guard covers an unwind.
-        let mark = PendingMarks::new(self.chunk_map.as_ref(), vec![chunk]);
+        let mark = PendingMarks::new(self.chunk_map.as_ref(), vec![(chunk, owner)]);
         let result = (|| -> StorageResult<()> {
             if self.is_raw_data {
                 // Cache stores compressed data directly
@@ -1747,7 +1755,7 @@ impl FileCacheEntry {
         })?;
         let chunk_index = chunks[0].id();
         let count = chunks.len() as u32;
-        let pending = match bitmap.check_range_ready_and_mark_pending(chunk_index, count)? {
+        let (pending, owner) = match bitmap.check_range_ready_and_claim(chunk_index, count)? {
             None => return Ok(()),
             Some(v) => v,
         };
@@ -1758,6 +1766,7 @@ impl FileCacheEntry {
             bitmap,
             chunks,
             pending: vec![false; count as usize],
+            owner,
         };
         for chunk_id in pending.iter() {
             status.pending[(*chunk_id - chunk_index) as usize] = true;
@@ -1854,7 +1863,7 @@ impl FileCacheEntry {
         }
 
         // One deadline for every wait on other threads' fills below.
-        let deadline = fill_wait_deadline();
+        let deadline = self.fill_wait_deadline();
         if !bitmap.wait_for_range_ready_until(chunk_index, count, deadline)? {
             if prefetch {
                 return Err(StorageError::InvalidData(format!(
@@ -1867,13 +1876,16 @@ impl FileCacheEntry {
             for chunk in chunks {
                 match self
                     .chunk_map
-                    .check_ready_and_mark_pending_until(chunk.as_ref(), deadline)
+                    .check_ready_and_claim_until(chunk.as_ref(), deadline)
                 {
                     Err(e) => return Err(e),
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(None) => {}
+                    Ok(Some(owner)) => {
                         info!("retry for failed chunk, {}", chunk.id());
-                        let mark = PendingMarks::new(self.chunk_map.as_ref(), vec![chunk.as_ref()]);
+                        let mark = PendingMarks::new(
+                            self.chunk_map.as_ref(),
+                            vec![(chunk.as_ref(), owner)],
+                        );
                         let mut buf = alloc_buf(chunk.uncompressed_size() as usize);
                         self.read_chunk_from_backend(chunk.as_ref(), &mut buf)?;
                         self.backend_served.store(true, Ordering::Release);
@@ -2062,7 +2074,7 @@ impl FileCacheEntry {
 
         trace!("dispatch single io range {:?}", req);
         let mut blob_cci = BlobCCI::new();
-        let deadline = fill_wait_deadline();
+        let deadline = self.fill_wait_deadline();
         for (i, chunk) in req.chunks.iter().enumerate() {
             // The reassignment lives behind `dedup` (a default feature, but disableable —
             // e.g. clib's feature set), so the `mut` is unused in some builds only.
@@ -2819,34 +2831,39 @@ impl FileIoMergeState {
 ///
 /// Dropping it clears the marks still standing: an early return or a panic would otherwise
 /// leave them for every later read of those chunks to wait on until the in-flight timeout.
+/// Only `owner`'s marks are cleared, so a chunk resolved behind its back and marked again by
+/// another reader keeps that reader's mark.
 struct PendingChunks<'a> {
     bitmap: &'a dyn RangeMap<I = u32>,
     chunks: &'a [Arc<dyn BlobChunkInfo>],
     pending: Vec<bool>,
+    owner: PendingOwner,
 }
 
 impl Drop for PendingChunks<'_> {
     fn drop(&mut self) {
         for (chunk, pending) in self.chunks.iter().zip(&self.pending) {
             if *pending {
-                self.bitmap.clear_range_pending(chunk.id(), 1);
+                self.bitmap
+                    .clear_range_pending_owned(chunk.id(), 1, self.owner);
             }
         }
     }
 }
 
-/// Chunks marked in flight through [ChunkMap::check_ready_and_mark_pending], of which the first
-/// `resolved` are cached or released by their filler.
+/// Chunks marked in flight through [ChunkMap::check_ready_and_claim_until], with the owner of
+/// each mark, of which the first `resolved` are cached or released by their filler.
 ///
-/// Dropping it clears the marks of the rest, however the fill ends, an unwind included.
+/// Dropping it clears the marks of the rest that are still their owner's, however the fill
+/// ends, an unwind included.
 struct PendingMarks<'a> {
     map: &'a dyn ChunkMap,
-    chunks: Vec<&'a dyn BlobChunkInfo>,
+    chunks: Vec<(&'a dyn BlobChunkInfo, PendingOwner)>,
     resolved: usize,
 }
 
 impl<'a> PendingMarks<'a> {
-    fn new(map: &'a dyn ChunkMap, chunks: Vec<&'a dyn BlobChunkInfo>) -> Self {
+    fn new(map: &'a dyn ChunkMap, chunks: Vec<(&'a dyn BlobChunkInfo, PendingOwner)>) -> Self {
         Self {
             map,
             chunks,
@@ -2862,8 +2879,8 @@ impl<'a> PendingMarks<'a> {
 
 impl Drop for PendingMarks<'_> {
     fn drop(&mut self) {
-        for chunk in &self.chunks[self.resolved.min(self.chunks.len())..] {
-            self.map.clear_pending(*chunk);
+        for (chunk, owner) in &self.chunks[self.resolved.min(self.chunks.len())..] {
+            self.map.clear_pending_owned(*chunk, *owner);
         }
     }
 }
@@ -2899,6 +2916,7 @@ mod tests {
                 bitmap: &cleared,
                 chunks: &chunks,
                 pending: vec![true, true, false],
+                owner: super::PendingOwner::UNTRACKED,
             };
             status.pending[0] = false; // resolved before the failure
             panic!("fill failed");
@@ -2926,11 +2944,14 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        for chunk in &chunks {
-            assert!(!map.check_ready_and_mark_pending(chunk).unwrap());
-        }
+        let deadline = std::time::Instant::now();
+        let claim = |chunk: &MockChunkInfo| map.check_ready_and_claim_until(chunk, deadline);
+        let marks: Vec<_> = chunks
+            .iter()
+            .map(|c| (c as _, claim(c).unwrap().unwrap()))
+            .collect();
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut marks = PendingMarks::new(&map, chunks.iter().map(|c| c as _).collect());
+            let mut marks = PendingMarks::new(&map, marks);
             marks.resolved = 1;
             panic!("decoder panicked");
         }));
@@ -2938,9 +2959,68 @@ mod tests {
         let pending: Vec<bool> = chunks.iter().map(|c| map.is_pending(c).unwrap()).collect();
         assert_eq!(pending, vec![true, false, false]);
 
-        assert!(!map.check_ready_and_mark_pending(&chunks[1]).unwrap());
-        PendingMarks::new(&map, vec![&chunks[1]]).resolve_all();
+        let owner = claim(&chunks[1]).unwrap().unwrap();
+        PendingMarks::new(&map, vec![(&chunks[1], owner)]).resolve_all();
         assert!(map.is_pending(&chunks[1]).unwrap());
+    }
+
+    /// A guard whose mark was resolved behind its back, and claimed again by another reader,
+    /// leaves that reader's mark standing when it drops.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
+    fn pending_guards_never_clear_a_successors_mark() {
+        use super::{BlobChunkInfo, ChunkMap, PendingChunks, PendingMarks, RangeMap};
+        use crate::cache::state::{BlobStateMap, IndexedChunkMap};
+        use crate::test::MockChunkInfo;
+        use std::sync::Arc;
+
+        let tmp = vmm_sys_util::tempfile::TempFile::new().unwrap();
+        let map = BlobStateMap::from(
+            IndexedChunkMap::new(tmp.as_path().to_str().unwrap(), 8, true).unwrap(),
+        );
+        let chunks: Vec<Arc<dyn BlobChunkInfo>> = (0..2)
+            .map(|index| {
+                Arc::new(MockChunkInfo {
+                    index,
+                    ..Default::default()
+                }) as Arc<dyn BlobChunkInfo>
+            })
+            .collect();
+        let deadline = std::time::Instant::now();
+
+        // Single-chunk marks: A's mark is cleared by someone else and B claims the chunk.
+        let a = map
+            .check_ready_and_claim_until(chunks[0].as_ref(), deadline)
+            .unwrap()
+            .unwrap();
+        let guard = PendingMarks::new(&map, vec![(chunks[0].as_ref(), a)]);
+        map.clear_pending(chunks[0].as_ref());
+        let b = map
+            .check_ready_and_claim_until(chunks[0].as_ref(), deadline)
+            .unwrap()
+            .unwrap();
+        assert_ne!(a, b);
+        drop(guard);
+        assert!(map.is_pending(chunks[0].as_ref()).unwrap());
+        drop(PendingMarks::new(&map, vec![(chunks[0].as_ref(), b)]));
+        assert!(!map.is_pending(chunks[0].as_ref()).unwrap());
+
+        // Range marks, the same way.
+        let (marked, a) = map.check_range_ready_and_claim(1, 1).unwrap().unwrap();
+        assert_eq!(marked, vec![1]);
+        let guard = PendingChunks {
+            bitmap: &map,
+            chunks: &chunks[1..],
+            pending: vec![true],
+            owner: a,
+        };
+        map.clear_range_pending(1, 1);
+        let (marked, b) = map.check_range_ready_and_claim(1, 1).unwrap().unwrap();
+        assert_eq!(marked, vec![1]);
+        drop(guard);
+        assert!(map.is_pending(chunks[1].as_ref()).unwrap());
+        map.clear_range_pending_owned(1, 1, b);
+        assert!(!map.is_pending(chunks[1].as_ref()).unwrap());
     }
 
     /// A chunk overlapping or sharing a start with a neighbour is not the only one covering its
