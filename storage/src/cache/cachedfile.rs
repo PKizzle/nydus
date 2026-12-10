@@ -556,8 +556,9 @@ fn data_file_times(file: &File) -> StorageResult<(u64, u64)> {
 }
 
 impl FileCacheEntry {
-    /// The deadline for one request's waits on other threads' fills, however many chunks it
-    /// waits for.
+    /// The deadline for the waits on other threads' fills of one run of adjacent chunks,
+    /// however many of them it waits for. Each run of a request takes its own: its own fetches
+    /// before a later run must not eat into that run's wait.
     fn fill_wait_deadline(&self) -> Instant {
         Instant::now() + self.fill_wait
     }
@@ -1380,7 +1381,15 @@ impl BlobCache for FileCacheEntry {
             let mut state = FileIoMergeState::new();
             let mut cursor = MemSliceCursor::new(buffers);
             let req = BlobIoRange::new(&iovec.bi_vec[0], 1);
-            self.dispatch_one_range(&req, &mut cursor, &mut state, PendingOwner::new())
+            let owner = PendingOwner::new();
+            // As in `read_iter`: a failed dispatch leaves none of this read's marks behind, or
+            // every later reader of those chunks waits out the fill timeout.
+            self.dispatch_one_range(&req, &mut cursor, &mut state, owner)
+                .inspect_err(|_e| {
+                    for chunk in &req.chunks {
+                        self.chunk_map.clear_pending(chunk.as_ref(), owner);
+                    }
+                })
         } else {
             self.read_iter(&mut iovec.bi_vec, buffers)
         }
@@ -4565,6 +4574,54 @@ mod borrow_tests {
             Some(true),
             "the read cleared another reader's mark"
         );
+    }
+
+    /// A single-bio read that fails after marking its chunk leaves no mark behind, so the next
+    /// reader takes the chunk at once instead of waiting out the fill timeout.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
+    fn a_failed_read_leaves_no_mark() {
+        use crate::device::{BlobChunkFlags, BlobIoChunk, BlobIoDesc, BlobIoVec};
+
+        let root = TempDir::new().unwrap();
+        let info = blob_info();
+        let a = Image::plain(root.path(), "a");
+        // A batch chunk without blob meta: the dispatch fails after the chunk is marked.
+        let chunk: Arc<dyn BlobChunkInfo> = Arc::new(MockChunkInfo {
+            index: 1,
+            flags: BlobChunkFlags::BATCH,
+            compress_size: CHUNK as u32,
+            uncompress_size: CHUNK as u32,
+            compress_offset: CHUNK,
+            uncompress_offset: CHUNK,
+            ..Default::default()
+        });
+        let mut iovec = BlobIoVec::new(info.clone());
+        iovec.push(BlobIoDesc::new(
+            info.clone(),
+            BlobIoChunk::from(chunk.clone()),
+            0,
+            CHUNK as u32,
+            true,
+        ));
+        let mut buf = vec![0u8; CHUNK as usize];
+        // SAFETY: `buf` outlives the read and is not otherwise accessed during it.
+        let slice = unsafe { FileVolatileSlice::from_raw_ptr(buf.as_mut_ptr(), buf.len()) };
+        assert!(a.entry.read(&mut iovec, &[slice]).is_err());
+        assert!(
+            !a.entry.chunk_map.is_pending(chunk.as_ref()).unwrap(),
+            "the failed read left its mark"
+        );
+        let started = Instant::now();
+        let next = PendingOwner::new();
+        assert!(
+            !a.entry
+                .chunk_map
+                .check_ready_and_mark_pending(chunk.as_ref(), next)
+                .unwrap()
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        a.entry.chunk_map.clear_pending(chunk.as_ref(), next);
     }
 
     /// Descriptors of this process open on `path`.

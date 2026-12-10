@@ -177,8 +177,9 @@ that fails for such a limit is retried later with a backoff.
 ## Waiting on another reader's fill
 
 When two reads need the same chunk, one fetches it and the other waits for that fill. The wait
-has a deadline: one per read request, however many chunks it waits on. A request still waiting
-at the deadline fails with a timeout (on the fanotify path the reader gets `EIO`). The default is
+has a deadline: one per run of adjacent chunks a read covers, however many chunks of the run it
+waits on, so a read spanning several runs can wait that long for each. A read still waiting at
+the deadline fails with a timeout (on the fanotify path the reader gets `EIO`). The default is
 120 seconds:
 
 ```toml

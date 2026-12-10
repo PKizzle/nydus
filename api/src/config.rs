@@ -938,11 +938,11 @@ pub struct FileCacheConfig {
     /// cache's own digest before use. Empty turns borrowing off.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub borrow_from: Vec<String>,
-    /// Seconds a read waits for other readers' fills of the chunks it needs, one deadline for
-    /// the whole request, before it fails; 1 to [MAX_PENDING_FILL_TIMEOUT_SECS], unset is 120.
-    /// A longer wait lets a slow link finish a large fill instead of failing its other readers,
-    /// but on the fanotify path such a reader stays blocked in the kernel that long when the
-    /// backend stalls.
+    /// Seconds a read waits for other readers' fills of the chunks it needs before it fails,
+    /// one deadline per run of adjacent chunks the read covers, so a read spanning several runs
+    /// can wait that long for each; 1 to [MAX_PENDING_FILL_TIMEOUT_SECS], unset is 120. A longer
+    /// wait lets a slow link finish a large fill instead of failing its other readers, but on the
+    /// fanotify path such a reader stays blocked in the kernel that long when the backend stalls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_fill_timeout_secs: Option<u64>,
 }
