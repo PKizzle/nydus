@@ -96,6 +96,11 @@ pub struct SidecarLocator {
 }
 
 impl SidecarLocator {
+    /// Whether [`Self::resolve_or_pull`] can reach peers at all.
+    pub fn peer_mirror_enabled(&self) -> bool {
+        self.peer_mirror.is_some()
+    }
+
     pub fn new(
         content_store: ContentStoreClient,
         snapshotter_root: &Path,
@@ -150,6 +155,15 @@ impl SidecarLocator {
         &self,
         manifest_digest: &str,
     ) -> Result<Option<AutoAccelManifest>> {
+        Ok(self.resolve_or_pull_outcome(manifest_digest).await?.0)
+    }
+
+    /// [`Self::resolve_or_pull`], also returning the peer pull's outcome when one ran (no
+    /// Image record was found locally).
+    pub async fn resolve_or_pull_outcome(
+        &self,
+        manifest_digest: &str,
+    ) -> Result<(Option<AutoAccelManifest>, Option<PullOutcome>)> {
         let image_name = crate::auto_zran::auto_accel_image_name(manifest_digest);
 
         let mut resolved = self
@@ -161,11 +175,13 @@ impl SidecarLocator {
                 None
             });
 
+        let mut pulled = None;
         if resolved.is_none() {
             // Drive a direct HTTPS pull through the peer mirror. If any mirror has
             // the image record, this brings everything down in one
             // transfer.
-            match self.peer_pull(manifest_digest, &image_name).await {
+            let outcome = self.peer_pull(manifest_digest, &image_name).await;
+            match &outcome {
                 PullOutcome::Ok => {
                     info!(image_name = %image_name, "auto-accel pulled via peer mirror");
                     resolved = self
@@ -177,8 +193,8 @@ impl SidecarLocator {
                             None
                         });
                 }
-                PullOutcome::NotFound => {
-                    debug!(image_name = %image_name, "no mirror has this sidecar; falling back to label scan");
+                PullOutcome::NotFound | PullOutcome::NoProvider => {
+                    debug!(image_name = %image_name, ?outcome, "no mirror has this sidecar; falling back to label scan");
                 }
                 PullOutcome::RegistryError { status, body } => {
                     // Real configuration failure — surface loudly. Without
@@ -202,6 +218,7 @@ impl SidecarLocator {
                     debug!(image_name = %image_name, "peer mirror disabled or unconfigured; cross-node discovery skipped");
                 }
             }
+            pulled = Some(outcome);
         }
 
         let blob = match resolved {
@@ -213,7 +230,7 @@ impl SidecarLocator {
                 )];
                 let blobs = self.content_store.list_with_filters(filters).await?;
                 let Some(blob) = pick_latest_manifest(&blobs).cloned() else {
-                    return Ok(None);
+                    return Ok((None, pulled));
                 };
                 blob
             }
@@ -240,14 +257,14 @@ impl SidecarLocator {
                 got = manifest.subject_manifest_digest,
                 "auto-accel manifest subject mismatch; ignoring"
             );
-            return Ok(None);
+            return Ok((None, pulled));
         }
         if manifest.version != AUTO_ACCEL_MANIFEST_VERSION {
             debug!(
                 version = manifest.version,
                 "auto-accel manifest version is not the one this snapshotter serves; ignoring"
             );
-            return Ok(None);
+            return Ok((None, pulled));
         }
         info!(
             subject = manifest_digest,
@@ -255,7 +272,7 @@ impl SidecarLocator {
             indexes = manifest.zran_indexes.len(),
             "auto-accel sidecar discovered"
         );
-        Ok(Some(manifest))
+        Ok((Some(manifest), pulled))
     }
 
     /// Stage a backend directory with symlinks to all referenced blobs in
@@ -485,6 +502,7 @@ async fn fetch_peer_sidecar(
         FetchResult::Ok(b) => Ok(b),
         FetchResult::Outcome(o) => Err(o),
         FetchResult::NotFound => Err(PullOutcome::NotFound),
+        FetchResult::NoProvider => Err(PullOutcome::NoProvider),
         FetchResult::Error { status, body } => Err(PullOutcome::RegistryError { status, body }),
     };
 
@@ -524,7 +542,13 @@ async fn fetch_peer_sidecar(
     });
     let mut blobs = Vec::with_capacity(oci.layers.len() + 1);
     for (desc, role, layer_digest) in std::iter::once(config).chain(layers) {
-        let bytes = fetch(format!("/v2/{repo}/blobs/{}", desc.digest), None, desc.size).await?;
+        // Only the manifest lookup tells whether a peer advertises the sidecar.
+        let bytes = fetch(format!("/v2/{repo}/blobs/{}", desc.digest), None, desc.size)
+            .await
+            .map_err(|o| match o {
+                PullOutcome::NoProvider => PullOutcome::NotFound,
+                o => o,
+            })?;
         // Unverified bytes would be committed under their own (wrong) digest:
         // the Image record registers, `resolve_or_pull` never re-pulls, and
         // `stage()` fails on the missing real digest forever.

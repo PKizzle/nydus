@@ -12,6 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Top-level configuration loaded from `/etc/nydus/config.toml`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -458,6 +459,12 @@ pub enum ConfigError {
     InvalidPendingFillTimeout(#[source] nydus_api::ConfigError),
     #[error("invalid [snapshotter.cgroup].{field} value {value:?}: {reason}")]
     InvalidCgroupMemorySetting {
+        field: &'static str,
+        value: String,
+        reason: String,
+    },
+    #[error("invalid [snapshotter.auto_zran].{field} value {value:?}: {reason}")]
+    InvalidAutoZranSetting {
         field: &'static str,
         value: String,
         reason: String,
@@ -1045,6 +1052,15 @@ pub struct AutoZranConfig {
     /// probe per pass. Set to `false` to opt out of the recovery sweep entirely.
     #[serde(default = "default_true")]
     pub reoptimize_stuck_base: bool,
+    /// How long a job with no local sidecar keeps asking the peer mirror for one before it
+    /// converts locally (`30s`, `10m`, `1h`; `0s` disables the wait). The wait ends early when
+    /// the sidecar arrives, and when two consecutive lookups report that no node advertises
+    /// it. See "Waiting for a peer's sidecar" in docs/operations.md.
+    #[serde(default = "default_auto_zran_peer_sidecar_wait")]
+    pub peer_sidecar_wait: String,
+    /// Interval between those lookups. Must not be zero.
+    #[serde(default = "default_auto_zran_peer_sidecar_retry")]
+    pub peer_sidecar_retry: String,
     /// File-access capture (tracing) configuration. Tied to `enable`.
     #[serde(default)]
     pub capture: AccessCaptureConfig,
@@ -1061,9 +1077,39 @@ impl Default for AutoZranConfig {
             work_dir: default_auto_zran_work_dir(),
             sandbox: true,
             reoptimize_stuck_base: true,
+            peer_sidecar_wait: default_auto_zran_peer_sidecar_wait(),
+            peer_sidecar_retry: default_auto_zran_peer_sidecar_retry(),
             capture: AccessCaptureConfig::default(),
         }
     }
+}
+
+impl AutoZranConfig {
+    /// The parsed [`Self::peer_sidecar_wait`].
+    pub fn peer_sidecar_wait(&self) -> Result<Duration, ConfigError> {
+        auto_zran_duration("peer_sidecar_wait", &self.peer_sidecar_wait)
+    }
+
+    /// The parsed [`Self::peer_sidecar_retry`], never zero.
+    pub fn peer_sidecar_retry(&self) -> Result<Duration, ConfigError> {
+        let retry = auto_zran_duration("peer_sidecar_retry", &self.peer_sidecar_retry)?;
+        if retry.is_zero() {
+            return Err(ConfigError::InvalidAutoZranSetting {
+                field: "peer_sidecar_retry",
+                value: self.peer_sidecar_retry.clone(),
+                reason: "must not be zero".to_string(),
+            });
+        }
+        Ok(retry)
+    }
+}
+
+fn auto_zran_duration(field: &'static str, value: &str) -> Result<Duration, ConfigError> {
+    crate::cache::parse_duration(value).map_err(|e| ConfigError::InvalidAutoZranSetting {
+        field,
+        value: value.to_string(),
+        reason: e.to_string(),
+    })
 }
 
 /// OS-portable I/O scheduling class for low-priority background work.
@@ -1485,6 +1531,8 @@ impl SnapshotterConfig {
         self.backends.validate()?;
         self.snapshotter.cgroup.memory_controls()?;
         crate::retention::Policy::from_config(&self.snapshotter.cache)?;
+        self.snapshotter.auto_zran.peer_sidecar_wait()?;
+        self.snapshotter.auto_zran.peer_sidecar_retry()?;
         crate::daemon::config_builder::file_cache_options(self)
             .pending_fill_timeout()
             .map_err(ConfigError::InvalidPendingFillTimeout)?;
@@ -1685,6 +1733,12 @@ fn default_auto_zran_nydus_image() -> PathBuf {
 }
 fn default_auto_zran_queue_depth() -> usize {
     128
+}
+fn default_auto_zran_peer_sidecar_wait() -> String {
+    "5m".to_string()
+}
+fn default_auto_zran_peer_sidecar_retry() -> String {
+    "10s".to_string()
 }
 fn default_auto_zran_nice() -> i32 {
     19
@@ -2167,6 +2221,51 @@ min_files = 5
         assert_eq!(config.snapshotter.auto_zran.capture.min_files, 5);
         // Absent from the TOML above → the default-on Base-recovery sweep.
         assert!(config.snapshotter.auto_zran.reoptimize_stuck_base);
+        assert_eq!(
+            config.snapshotter.auto_zran.peer_sidecar_wait().unwrap(),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            config.snapshotter.auto_zran.peer_sidecar_retry().unwrap(),
+            Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn peer_sidecar_timings_parse_and_reject_garbage() {
+        let parse = |key: &str, value: &str| {
+            let config: SnapshotterConfig =
+                toml::from_str(&format!("[snapshotter.auto_zran]\n{key} = \"{value}\"\n")).unwrap();
+            config.validate().map(|()| {
+                let auto_zran = &config.snapshotter.auto_zran;
+                (
+                    auto_zran.peer_sidecar_wait().unwrap(),
+                    auto_zran.peer_sidecar_retry().unwrap(),
+                )
+            })
+        };
+        assert_eq!(parse("peer_sidecar_wait", "0s").unwrap().0, Duration::ZERO);
+        assert_eq!(
+            parse("peer_sidecar_wait", "90s").unwrap().0,
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            parse("peer_sidecar_retry", "1m").unwrap().1,
+            Duration::from_secs(60)
+        );
+        for (key, value) in [
+            ("peer_sidecar_wait", "10 minutes"),
+            ("peer_sidecar_retry", "0s"),
+            ("peer_sidecar_retry", "10"),
+        ] {
+            assert!(
+                matches!(
+                    parse(key, value),
+                    Err(ConfigError::InvalidAutoZranSetting { field, .. }) if field == key
+                ),
+                "{key} = {value:?}"
+            );
+        }
     }
 
     #[test]
