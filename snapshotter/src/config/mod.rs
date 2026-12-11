@@ -1022,8 +1022,9 @@ pub struct AutoZranConfig {
     /// Unix niceness for conversion subprocesses. Higher means lower CPU priority.
     #[serde(default = "default_auto_zran_nice")]
     pub nice: i32,
-    /// OS-portable I/O scheduling class for conversion subprocesses. `idle`
-    /// uses `ionice -c 3` on Linux and `taskpolicy -c utility` on macOS;
+    /// OS-portable scheduling class for conversion subprocesses. `idle` uses `ionice -c 3` and
+    /// `nice` on Linux, and moves each subprocess into an idle systemd scope at the top of the
+    /// cgroup hierarchy (`cpu.idle=1`) where systemd allows it; `taskpolicy -c utility` on macOS.
     /// `normal` runs without explicit scheduling override.
     #[serde(default)]
     pub sched_class: SchedClass,

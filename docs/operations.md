@@ -194,10 +194,33 @@ container's read hangs up to this long before it fails. The Helm chart sets it w
 `config.pendingFillTimeoutSecs`. The value reaches every daemon (fanotify, FUSE, block device)
 as `pending_fill_timeout_secs` in its file cache config when the daemon starts.
 
-## Auto-zran conversions: the pressure gate
+## Auto-zran conversions: idle CPU and the pressure gate
 
 A node-local conversion is background work: the image already runs from its plain layers, and
-the conversion only speeds up later starts, so it waits while the node is short of resources.
+the conversion only speeds up later starts. Two mechanisms keep it from competing with the
+node's own work.
+
+### Idle CPU
+
+With `sched_class = "idle"` (the default) every `nydus-image` subprocess runs under `nice 19` and
+`ionice -c 3`, and on Linux the snapshotter then moves it into a transient systemd scope directly
+under the root cgroup with `CPUWeight=idle` (`nydus-conversion-<pid>.scope`, `cpu.idle=1`).
+`nice` alone does not make a conversion idle on a cgroup v2 host: it ranks the subprocess only
+against the tasks of its own cgroup, while between cgroups the CPU is shared by weight. A niced
+conversion in `system.slice` (weight 100) therefore still gets `system.slice`'s whole share when
+`kube.slice` or `kubepods.slice` want the CPU. An idle cgroup at the top of the hierarchy only
+gets CPU time that no other cgroup wants. The scope carries the `memory.high` of the
+snapshotter's own cgroup, since the subprocess leaves that cgroup.
+
+The move is a `StartTransientUnit` D-Bus call (`busctl`) the snapshotter makes right after the
+spawn; the subprocess itself cannot reach systemd, since its Landlock sandbox denies connecting
+to the bus. It needs systemd as init, root, and systemd 252 or later (`CPUWeight=idle`). Where
+the call fails (containers, other init systems, older systemd), the subprocess keeps `nice` and
+`ionice` only, and the first failure is logged once at `info` with systemd's reason. The service
+unit needs no change: transient scopes are created through systemd, not through a delegated
+cgroup.
+
+### Pressure gate
 
 Before each step of a conversion (each layer's `create`, then `merge`) the worker reads Linux
 pressure stall information (PSI) and waits while any threshold is exceeded:
@@ -245,7 +268,7 @@ How the defaults are derived, from the node exporter's PSI counters of three Ras
   normal episode is a fault state, in which waiting longer only postpones the conversion further.
 
 `cpu_pressure_file` decides whose CPU pressure counts. `/proc/pressure/cpu` covers every task on
-the node, the conversion's own included: a subprocess waiting for a CPU counts as a stall,
+the node, the conversion's own included: a subprocess waiting in its idle scope counts as a stall,
 so after a step on a busy node the gate also waits for that step's share of the average to decay.
 Pointing it at the `cpu.pressure` file of the cgroup that holds the latency-sensitive work, such as
 `/sys/fs/cgroup/kube.slice/cpu.pressure` when the Kubernetes components run there, measures only

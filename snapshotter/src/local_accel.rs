@@ -113,6 +113,111 @@ pub struct LocalAccelConfig {
     pub pressure: Option<crate::pressure::PressureGate>,
 }
 
+/// Moves a running conversion subprocess into a transient systemd scope directly under the root
+/// cgroup with `CPUWeight=idle`, which sets `cpu.idle=1` on it (systemd 252 and later).
+///
+/// `nice` ranks a task only against the tasks of its own cgroup; across cgroups cgroup v2 shares
+/// CPU by the cgroups' weights, so a niced conversion in `system.slice` still gets
+/// `system.slice`'s full share against every other slice. An idle cgroup at the top of the
+/// hierarchy runs only on CPU time no other cgroup wants. The scope keeps the snapshotter's own
+/// `memory.high`, which the subprocess leaves along with the service's cgroup.
+///
+/// The move is a `StartTransientUnit` call made by the snapshotter after the spawn, not
+/// `systemd-run` wrapping the command: the subprocess is sandboxed (see [`sandbox`]), and
+/// letting it reach systemd's bus would hand untrusted-input parsing a root API. Until the call
+/// lands the subprocess runs in the service's cgroup under `nice` and `ionice`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct IdleScope {
+    /// Bytes, or `None` for no limit.
+    memory_high: Option<String>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl IdleScope {
+    /// `busctl` arguments that move `pid` into its own idle scope, removed when it exits.
+    fn attach_args(&self, pid: u32) -> Vec<OsString> {
+        let pid = pid.to_string();
+        let unit = format!("nydus-conversion-{pid}.scope");
+        let mut properties = vec![
+            "PIDs",
+            "au",
+            "1",
+            &pid,
+            "Slice",
+            "s",
+            "-.slice",
+            "CPUWeight",
+            "t",
+            "0",
+            "CollectMode",
+            "s",
+            "inactive-or-failed",
+        ];
+        if let Some(high) = &self.memory_high {
+            properties.extend(["MemoryHigh", "t", high.as_str()]);
+        }
+        let count = (properties.len() / 3).to_string();
+        [
+            "call",
+            "--",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "StartTransientUnit",
+            "ssa(sv)a(sa(sv))",
+            &unit,
+            "fail",
+            &count,
+        ]
+        .into_iter()
+        .chain(properties)
+        .chain(["0"])
+        .map(OsString::from)
+        .collect()
+    }
+
+    /// Move `pid` into an idle scope. Where that fails (no systemd, not root, a systemd before
+    /// 252 that rejects `CPUWeight` 0), the subprocess keeps `nice` and `ionice` only; the first
+    /// outcome either way is logged once.
+    #[cfg(target_os = "linux")]
+    fn attach(pid: u32) {
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SCOPE: OnceLock<IdleScope> = OnceLock::new();
+        static LOGGED_OK: AtomicBool = AtomicBool::new(false);
+        static LOGGED_FAILURE: AtomicBool = AtomicBool::new(false);
+        let scope = SCOPE.get_or_init(|| IdleScope {
+            memory_high: crate::cgroup::own_memory_high(),
+        });
+        match Command::new("busctl").args(scope.attach_args(pid)).output() {
+            Ok(out) if out.status.success() => {
+                if !LOGGED_OK.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        memory_high = ?scope.memory_high,
+                        "conversion subprocesses run in idle systemd scopes (cpu.idle=1)"
+                    );
+                }
+            }
+            result => {
+                let reason = match result {
+                    Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    Err(e) => e.to_string(),
+                };
+                if !LOGGED_FAILURE.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        reason,
+                        "a conversion subprocess could not be moved into an idle systemd scope \
+                         and runs with nice and ionice only"
+                    );
+                } else {
+                    tracing::debug!(pid, reason, "idle systemd scope not created");
+                }
+            }
+        }
+    }
+}
+
 /// Result of a node-local conversion, ready to feed a fanotify `BlobCacheEntry`
 /// and uploaded as a content-store sidecar by the auto-zran worker.
 ///
@@ -252,9 +357,19 @@ fn run(config: &LocalAccelConfig, args: &[OsString], reads: &[&Path], what: &str
     }
     #[cfg(not(target_os = "linux"))]
     let _ = reads;
-    let output = cmd
-        .output()
+    let child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .with_context(|| format!("failed to spawn nydus-image for {what}"))?;
+    #[cfg(target_os = "linux")]
+    if config.sched == SchedClass::Idle {
+        IdleScope::attach(child.id());
+    }
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("failed to wait for nydus-image ({what})"))?;
     if !output.status.success() {
         return Err(RunFailed {
             what: what.to_string(),
@@ -686,6 +801,29 @@ mod tests {
         assert_eq!(linux.last().unwrap(), OsStr::new("19"));
         // Unknown OS: no wrapper.
         assert_eq!(SchedClass::Idle.command_prefix(10, "plan9"), None);
+    }
+
+    #[test]
+    fn idle_scope_moves_the_pid_into_an_idle_root_scope() {
+        let call = |memory_high: Option<&str>| {
+            IdleScope {
+                memory_high: memory_high.map(String::from),
+            }
+            .attach_args(42)
+            .join(OsStr::new(" "))
+            .into_string()
+            .unwrap()
+        };
+        let head = "call -- org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+                    org.freedesktop.systemd1.Manager StartTransientUnit ssa(sv)a(sa(sv)) \
+                    nydus-conversion-42.scope fail";
+        let props = "PIDs au 1 42 Slice s -.slice CPUWeight t 0 \
+                     CollectMode s inactive-or-failed";
+        assert_eq!(
+            call(Some("536870912")),
+            format!("{head} 5 {props} MemoryHigh t 536870912 0")
+        );
+        assert_eq!(call(None), format!("{head} 4 {props} 0"));
     }
 
     #[test]
