@@ -94,6 +94,10 @@ pub enum PullOutcome {
     /// Every endpoint returned 404 — nobody has the content. Expected
     /// on first-pod scheduling before any node has converted.
     NotFound,
+    /// Every endpoint returned Spegel's definitive 404: its peer lookup finished without finding
+    /// any node that advertises the content (see [`reports_no_provider`]). Any other 404 is
+    /// `NotFound`, which may also mean a provider exists but could not be reached.
+    NoProvider,
     /// A non-success, non-404 status (401/403/5xx etc), or a
     /// transport-layer failure prevented the request from completing.
     /// `status: 0` means the request never reached Spegel (transport,
@@ -114,6 +118,9 @@ pub enum FetchResult {
     Ok(Vec<u8>),
     /// Every endpoint returned 404 — no peer has the content.
     NotFound,
+    /// Every endpoint returned 404 and each reported that no peer advertises the content
+    /// ([`reports_no_provider`]).
+    NoProvider,
     /// A non-success, non-404 HTTP status with its (truncated) body.
     Error { status: u16, body: String },
     /// Catastrophic client-side failure that maps directly to a
@@ -412,6 +419,7 @@ impl PeerMirror {
         let endpoints = self.endpoints_for_attempt();
         let mut last_error: Option<FetchResult> = None;
         let mut last_outcome: Option<FetchResult> = None;
+        let mut no_provider = true;
         for endpoint in &endpoints {
             let url = format!("{endpoint}{path}");
             debug!(target: "nydus_snapshotter::peer_mirror", url = %url, "peer mirror attempt");
@@ -443,11 +451,11 @@ impl PeerMirror {
             let attempt = async {
                 let response = req.send().await?;
                 let status = response.status().as_u16();
-                let body = match http_status_to_outcome(status) {
-                    StatusOutcome::Ok => Some(read_capped(response, max_bytes).await),
-                    StatusOutcome::NotFound => None,
-                    StatusOutcome::Error => Some(read_capped(response, ERROR_BODY_CAP).await),
+                let cap = match http_status_to_outcome(status) {
+                    StatusOutcome::Ok => max_bytes,
+                    StatusOutcome::NotFound | StatusOutcome::Error => ERROR_BODY_CAP,
                 };
+                let body = read_capped(response, cap).await;
                 Ok::<_, cyper::Error>((status, body))
             };
             let (status, body) = match compio::time::timeout(self.request_timeout, attempt).await {
@@ -473,8 +481,8 @@ impl PeerMirror {
             };
             debug!(target: "nydus_snapshotter::peer_mirror", url = %url, status, "peer mirror: response");
             match (http_status_to_outcome(status), body) {
-                (StatusOutcome::Ok, Some(Ok(b))) => return FetchResult::Ok(b),
-                (StatusOutcome::Ok, Some(Err(e))) => {
+                (StatusOutcome::Ok, Ok(b)) => return FetchResult::Ok(b),
+                (StatusOutcome::Ok, Err(e)) => {
                     last_outcome = Some(FetchResult::Outcome(PullOutcome::RegistryError {
                         status,
                         body: format!("read body for {url}: {e}"),
@@ -482,21 +490,25 @@ impl PeerMirror {
                 }
                 (StatusOutcome::Error, body) => {
                     let body = match body {
-                        Some(Ok(b)) => String::from_utf8_lossy(&b).into_owned(),
-                        Some(Err(e)) => e,
-                        None => String::new(),
+                        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                        Err(e) => e,
                     };
                     last_error = Some(FetchResult::Error { status, body });
                 }
-                // 404: try the next peer; keep going.
-                _ => {}
+                (StatusOutcome::NotFound, body) => {
+                    no_provider &= body.is_ok_and(|b| reports_no_provider(&b));
+                }
             }
         }
         // No 2xx from any endpoint. Prefer surfacing a real Error
         // (operator wants to see 5xx / TLS / transport failure)
         // over a NotFound, since NotFound is the expected
         // "nobody has it" case.
-        last_error.or(last_outcome).unwrap_or(FetchResult::NotFound)
+        last_error.or(last_outcome).unwrap_or(if no_provider {
+            FetchResult::NoProvider
+        } else {
+            FetchResult::NotFound
+        })
     }
 
     /// The local (primary) mirror endpoint — always tried first by
@@ -591,6 +603,27 @@ impl PeerMirror {
         })
         .await
     }
+}
+
+/// Whether a 404 body is Spegel's answer for a peer lookup that finished without finding any
+/// node advertising the content: `{"errors":[{"code":"MANIFEST_UNKNOWN","detail":{"attempts":0},
+/// "message":"could not find peer for <ref>"}]}` (`raceFetch` in Spegel's
+/// `pkg/registry/registry.go`, v0.7.x). Zero attempts with another message (a lookup still
+/// running) and a non-zero count (a provider was found but every fetch from it failed, e.g. it
+/// resolved without addresses) are not definitive, nor is the empty body Spegel sends when the
+/// lookup outlives its request deadline.
+pub(crate) fn reports_no_provider(body: &[u8]) -> bool {
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    body["errors"].as_array().is_some_and(|errors| {
+        errors.iter().any(|e| {
+            e["detail"]["attempts"] == 0
+                && e["message"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("could not find peer"))
+        })
+    })
 }
 
 /// Read a response body, failing as soon as it grows past `max_bytes`
@@ -1007,6 +1040,8 @@ pub(crate) mod test_support {
         StallAfterHeaders,
         /// Stream this many bytes with no `Content-Length`.
         Endless(usize),
+        /// 404 with this body.
+        NotFound(Vec<u8>),
     }
 
     /// Serve `routes` on 127.0.0.1; unknown paths get 404. Returns the base URL.
@@ -1058,6 +1093,15 @@ pub(crate) mod test_support {
             Some(Reply::Endless(len)) => stream
                 .write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n")
                 .and_then(|()| stream.write_all(&vec![b'x'; *len])),
+            Some(Reply::NotFound(body)) => stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 404 Not Found\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .and_then(|()| stream.write_all(body)),
         };
     }
 
@@ -1238,6 +1282,7 @@ mod tests {
             let _ = tx.send(match result {
                 FetchResult::Ok(b) => Ok(b),
                 FetchResult::NotFound => Err("not found".to_string()),
+                FetchResult::NoProvider => Err("no provider".to_string()),
                 FetchResult::Error { status, body } => Err(format!("HTTP {status}: {body}")),
                 FetchResult::Outcome(o) => Err(format!("{o:?}")),
             });
@@ -1248,6 +1293,51 @@ mod tests {
 
     fn mock(path: &str, reply: test_support::Reply) -> String {
         test_support::serve(HashMap::from([(path.to_string(), reply)]))
+    }
+
+    /// Spegel's 404 bodies, verbatim from its `registry_test.go` (v0.7.2-k3s1).
+    const NO_PEER: &[u8] = br#"{"errors":[{"code":"BLOB_UNKNOWN","detail":{"attempts":0},"message":"could not find peer for sha256:03ffdf45276dd38ffac79b0e9c6c14d89d9113ad783d5922580f4c66a3305591"}]}"#;
+    const RETRIES_EXHAUSTED: &[u8] = br#"{"errors":[{"code":"MANIFEST_UNKNOWN","detail":{"attempts":1},"message":"all request retries exhausted for sha256:ac73670af3abed54ac6fb4695131f4099be9fbe39d6076c5d0264a6bbdae9d83"}]}"#;
+
+    #[test]
+    fn only_a_finished_lookup_without_peers_reports_no_provider() {
+        assert!(reports_no_provider(NO_PEER));
+        assert!(!reports_no_provider(RETRIES_EXHAUSTED));
+        assert!(!reports_no_provider(
+            br#"{"errors":[{"code":"BLOB_UNKNOWN","detail":{"attempts":2},"message":"waited too long for inflight dials to complete for sha256:3c"}]}"#
+        ));
+        assert!(!reports_no_provider(
+            br#"{"errors":[{"code":"MANIFEST_UNKNOWN","detail":{"attempts":0},"message":"waited too long for new peer with no inflight fetches for x"}]}"#
+        ));
+        // A lookup that outlives Spegel's request deadline answers 404 with no body.
+        assert!(!reports_no_provider(b""));
+        assert!(!reports_no_provider(b"404 page not found"));
+    }
+
+    /// `NoProvider` needs every endpoint to say so; one ambiguous 404 makes the miss `NotFound`.
+    #[test]
+    fn fetch_reports_no_provider_only_when_every_endpoint_does() {
+        let path = "/v2/r/manifests/t";
+        let no_peer = || mock(path, test_support::Reply::NotFound(NO_PEER.to_vec()));
+        let fetch = |primary: String, peer: String| {
+            fetch_body_or_error(
+                test_mirror(&primary, &[&peer]),
+                path,
+                1024,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap_err()
+        };
+        assert_eq!(fetch(no_peer(), no_peer()), "no provider");
+        let retries = mock(
+            path,
+            test_support::Reply::NotFound(RETRIES_EXHAUSTED.to_vec()),
+        );
+        assert_eq!(fetch(no_peer(), retries), "not found");
+        assert_eq!(
+            fetch(no_peer(), test_support::serve(HashMap::new())),
+            "not found"
+        );
     }
 
     /// A peer that sends headers and then stalls is cut off by the
