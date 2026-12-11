@@ -1303,6 +1303,8 @@ pub(crate) fn local_accel_config(config: &AutoZranConfig, work_dir: &Path) -> Lo
         sched: map_sched(config.sched_class),
         nice: config.nice,
         sandbox: config.sandbox,
+        // Validated at startup.
+        pressure: config.pressure.gate().ok().flatten(),
     }
 }
 
