@@ -274,8 +274,8 @@ roughly one conversion, not one conversion *plus* a settle timer:
    (`AccessTracer::attach`). Nothing here blocks pod start.
 2. **Base conversion, enqueued immediately** (`AutoZranStage::Base`): the same `prepare` call
    enqueues a base conversion job with an *empty* prefetch list (channel push only). A background
-   worker thread (nice-19 / idle `SchedClass`, deferred while the node is under pressure;
-   `snapshotter/src/auto_zran.rs`) runs
+   worker thread (idle `SchedClass`: an idle root-level systemd scope where available, plus
+   nice 19 and idle I/O; deferred while the node is under pressure; `snapshotter/src/auto_zran.rs`) runs
    `nydus-image create --type targz-ref` + `merge` with no access profile — `local_accel::convert`
    produces a fully servable artifact.
    As soon as this lands, the sidecar Image record is created/updated

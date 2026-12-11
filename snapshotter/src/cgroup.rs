@@ -88,6 +88,16 @@ fn apply_memory_control(control: &str, value: &str) -> Result<PathBuf> {
     }
 }
 
+/// The `memory.high` of the snapshotter's own cgroup in bytes; `None` when it is `max` or
+/// cannot be read.
+#[cfg(target_os = "linux")]
+pub fn own_memory_high() -> Option<String> {
+    let relative = current_unified_cgroup(Path::new(PROC_SELF_CGROUP)).ok()?;
+    let path = Path::new(CGROUP_V2_ROOT).join(relative).join("memory.high");
+    let value = fs::read_to_string(path).ok()?.trim().to_string();
+    (value != "max").then_some(value)
+}
+
 /// Apply the soft `memory.high` threshold.
 pub fn apply_memory_high(value: &str) -> Result<PathBuf> {
     apply_memory_control("memory.high", value)

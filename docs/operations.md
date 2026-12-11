@@ -194,56 +194,33 @@ container's read hangs up to this long before it fails. The Helm chart sets it w
 `config.pendingFillTimeoutSecs`. The value reaches every daemon (fanotify, FUSE, block device)
 as `pending_fill_timeout_secs` in its file cache config when the daemon starts.
 
-## Waiting for a peer's sidecar
-
-With the peer mirror enabled, an auto-zran job that finds no sidecar in the local content store
-asks the mirror for one before it converts locally. The prepare that queued the job asked once
-already; asking again covers a peer that was transiently unreachable then, since pulling a
-finished sidecar costs a fraction of a conversion.
-
-```toml
-[snapshotter.auto_zran]
-peer_sidecar_wait = "5m"    # s/m/h/d suffix; "0s" converts without asking
-peer_sidecar_retry = "10s"  # interval between lookups; must not be zero
-```
-
-The job looks up the sidecar every `peer_sidecar_retry`, and the wait ends as soon as one of these
-holds:
-
-- the sidecar is in the local content store, pulled from a peer or by another prepare of the image;
-- two consecutive lookups get Spegel's answer that no node advertises the sidecar: a 404 whose
-  body is `{"errors":[{"code":"MANIFEST_UNKNOWN","detail":{"attempts":0},"message":"could not find
-  peer for …"}]}` (`raceFetch` in Spegel's `pkg/registry/registry.go`). One such answer is not
-  enough: Spegel caches a lookup for 5 s and removes from that cached result a peer it failed to
-  fetch from, so a lookup inside that window says "could not find peer" although a provider
-  exists;
-- `peer_sidecar_wait` has passed.
-
-Every other answer leaves open that a provider exists and is retried: a 404 with a nonzero
-`attempts` (Spegel found a provider and every fetch from it failed; a provider whose addresses
-are missing from the libp2p peerstore resolves with an empty address list and fails this way,
-logged by k3s as `empty list of address ports`), a 404 without a body (the lookup outlived
-Spegel's 3 s deadline for manifests), any other status, and transport errors. Other peer mirrors
-never send Spegel's answer, so with them a job always waits the full `peer_sidecar_wait`.
-
-How the defaults are derived:
-
-- `peer_sidecar_retry = "10s"`: the confirming lookup must come after Spegel's 5 s lookup cache
-  has expired, or it can repeat the cached false "no provider"; twice that TTL leaves room for
-  the lookup itself (up to Spegel's 3 s manifest deadline). Shorter intervals add lookups
-  without new information, longer ones only delay the job. In the common case, the first node to
-  see an image, the whole wait costs this one interval.
-- `peer_sidecar_wait = "5m"`: the retained k3s journals of a five-node cluster (k3s embedded
-  Spegel v0.7.x, up to ten months per node) hold 120 `empty list of address ports` errors, all
-  during one rolling reboot of the nodes. Per node they form bursts (errors at most 2 minutes
-  apart) separated by at least 6 minutes. The longest burst lasted 190 s, while a provider node
-  was rebooting; the other ten lasted at most 68 s. Five minutes covers that burst
-  with over 50% headroom for a slower reboot. The wait runs on the one conversion worker, so jobs
-  queued behind a waiting job wait as well; once a burst ends, their own lookups succeed at once.
-## Auto-zran conversions: the pressure gate
+## Auto-zran conversions: idle CPU and the pressure gate
 
 A node-local conversion is background work: the image already runs from its plain layers, and
-the conversion only speeds up later starts, so it waits while the node is short of resources.
+the conversion only speeds up later starts. Two mechanisms keep it from competing with the
+node's own work.
+
+### Idle CPU
+
+With `sched_class = "idle"` (the default) every `nydus-image` subprocess runs under `nice 19` and
+`ionice -c 3`, and on Linux the snapshotter then moves it into a transient systemd scope directly
+under the root cgroup with `CPUWeight=idle` (`nydus-conversion-<pid>.scope`, `cpu.idle=1`).
+`nice` alone does not make a conversion idle on a cgroup v2 host: it ranks the subprocess only
+against the tasks of its own cgroup, while between cgroups the CPU is shared by weight. A niced
+conversion in `system.slice` (weight 100) therefore still gets `system.slice`'s whole share when
+`kube.slice` or `kubepods.slice` want the CPU. An idle cgroup at the top of the hierarchy only
+gets CPU time that no other cgroup wants. The scope carries the `memory.high` of the
+snapshotter's own cgroup, since the subprocess leaves that cgroup.
+
+The move is a `StartTransientUnit` D-Bus call (`busctl`) the snapshotter makes right after the
+spawn; the subprocess itself cannot reach systemd, since its Landlock sandbox denies connecting
+to the bus. It needs systemd as init, root, and systemd 252 or later (`CPUWeight=idle`). Where
+the call fails (containers, other init systems, older systemd), the subprocess keeps `nice` and
+`ionice` only, and the first failure is logged once at `info` with systemd's reason. The service
+unit needs no change: transient scopes are created through systemd, not through a delegated
+cgroup.
+
+### Pressure gate
 
 Before each step of a conversion (each layer's `create`, then `merge`) the worker reads Linux
 pressure stall information (PSI) and waits while any threshold is exceeded:
@@ -291,7 +268,7 @@ How the defaults are derived, from the node exporter's PSI counters of three Ras
   normal episode is a fault state, in which waiting longer only postpones the conversion further.
 
 `cpu_pressure_file` decides whose CPU pressure counts. `/proc/pressure/cpu` covers every task on
-the node, the conversion's own included: a subprocess waiting for a CPU counts as a stall,
+the node, the conversion's own included: a subprocess waiting in its idle scope counts as a stall,
 so after a step on a busy node the gate also waits for that step's share of the average to decay.
 Pointing it at the `cpu.pressure` file of the cgroup that holds the latency-sensitive work, such as
 `/sys/fs/cgroup/kube.slice/cpu.pressure` when the Kubernetes components run there, measures only
