@@ -133,12 +133,25 @@ request_timeout = "30s"
 enable = false
 nydus_image = "/usr/local/bin/nydus-image"
 queue_depth = 4
-# Background conversion runs at idle priority (SchedClass, OS-portable).
+# Background conversion runs at idle priority (SchedClass, OS-portable). On Linux with
+# systemd >= 252 each subprocess also runs in an idle root-level scope (cgroup cpu.idle=1).
 sched_class = "idle"
 work_dir = "/var/lib/containerd-nydus/auto-zran"
 # Confine the nydus-image subprocesses (untrusted layers, run as root) with
 # no_new_privs + Landlock, as far as the kernel supports. On by default.
 sandbox = true
+
+# Wait before each conversion step while PSI shows the node under pressure. Defaults and
+# their derivation: "Pressure gate" in docs/operations.md.
+[snapshotter.auto_zran.pressure]
+enable = true
+cpu_pressure_file = "/proc/pressure/cpu"
+cpu_some_avg60 = 50.0
+memory_some_avg10 = 1.0
+memory_full_avg10 = 0.5
+io_full_avg10 = 5.0
+recheck = "10s"
+max_defer = "30m"
 
 # Access-order capture driving the stage-2 prefetch optimization.
 [snapshotter.auto_zran.capture]

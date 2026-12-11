@@ -274,6 +274,30 @@ impl SnapshotterMetrics {
                 value,
             );
         }
+        use crate::pressure::{DEFERRED_STEPS_TOTAL, DEFERRING_STEPS, FORCED_STEPS_TOTAL};
+        out.push_str("# HELP snapshotter_auto_zran_pressure_steps_total Auto-zran conversion steps the pressure gate held back: deferred (waited for PSI to fall below the thresholds), forced (ran under pressure once the conversion had waited max_defer).\n");
+        out.push_str("# TYPE snapshotter_auto_zran_pressure_steps_total counter\n");
+        for (event, value) in [
+            ("deferred", DEFERRED_STEPS_TOTAL.load(Ordering::Relaxed)),
+            ("forced", FORCED_STEPS_TOTAL.load(Ordering::Relaxed)),
+        ] {
+            push_labeled_metric(
+                out,
+                "snapshotter_auto_zran_pressure_steps_total",
+                &[(event, "event")],
+                value,
+            );
+        }
+        push_help_gauge(
+            out,
+            "snapshotter_auto_zran_pressure_deferring",
+            "Auto-zran conversion steps waiting for node pressure to clear.",
+        );
+        push_metric(
+            out,
+            "snapshotter_auto_zran_pressure_deferring",
+            DEFERRING_STEPS.load(Ordering::Relaxed),
+        );
     }
 
     fn render_release_missing(&self, out: &mut String) {

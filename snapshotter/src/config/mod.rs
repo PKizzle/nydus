@@ -462,6 +462,12 @@ pub enum ConfigError {
         value: String,
         reason: String,
     },
+    #[error("invalid [snapshotter.auto_zran.pressure].{field} value {value:?}: {reason}")]
+    InvalidPressureSetting {
+        field: &'static str,
+        value: String,
+        reason: String,
+    },
 }
 
 /// Daemon lifecycle configuration.
@@ -1016,8 +1022,9 @@ pub struct AutoZranConfig {
     /// Unix niceness for conversion subprocesses. Higher means lower CPU priority.
     #[serde(default = "default_auto_zran_nice")]
     pub nice: i32,
-    /// OS-portable I/O scheduling class for conversion subprocesses. `idle`
-    /// uses `ionice -c 3` on Linux and `taskpolicy -c utility` on macOS;
+    /// OS-portable scheduling class for conversion subprocesses. `idle` uses `ionice -c 3` and
+    /// `nice` on Linux, and moves each subprocess into an idle systemd scope at the top of the
+    /// cgroup hierarchy (`cpu.idle=1`) where systemd allows it; `taskpolicy -c utility` on macOS.
     /// `normal` runs without explicit scheduling override.
     #[serde(default)]
     pub sched_class: SchedClass,
@@ -1048,6 +1055,97 @@ pub struct AutoZranConfig {
     /// File-access capture (tracing) configuration. Tied to `enable`.
     #[serde(default)]
     pub capture: AccessCaptureConfig,
+    /// Defer conversion steps while the node is under CPU, memory or I/O pressure.
+    #[serde(default)]
+    pub pressure: PressureConfig,
+}
+
+/// `[snapshotter.auto_zran.pressure]`: wait before each conversion step while Linux PSI exceeds
+/// a threshold. Thresholds are percentages of wall time with stalled tasks. Defaults and their
+/// derivation: "Pressure gate" in docs/operations.md.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PressureConfig {
+    #[serde(default = "default_true")]
+    pub enable: bool,
+    /// CPU PSI file the CPU threshold reads: `/proc/pressure/cpu` (node-wide) or a cgroup v2
+    /// `cpu.pressure` file, such as the one of the slice that runs the latency-sensitive work.
+    #[serde(default = "default_pressure_cpu_file")]
+    pub cpu_pressure_file: PathBuf,
+    #[serde(default = "default_pressure_cpu_some_avg60")]
+    pub cpu_some_avg60: f64,
+    #[serde(default = "default_pressure_memory_some_avg10")]
+    pub memory_some_avg10: f64,
+    #[serde(default = "default_pressure_memory_full_avg10")]
+    pub memory_full_avg10: f64,
+    #[serde(default = "default_pressure_io_full_avg10")]
+    pub io_full_avg10: f64,
+    /// How often a deferred step reads PSI again (`10s`, `1m`). Must not be zero.
+    #[serde(default = "default_pressure_recheck")]
+    pub recheck: String,
+    /// The most one conversion waits in total; after that its steps run under pressure, each
+    /// logged as a warning. `0s` never waits.
+    #[serde(default = "default_pressure_max_defer")]
+    pub max_defer: String,
+}
+
+impl Default for PressureConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            cpu_pressure_file: default_pressure_cpu_file(),
+            cpu_some_avg60: default_pressure_cpu_some_avg60(),
+            memory_some_avg10: default_pressure_memory_some_avg10(),
+            memory_full_avg10: default_pressure_memory_full_avg10(),
+            io_full_avg10: default_pressure_io_full_avg10(),
+            recheck: default_pressure_recheck(),
+            max_defer: default_pressure_max_defer(),
+        }
+    }
+}
+
+impl PressureConfig {
+    /// The validated gate; `None` when disabled.
+    pub fn gate(&self) -> Result<Option<crate::pressure::PressureGate>, ConfigError> {
+        let invalid = |field: &'static str, value: String, reason: &str| {
+            ConfigError::InvalidPressureSetting {
+                field,
+                value,
+                reason: reason.to_string(),
+            }
+        };
+        let duration = |field: &'static str, value: &str| {
+            crate::cache::parse_duration(value)
+                .map_err(|e| invalid(field, value.to_string(), &e.to_string()))
+        };
+        let percent = |field: &'static str, value: f64| {
+            if (0.0..=100.0).contains(&value) {
+                Ok(value)
+            } else {
+                Err(invalid(
+                    field,
+                    value.to_string(),
+                    "must be a percentage from 0 to 100",
+                ))
+            }
+        };
+        let thresholds = crate::pressure::Thresholds {
+            cpu_some_avg60: percent("cpu_some_avg60", self.cpu_some_avg60)?,
+            memory_some_avg10: percent("memory_some_avg10", self.memory_some_avg10)?,
+            memory_full_avg10: percent("memory_full_avg10", self.memory_full_avg10)?,
+            io_full_avg10: percent("io_full_avg10", self.io_full_avg10)?,
+        };
+        let recheck = duration("recheck", &self.recheck)?;
+        if recheck.is_zero() {
+            return Err(invalid("recheck", self.recheck.clone(), "must not be zero"));
+        }
+        let max_defer = duration("max_defer", &self.max_defer)?;
+        Ok(self.enable.then(|| crate::pressure::PressureGate {
+            cpu_pressure_file: self.cpu_pressure_file.clone(),
+            thresholds,
+            recheck,
+            max_defer,
+        }))
+    }
 }
 
 impl Default for AutoZranConfig {
@@ -1062,6 +1160,7 @@ impl Default for AutoZranConfig {
             sandbox: true,
             reoptimize_stuck_base: true,
             capture: AccessCaptureConfig::default(),
+            pressure: PressureConfig::default(),
         }
     }
 }
@@ -1485,6 +1584,7 @@ impl SnapshotterConfig {
         self.backends.validate()?;
         self.snapshotter.cgroup.memory_controls()?;
         crate::retention::Policy::from_config(&self.snapshotter.cache)?;
+        self.snapshotter.auto_zran.pressure.gate()?;
         crate::daemon::config_builder::file_cache_options(self)
             .pending_fill_timeout()
             .map_err(ConfigError::InvalidPendingFillTimeout)?;
@@ -1685,6 +1785,27 @@ fn default_auto_zran_nydus_image() -> PathBuf {
 }
 fn default_auto_zran_queue_depth() -> usize {
     128
+}
+fn default_pressure_cpu_file() -> PathBuf {
+    PathBuf::from("/proc/pressure/cpu")
+}
+fn default_pressure_cpu_some_avg60() -> f64 {
+    50.0
+}
+fn default_pressure_memory_some_avg10() -> f64 {
+    1.0
+}
+fn default_pressure_memory_full_avg10() -> f64 {
+    0.5
+}
+fn default_pressure_io_full_avg10() -> f64 {
+    5.0
+}
+fn default_pressure_recheck() -> String {
+    "10s".to_string()
+}
+fn default_pressure_max_defer() -> String {
+    "30m".to_string()
 }
 fn default_auto_zran_nice() -> i32 {
     19
@@ -2167,6 +2288,49 @@ min_files = 5
         assert_eq!(config.snapshotter.auto_zran.capture.min_files, 5);
         // Absent from the TOML above → the default-on Base-recovery sweep.
         assert!(config.snapshotter.auto_zran.reoptimize_stuck_base);
+    }
+
+    #[test]
+    fn pressure_gate_defaults_and_validation() {
+        let gate = |extra: &str| {
+            let config: SnapshotterConfig =
+                toml::from_str(&format!("[snapshotter.auto_zran.pressure]\n{extra}")).unwrap();
+            config.validate()?;
+            config.snapshotter.auto_zran.pressure.gate()
+        };
+        let default = gate("").unwrap().unwrap();
+        assert_eq!(
+            default.cpu_pressure_file,
+            PathBuf::from("/proc/pressure/cpu")
+        );
+        assert_eq!(
+            default.thresholds,
+            crate::pressure::Thresholds {
+                cpu_some_avg60: 50.0,
+                memory_some_avg10: 1.0,
+                memory_full_avg10: 0.5,
+                io_full_avg10: 5.0,
+            }
+        );
+        assert_eq!(default.recheck, std::time::Duration::from_secs(10));
+        assert_eq!(default.max_defer, std::time::Duration::from_secs(30 * 60));
+        assert!(gate("enable = false\n").unwrap().is_none());
+        assert_eq!(
+            gate("max_defer = \"0s\"\n").unwrap().unwrap().max_defer,
+            std::time::Duration::ZERO
+        );
+        for (field, extra) in [
+            ("cpu_some_avg60", "cpu_some_avg60 = 101.0\n"),
+            ("io_full_avg10", "io_full_avg10 = -1.0\n"),
+            ("memory_full_avg10", "memory_full_avg10 = nan\n"),
+            ("recheck", "recheck = \"0s\"\n"),
+            ("max_defer", "max_defer = \"soon\"\n"),
+        ] {
+            assert!(
+                matches!(gate(extra), Err(ConfigError::InvalidPressureSetting { field: f, .. }) if f == field),
+                "{extra}"
+            );
+        }
     }
 
     #[test]

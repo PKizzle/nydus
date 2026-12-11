@@ -194,6 +194,87 @@ container's read hangs up to this long before it fails. The Helm chart sets it w
 `config.pendingFillTimeoutSecs`. The value reaches every daemon (fanotify, FUSE, block device)
 as `pending_fill_timeout_secs` in its file cache config when the daemon starts.
 
+## Auto-zran conversions: idle CPU and the pressure gate
+
+A node-local conversion is background work: the image already runs from its plain layers, and
+the conversion only speeds up later starts. Two mechanisms keep it from competing with the
+node's own work.
+
+### Idle CPU
+
+With `sched_class = "idle"` (the default) every `nydus-image` subprocess runs under `nice 19` and
+`ionice -c 3`, and on Linux the snapshotter then moves it into a transient systemd scope directly
+under the root cgroup with `CPUWeight=idle` (`nydus-conversion-<pid>.scope`, `cpu.idle=1`).
+`nice` alone does not make a conversion idle on a cgroup v2 host: it ranks the subprocess only
+against the tasks of its own cgroup, while between cgroups the CPU is shared by weight. A niced
+conversion in `system.slice` (weight 100) therefore still gets `system.slice`'s whole share when
+`kube.slice` or `kubepods.slice` want the CPU. An idle cgroup at the top of the hierarchy only
+gets CPU time that no other cgroup wants. The scope carries the `memory.high` of the
+snapshotter's own cgroup, since the subprocess leaves that cgroup.
+
+The move is a `StartTransientUnit` D-Bus call (`busctl`) the snapshotter makes right after the
+spawn; the subprocess itself cannot reach systemd, since its Landlock sandbox denies connecting
+to the bus. It needs systemd as init, root, and systemd 252 or later (`CPUWeight=idle`). Where
+the call fails (containers, other init systems, older systemd), the subprocess keeps `nice` and
+`ionice` only, and the first failure is logged once at `info` with systemd's reason. The service
+unit needs no change: transient scopes are created through systemd, not through a delegated
+cgroup.
+
+### Pressure gate
+
+Before each step of a conversion (each layer's `create`, then `merge`) the worker reads Linux
+pressure stall information (PSI) and waits while any threshold is exceeded:
+
+```toml
+[snapshotter.auto_zran.pressure]
+enable = true
+cpu_pressure_file = "/proc/pressure/cpu"  # or a cgroup's cpu.pressure, see below
+cpu_some_avg60 = 50.0      # percent of time some runnable task waited for a CPU
+memory_some_avg10 = 1.0    # percent of time some task stalled on memory
+memory_full_avg10 = 0.5    # percent of time all non-idle tasks stalled on memory
+io_full_avg10 = 5.0        # percent of time all non-idle tasks stalled on I/O
+recheck = "10s"            # how often a waiting step reads PSI again; must not be zero
+max_defer = "30m"          # most one conversion waits in total; "0s" never waits
+```
+
+Memory and I/O are read from `/proc/pressure/memory` and `/proc/pressure/io`. When no PSI file
+is readable (not Linux, or a kernel without PSI), conversions are not gated, logged once at
+`debug`. A conversion that has waited `max_defer` in total runs its remaining steps under
+pressure, each logged as a warning. Metrics: `snapshotter_auto_zran_pressure_steps_total{event}`
+counts deferred and forced steps, `snapshotter_auto_zran_pressure_deferring` the steps waiting now.
+
+How the defaults are derived, from the node exporter's PSI counters of three Raspberry Pi 4 nodes
+(4 cores, 8 GB) over 14 days, as one-minute rates (20,000 samples per node):
+
+- `cpu_some_avg60 = 50`: in normal operation CPU some-pressure is 17–26% at the median and
+  31–35% at the 90th percentile; during the incident this gate answers (a conversion starting on a
+  CPU-saturated node, after which an etcd compaction stalled for more than 11 s) it stayed at
+  70–95%. 50% lies between the two, and holds a step back in 1.6–2.5% of the minutes.
+- The memory and I/O thresholds are each the lowest value of the 1-2-5 series that holds a step
+  back no more often than the CPU threshold does (at most 2.5% of minutes on any node):
+  `memory_some_avg10 = 1` (0.9–1.9% of minutes; 0.5 would be 1.7–2.7%), `memory_full_avg10 = 0.5`
+  (1.1–2.1%; 0.2 would be 2.3–3.4%), `io_full_avg10 = 5` (0.1–0.4%; 2 would be 1.3–3.3%). The I/O
+  figures leave out the days one node's disk was thrashing on readahead, when I/O full-pressure
+  sat at 25–31% for hours; the gate holding conversions back then is intended. The data are
+  one-minute averages, so the ten-second averages gated on exceed the thresholds somewhat more
+  often.
+- `recheck = "10s"`: the shortest averaging window gated on is ten seconds; reading PSI more
+  often gives no new information, reading it less often lets a step wait after the pressure has
+  cleared.
+- `max_defer = "30m"`: CPU-pressure episodes (minutes above 50%, gaps up to two minutes merged)
+  last one minute at the median, 5 at the 90th and 10 at the 99th percentile, and at most 15
+  minutes outside two fault events (141 minutes of CPU and memory pressure on one node, and the
+  readahead thrash above, lasting up to 34 hours). Pressure lasting longer than twice the longest
+  normal episode is a fault state, in which waiting longer only postpones the conversion further.
+
+`cpu_pressure_file` decides whose CPU pressure counts. `/proc/pressure/cpu` covers every task on
+the node, the conversion's own included: a subprocess waiting in its idle scope counts as a stall,
+so after a step on a busy node the gate also waits for that step's share of the average to decay.
+Pointing it at the `cpu.pressure` file of the cgroup that holds the latency-sensitive work, such as
+`/sys/fs/cgroup/kube.slice/cpu.pressure` when the Kubernetes components run there, measures only
+their waiting; the 50% default was derived from node-wide data, so set the threshold for that
+cgroup from its own history.
+
 ## CPU profiling: `perf` and `samply`
 
 For actual CPU profiling (where is the process spending time?), use a system sampling profiler
