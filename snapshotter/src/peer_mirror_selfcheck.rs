@@ -96,7 +96,7 @@ impl SelfCheckStatus {
 fn classify(result: &FetchResult) -> SelfCheckStatus {
     match result {
         FetchResult::Ok(_) => SelfCheckStatus::Healthy,
-        FetchResult::NotFound => SelfCheckStatus::NotAdvertising,
+        FetchResult::NotFound | FetchResult::NoProvider => SelfCheckStatus::NotAdvertising,
         FetchResult::Error { status, body } => SelfCheckStatus::Unreachable {
             detail: format!("HTTP {status}: {body}"),
         },
