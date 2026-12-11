@@ -274,7 +274,8 @@ roughly one conversion, not one conversion *plus* a settle timer:
    (`AccessTracer::attach`). Nothing here blocks pod start.
 2. **Base conversion, enqueued immediately** (`AutoZranStage::Base`): the same `prepare` call
    enqueues a base conversion job with an *empty* prefetch list (channel push only). A background
-   worker thread (nice-19 / idle `SchedClass`, `snapshotter/src/auto_zran.rs`) runs
+   worker thread (nice-19 / idle `SchedClass`, deferred while the node is under pressure;
+   `snapshotter/src/auto_zran.rs`) runs
    `nydus-image create --type targz-ref` + `merge` with no access profile — `local_accel::convert`
    produces a fully servable artifact.
    As soon as this lands, the sidecar Image record is created/updated
@@ -340,8 +341,9 @@ profiles still capture and persist to disk, but nothing enqueues a conversion jo
   renderer (`snapshotter/src/metrics.rs`, `grpc/mod.rs`), restoring parity with the Go snapshotter.
 - **Auto-zran and containerd**: `snapshotter_auto_zran_jobs_total{event}` (queued, dropped,
   skipped, started, succeeded, failed, deferred, abandoned), `snapshotter_auto_zran_jobs{state}` (queued,
-  running, waiting for containerd), and `snapshotter_containerd_reachable` (0/1, outcome of the
-  latest call; absent until the first one).
+  running, waiting for containerd), `snapshotter_auto_zran_pressure_steps_total{event}` (deferred,
+  forced) and `snapshotter_auto_zran_pressure_deferring` for the pressure gate, and
+  `snapshotter_containerd_reachable` (0/1, outcome of the latest call; absent until the first one).
 - **gRPC health**: the standard `grpc.health.v1.Health` service rides the same cyper-axum server as
   the `Snapshots` service, so containerd's proxy-plugin dialer and `grpc_health_probe` can check
   readiness (`snapshotter/src/grpc/mod.rs`).

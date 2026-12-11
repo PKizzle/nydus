@@ -109,6 +109,8 @@ pub struct LocalAccelConfig {
     /// Confine each `nydus-image` subprocess with `no_new_privs` and Landlock (Linux only; see
     /// [`sandbox`]).
     pub sandbox: bool,
+    /// Wait before each [`convert`] step while the node is under pressure.
+    pub pressure: Option<crate::pressure::PressureGate>,
 }
 
 /// Result of a node-local conversion, ready to feed a fanotify `BlobCacheEntry`
@@ -338,6 +340,12 @@ pub fn convert(config: &LocalAccelConfig, layers: &[SourceLayer]) -> Result<Node
     let mut layer_bootstraps = Vec::with_capacity(layers.len());
     let mut blob_ids = Vec::with_capacity(layers.len());
     let mut zran_index_blob_ids = Vec::with_capacity(layers.len());
+    let mut deferred = std::time::Duration::ZERO;
+    let gate = |step: &str, deferred: &mut std::time::Duration| {
+        if let Some(gate) = &config.pressure {
+            gate.wait(step, deferred);
+        }
+    };
 
     for (i, layer) in layers.iter().enumerate() {
         if !layer.path.is_file() {
@@ -351,6 +359,7 @@ pub fn convert(config: &LocalAccelConfig, layers: &[SourceLayer]) -> Result<Node
         fresh_dir(&out_dir)?;
         let bootstrap = out_dir.join("bootstrap");
         let args = targz_ref_args(&layer.path, &layer.diff_id, &bootstrap, &out_dir);
+        gate("targz-ref convert", &mut deferred);
         if let Err(e) = run(config, &args, &[&layer.path], "targz-ref convert") {
             if e.downcast_ref::<RunFailed>()
                 .is_some_and(|f| f.status.code() == Some(DIFF_ID_MISMATCH_STATUS))
@@ -400,6 +409,7 @@ pub fn convert(config: &LocalAccelConfig, layers: &[SourceLayer]) -> Result<Node
 
     let bootstrap = stage.join("bootstrap");
     let margs = merge_args(&bootstrap, &blob_ids, &layer_bootstraps);
+    gate("merge", &mut deferred);
     run(config, &margs, &[], "merge")?;
 
     Ok(NodeLocalArtifact {
@@ -880,6 +890,7 @@ mod tests {
             sched: SchedClass::Idle,
             nice: 19,
             sandbox: true,
+            pressure: None,
         };
         let artifact = convert(
             &config,
