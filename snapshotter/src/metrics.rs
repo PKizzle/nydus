@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -229,6 +230,7 @@ impl SnapshotterMetrics {
         self.render_ambiguous_chain(&mut out);
         self.render_auto_zran(&mut out);
         render_containerd_reachable(&mut out, crate::containerd_grpc::containerd_reachable());
+        render_cgroup_pressure(&mut out, Path::new("/"));
         out
     }
 
@@ -615,6 +617,59 @@ fn bucket_label(bucket: f64) -> &'static str {
 
 /// `snapshotter_containerd_reachable`: whether the latest call to containerd reached it. Absent
 /// before the first call, so a node that has not needed containerd yet does not read as down.
+/// Cgroups whose pressure stall information `render_cgroup_pressure` exports, besides the
+/// whole node: k3s/etcd (`kube.slice`) and the system services, the snapshotter included.
+const PRESSURE_CGROUPS: [&str; 2] = ["kube.slice", "system.slice"];
+
+/// Exports the PSI stall totals of the node and of [`PRESSURE_CGROUPS`] as counters, read at
+/// scrape time. Collects the data for deciding whether auto-zran conversions should wait while
+/// k3s is under pressure, and at which threshold; see `pressure_metrics_decision_is_due`.
+/// Files that do not exist (no PSI, cgroup v1, another init system) are skipped.
+fn render_cgroup_pressure(out: &mut String, root: &Path) {
+    let name = "snapshotter_cgroup_pressure_seconds_total";
+    let mut header = false;
+    let sources = std::iter::once(("node", root.join("proc/pressure"))).chain(
+        PRESSURE_CGROUPS
+            .iter()
+            .map(|cgroup| (*cgroup, root.join("sys/fs/cgroup").join(cgroup))),
+    );
+    for (cgroup, dir) in sources {
+        for resource in ["cpu", "memory", "io"] {
+            let file = if cgroup == "node" {
+                dir.join(resource)
+            } else {
+                dir.join(format!("{resource}.pressure"))
+            };
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            for line in text.lines() {
+                let mut fields = line.split_whitespace();
+                let Some(kind) = fields.next() else { continue };
+                let Some(micros) = fields
+                    .find_map(|f| f.strip_prefix("total="))
+                    .and_then(|t| t.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                if !header {
+                    let _ = writeln!(
+                        out,
+                        "# HELP {name} Pressure stall time (PSI total) by cgroup, resource and kind (some/full); cgroup=\"node\" is the whole node."
+                    );
+                    let _ = writeln!(out, "# TYPE {name} counter");
+                    header = true;
+                }
+                let _ = writeln!(
+                    out,
+                    "{name}{{cgroup=\"{cgroup}\",resource=\"{resource}\",kind=\"{kind}\"}} {}",
+                    micros as f64 / 1e6
+                );
+            }
+        }
+    }
+}
+
 fn render_containerd_reachable(out: &mut String, reachable: Option<bool>) {
     if let Some(reachable) = reachable {
         push_help_gauge(
@@ -768,6 +823,54 @@ fn render_metrics_body(metrics: &SnapshotterMetrics, total_bytes: u64) -> String
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn cgroup_pressure_is_exported_per_cgroup_resource_and_kind() {
+        let root = tempfile::tempdir().unwrap();
+        let node = root.path().join("proc/pressure");
+        let kube = root.path().join("sys/fs/cgroup/kube.slice");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::create_dir_all(&kube).unwrap();
+        std::fs::write(
+            node.join("cpu"),
+            "some avg10=52.75 avg60=49.87 avg300=48.59 total=163482088501\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            kube.join("memory.pressure"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=2500000\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1000000\n",
+        )
+        .unwrap();
+        let mut out = String::new();
+        render_cgroup_pressure(&mut out, root.path());
+        assert_eq!(
+            out.matches("# TYPE snapshotter_cgroup_pressure_seconds_total counter")
+                .count(),
+            1
+        );
+        assert!(out.contains(r#"snapshotter_cgroup_pressure_seconds_total{cgroup="node",resource="cpu",kind="some"} 163482.088501"#));
+        assert!(out.contains(r#"snapshotter_cgroup_pressure_seconds_total{cgroup="kube.slice",resource="memory",kind="full"} 1"#));
+        assert!(!out.contains("system.slice"));
+
+        let mut empty = String::new();
+        render_cgroup_pressure(&mut empty, &root.path().join("missing"));
+        assert!(empty.is_empty());
+    }
+
+    /// Tripwire: `snapshotter_cgroup_pressure_seconds_total` collects data for one decision and
+    /// must not outlive it unnoticed.
+    #[test]
+    fn pressure_metrics_decision_is_due() {
+        let due = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_799_971_200); // 2027-01-15
+        assert!(
+            std::time::SystemTime::now() < due,
+            "Decide on snapshotter_cgroup_pressure_seconds_total: plot rate(...{{cgroup=\"kube.slice\"}}[1m]) \
+             per resource against etcd compaction duration, etcd_server_slow_apply_total, \
+             etcd_server_slow_read_indexes_total and leader changes. Either set the thresholds of the \
+             auto-zran pressure deferral from the level where etcd starts to suffer and keep the metric, \
+             or drop the deferral and delete render_cgroup_pressure. Then delete this test."
+        );
+    }
     use super::*;
 
     #[test]
