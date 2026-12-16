@@ -15,6 +15,7 @@
 //! original, unchanged gzip layers — no tag change, no sha256 churn.
 
 use crate::access_tracer::AccessTracer;
+use crate::auto_accel_sidecar::SidecarLocator;
 use crate::config::{AutoZranConfig, ContainerdConfig, SchedClass as ConfigSchedClass};
 use crate::containerd_grpc::ContainerdFault;
 use crate::containerd_lookup::{ContainerdLookup, ManifestInfo, MissingLayers};
@@ -23,6 +24,7 @@ use crate::content_store::{ContentStoreClient, containerd_fault_of};
 use crate::local_accel::{
     self, LocalAccelConfig, NodeLocalArtifact, SchedClass as AccelSchedClass,
 };
+use crate::peer_mirror::PullOutcome;
 use crate::prefetch_profile::{PrefetchProfile, PrefetchProfileStore};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -140,6 +142,7 @@ pub struct ConversionDeps {
     pub containerd_lookup: Arc<ContainerdLookup>,
     pub access_tracer: Arc<AccessTracer>,
     pub layer_backfill: LayerBackfill,
+    pub sidecar_locator: Arc<SidecarLocator>,
 }
 
 /// Which half of the two-stage conversion a job represents.
@@ -1071,6 +1074,36 @@ async fn run_conversion(
         return Ok(ConversionOutcome::Deferred);
     }
 
+    // A peer may already hold the finished sidecar while the prepare-time lookup missed it
+    // (a transient peer-mirror failure). Pulling it is far cheaper than converting locally.
+    // Both validated at startup.
+    let wait = config.peer_sidecar_wait().unwrap_or_default();
+    let retry = config.peer_sidecar_retry().unwrap_or_default();
+    let existing = if existing == SidecarState::Absent
+        && !wait.is_zero()
+        && deps.sidecar_locator.peer_mirror_enabled()
+        && await_peer_sidecar(wait, retry, async || {
+            let result = deps
+                .sidecar_locator
+                .resolve_or_pull_outcome(&manifest_digest)
+                .await;
+            let probe = match &result {
+                Ok((found, outcome)) => PeerProbe::of(found.is_some(), outcome.as_ref()),
+                Err(e) => {
+                    debug!(image = %job.image, error = %format!("{e:#}"), "auto-zran peer sidecar lookup failed");
+                    PeerProbe::Unsure
+                }
+            };
+            debug!(image = %job.image, ?probe, "auto-zran peer sidecar lookup");
+            probe
+        })
+        .await
+    {
+        existing_sidecar_state(deps, &image_name).await.0
+    } else {
+        existing
+    };
+
     info!(
         image = %job.image,
         stage = job.stage.tag(),
@@ -1108,6 +1141,54 @@ async fn run_conversion(
         }
     }
     .map(|()| ConversionOutcome::Completed)
+}
+
+/// What one peer lookup for a job's sidecar showed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PeerProbe {
+    /// The sidecar is in the local content store (pulled from a peer, or by another prepare).
+    Found,
+    /// The peer mirror's lookup finished and no node advertises the sidecar.
+    NoProvider,
+    /// A provider may exist but could not be reached, or the lookup failed.
+    Unsure,
+}
+
+impl PeerProbe {
+    fn of(found: bool, outcome: Option<&PullOutcome>) -> Self {
+        match (found, outcome) {
+            (true, _) => Self::Found,
+            (false, Some(PullOutcome::NoProvider)) => Self::NoProvider,
+            _ => Self::Unsure,
+        }
+    }
+}
+
+/// Runs `probe` every `retry` until it finds the sidecar (`true`), two consecutive lookups
+/// report no provider, or `wait` has passed (`false`). One no-provider answer is not enough:
+/// Spegel caches a lookup for 5 s (`lookupCacheTTL` in its `pkg/routing/p2p.go`) and drops a
+/// peer it failed to fetch from out of the cached result, so inside that window it answers
+/// "could not find peer" although a provider exists.
+async fn await_peer_sidecar(
+    wait: Duration,
+    retry: Duration,
+    mut probe: impl AsyncFnMut() -> PeerProbe,
+) -> bool {
+    let deadline = Instant::now() + wait;
+    let mut no_provider = false;
+    loop {
+        no_provider = match probe().await {
+            PeerProbe::Found => return true,
+            PeerProbe::NoProvider if no_provider => return false,
+            PeerProbe::NoProvider => true,
+            PeerProbe::Unsure => false,
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        compio::time::sleep(retry.min(left)).await;
+    }
 }
 
 /// Stage 1: create + merge with an EMPTY prefetch list → a fully servable base
@@ -1768,6 +1849,77 @@ fn stage_key(stage: AutoZranStage, job_key: &str) -> String {
 mod tests {
     use super::*;
     use crate::nri::AccessProfileRecord;
+
+    #[test]
+    fn peer_probe_is_definitive_only_for_a_hit_or_no_provider() {
+        use PeerProbe::*;
+        let error = PullOutcome::RegistryError {
+            status: 0,
+            body: String::new(),
+        };
+        let cases = [
+            (true, None, Found),
+            (true, Some(PullOutcome::NoProvider), Found),
+            (false, Some(PullOutcome::NoProvider), NoProvider),
+            (false, Some(PullOutcome::NotFound), Unsure),
+            (false, Some(error), Unsure),
+            (
+                false,
+                Some(PullOutcome::ContentStoreError(String::new())),
+                Unsure,
+            ),
+            (false, Some(PullOutcome::Ok), Unsure),
+            // A local Image record whose sidecar is unusable: nothing was asked of the peers.
+            (false, None, Unsure),
+        ];
+        for (found, outcome, expected) in cases {
+            assert_eq!(
+                PeerProbe::of(found, outcome.as_ref()),
+                expected,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// Feeds `answers` (the last one repeats) to the wait; returns its result and the lookups.
+    fn wait_for_peer(answers: &[PeerProbe], wait: Duration) -> (bool, usize) {
+        let calls = std::cell::Cell::new(0);
+        let tick = Duration::from_millis(1);
+        let found = compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(await_peer_sidecar(wait, tick, async || {
+                calls.set(calls.get() + 1);
+                answers[(calls.get() - 1).min(answers.len() - 1)]
+            }));
+        (found, calls.get())
+    }
+
+    #[test]
+    fn peer_sidecar_wait_stops_on_a_hit_or_a_confirmed_no_provider() {
+        use PeerProbe::*;
+        let long = Duration::from_secs(60);
+        assert_eq!(wait_for_peer(&[Found], long), (true, 1));
+        assert_eq!(wait_for_peer(&[Unsure, Unsure, Found], long), (true, 3));
+        // A no-provider answer is trusted once a second lookup repeats it.
+        assert_eq!(wait_for_peer(&[NoProvider], long), (false, 2));
+        assert_eq!(wait_for_peer(&[NoProvider, Found], long), (true, 2));
+        // An unreachable provider in between resets the confirmation.
+        assert_eq!(
+            wait_for_peer(&[NoProvider, Unsure, NoProvider, NoProvider], long),
+            (false, 4)
+        );
+    }
+
+    #[test]
+    fn peer_sidecar_wait_gives_up_when_the_budget_is_spent() {
+        let (found, calls) = wait_for_peer(&[PeerProbe::Unsure], Duration::from_millis(50));
+        assert!(!found);
+        assert!(calls > 1, "retried {calls} times");
+        assert_eq!(
+            wait_for_peer(&[PeerProbe::Unsure], Duration::ZERO),
+            (false, 1)
+        );
+    }
 
     fn missing(digests: &[&str]) -> anyhow::Error {
         MissingLayers {
