@@ -574,6 +574,7 @@ fn auto_accel_sidecar_serves_converted_layers() {
             sched: SchedClass::Normal,
             nice: 0,
             sandbox: true,
+            pressure: None,
         },
         &layers,
     )

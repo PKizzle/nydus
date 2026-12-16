@@ -1670,6 +1670,7 @@ impl DaemonSupervisor {
     fn node_viewer(&self) -> crate::local_accel::LocalAccelConfig {
         crate::local_accel::LocalAccelConfig {
             sched: crate::local_accel::SchedClass::Normal,
+            pressure: None,
             ..crate::auto_zran::local_accel_config(
                 &self.config.snapshotter.auto_zran,
                 Path::new(""),
@@ -5577,6 +5578,7 @@ mod tests {
             sched: crate::local_accel::SchedClass::Normal,
             nice: 0,
             sandbox: false,
+            pressure: None,
         }
     }
 
