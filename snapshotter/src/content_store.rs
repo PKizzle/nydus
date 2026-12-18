@@ -53,6 +53,12 @@ use crate::containerd_api::services::leases::v1::{
 
 use crate::containerd_api::types as types_proto;
 
+/// CRI's pin label on an Image record: CRI reports the image as pinned, and
+/// kubelet's image GC never deletes a pinned image.
+pub const CRI_PINNED_LABEL: &str = "io.cri-containerd.pinned";
+/// The value CRI sets [`CRI_PINNED_LABEL`] to.
+pub const CRI_PINNED_VALUE: &str = "pinned";
+
 /// A snapshot of one content-store blob's metadata.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContentInfo {
@@ -604,9 +610,36 @@ impl ContentStoreClient {
                     target_digest: target.digest,
                     target_media_type: target.media_type,
                     updated: image.updated_at.map_or((0, 0), |t| (t.seconds, t.nanos)),
+                    labels: image.labels,
                 })
             })
             .collect())
+    }
+
+    /// Add [`CRI_PINNED_LABEL`] to Image record `name`. The field mask names
+    /// only that label, so the record's other labels and its target stay as
+    /// they are.
+    #[instrument(level = "debug", skip(self), err)]
+    pub async fn images_pin(&self, name: &str) -> Result<()> {
+        let request = tonic::Request::new(UpdateImageRequest {
+            image: Some(Image {
+                name: name.to_string(),
+                labels: HashMap::from([(
+                    CRI_PINNED_LABEL.to_string(),
+                    CRI_PINNED_VALUE.to_string(),
+                )]),
+                ..Default::default()
+            }),
+            update_mask: Some(prost_types::FieldMask {
+                paths: vec![format!("labels.{CRI_PINNED_LABEL}")],
+            }),
+            source_date_epoch: None,
+        });
+        self.images()
+            .update(request)
+            .await
+            .map(drop)
+            .map_err(|status| rpc_error(format_args!("Images.Update({name})"), status))
     }
 
     /// Delete a containerd Image record by name. Idempotent: NotFound is

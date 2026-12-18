@@ -1648,11 +1648,6 @@ async fn upload_artifact(
     // registry-mirror path in one transfer. Without an Image record the
     // manifest blob sits in the content store but spegel has no name to
     // publish.
-    let mut image_labels = base_labels("manifest");
-    image_labels.insert(
-        "containerd.io/snapshot/nydus.auto-accel.subject-image".to_string(),
-        job.image.clone(),
-    );
     // The record roots the blobs; finishing then deletes the lease.
     upload
         .finish_upsert(
@@ -1660,7 +1655,7 @@ async fn upload_artifact(
             &manifest_digest_in_store,
             manifest_bytes.len() as u64,
             OCI_MANIFEST_MEDIATYPE,
-            image_labels,
+            sidecar_image_labels(base_labels("manifest"), &job.image),
         )
         .await
         .with_context(|| format!("register sidecar image record {image_name}"))?;
@@ -1819,6 +1814,26 @@ pub fn auto_accel_image_name(subject_manifest_digest: &str) -> String {
         .strip_prefix("sha256:")
         .unwrap_or(subject_manifest_digest);
     format!("nydus.auto-accel.local/sidecar:{hex}")
+}
+
+/// Labels of the sidecar Image record: `manifest_labels` plus the subject
+/// image and the CRI pin. The upsert replaces every label on update, so the
+/// pin must be in this set each time. Pinned, kubelet's image GC never deletes
+/// the record (no container uses it, so its age-based GC otherwise would); the
+/// reconciler's sidecar sweep removes it once its subject image is gone.
+fn sidecar_image_labels(
+    mut manifest_labels: HashMap<String, String>,
+    image: &str,
+) -> HashMap<String, String> {
+    manifest_labels.insert(
+        "containerd.io/snapshot/nydus.auto-accel.subject-image".to_string(),
+        image.to_string(),
+    );
+    manifest_labels.insert(
+        crate::content_store::CRI_PINNED_LABEL.to_string(),
+        crate::content_store::CRI_PINNED_VALUE.to_string(),
+    );
+    manifest_labels
 }
 
 fn job_key(image: &str) -> String {
@@ -2936,5 +2951,43 @@ mod tests {
         assert_eq!(status.skipped_total, 1);
         assert_eq!(status.known_jobs, 0);
         assert!(receiver.try_recv().is_err());
+    }
+
+    /// The upsert replaces every label when it repoints the record, so the
+    /// pin must survive both the create and the update.
+    #[test]
+    fn sidecar_record_is_pinned_on_create_and_on_update() {
+        use crate::content_store::{CRI_PINNED_LABEL, CRI_PINNED_VALUE, ContentStoreClient};
+        use crate::test_containerd::{FakeContainerd, config, serve};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("containerd.sock");
+        let images = serve(&socket, FakeContainerd::default());
+        let client = ContentStoreClient::new(&config(&socket, dir.path())).unwrap();
+        let name = auto_accel_image_name(&format!("sha256:{:064x}", 1));
+        let labels = || {
+            sidecar_image_labels(
+                HashMap::from([(
+                    "containerd.io/snapshot/nydus.auto-accel.role".to_string(),
+                    "manifest".to_string(),
+                )]),
+                "reg/app:1",
+            )
+        };
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        for target in [format!("sha256:{:064x}", 2), format!("sha256:{:064x}", 3)] {
+            runtime
+                .block_on(client.images_upsert(&name, &target, 1, OCI_MANIFEST_MEDIATYPE, labels()))
+                .unwrap();
+            let images = images.lock().unwrap();
+            let [record] = images.as_slice() else {
+                panic!("one record expected, got {images:?}");
+            };
+            assert_eq!(record.target.as_ref().unwrap().digest, target);
+            assert_eq!(
+                record.labels.get(CRI_PINNED_LABEL).map(String::as_str),
+                Some(CRI_PINNED_VALUE)
+            );
+        }
     }
 }

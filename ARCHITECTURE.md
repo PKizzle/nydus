@@ -326,6 +326,21 @@ write fails the job. A `Write` that ends in `AlreadyExists` counts as stored onc
 the blob, as in containerd's own client. Files stream to containerd in 1 MiB reads after one
 hashing pass, never held in memory whole.
 
+**Sidecar record lifecycle.** A sidecar Image record lives in the configured containerd namespace
+(Spegel advertises only image records there), so CRI lists it as an image. No container ever uses
+it, and kubelet's age-based image GC would delete it under a running subject image, after which
+containerd's GC collects the zran indexes and bootstrap it roots. Every sidecar record therefore
+carries CRI's pin label `io.cri-containerd.pinned=pinned`, which kubelet's image GC skips: the
+auto-zran upsert and the peer pull write it, and the reconciler's sidecar sweep
+(`check_orphan_sidecars`) adds it to any record without it. That sweep owns the record's lifecycle:
+it deletes a sidecar record once its subject image is gone or its content is incomplete. Only
+kubelet's image GC honours the pin. A sidecar whose record lost a blob it roots is repaired by the next `Prepare` of its image: `AutoAccelDiscovery::resolve`
+deletes the record (only while it still points at the broken manifest) and resolves the sidecar
+again, which pulls it from a peer or, without one, falls back to overlay and a fresh conversion.
+A daemon that cannot be rebuilt at startup because its staged blobs are gone is still detached
+(`rebuild_from_records`): containerd is not reachable before the snapshotter is READY, so the
+sidecar cannot be pulled again in time, and a marked mount without a daemon would serve zeros.
+
 The two-stage split means the fragile wiring point is the `AccessTracer` ↔ `AutoZranManager` link:
 `AutoZranManager`'s `ConversionDeps` borrow the tracer, so the tracer is constructed first with an
 empty `OnceLock`, and `AccessTracer::set_auto_zran` back-fills it once the manager exists
