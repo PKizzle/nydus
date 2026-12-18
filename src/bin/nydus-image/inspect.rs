@@ -755,7 +755,15 @@ impl Prompt {
             crate::flush_stdout();
 
             let mut input = String::new();
-            std::io::stdin().read_line(&mut input).unwrap();
+            // EOF or an unreadable stdin ends the session; otherwise a closed pipe prompts forever.
+            match std::io::stdin().read_line(&mut input) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    error!("Failed to read command, {:?}", e);
+                    break;
+                }
+            }
 
             match Executor::execute(&mut inspector, input) {
                 Err(ExecuteError::Exit) => break,
