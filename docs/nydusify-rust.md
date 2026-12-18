@@ -296,8 +296,62 @@ Useful flags (see `--help` for the full list; `nydusify/src/cli.rs` is the sourc
 **Not yet implemented** (the CLI parses these flags but `convert` rejects them with an explicit
 error rather than mis-converting):
 
-- `--reverse` (nydus → OCI conversion).
 - `--source-backend-type` / non-`registry` `--backend-type`.
+
+## `nydusify convert --reverse`: nydus → OCI
+
+```shell
+nydusify convert --reverse \
+  --source myregistry/repo:tag-nydus \
+  --target myregistry/repo:tag-oci
+```
+
+Turns a nydus image back into a plain OCI image that any runtime can pull. Like the Go tool's
+`--reverse`, it is **experimental**. The code lives in `engine/reverse.rs`.
+
+Per platform, the nydus manifest, its bootstrap and its data blobs are pulled, `nydus-image
+unpack` writes the filesystem out as a tar, and the tar is gzip'd in one streaming pass that also
+hashes both sides (diff id and layer digest), so no layer is ever held in memory. The image config
+keeps everything the runtime reads (env, entrypoint, platform); only `rootfs.diff_ids` is replaced
+and the history entry the forward conversion added for the bootstrap is dropped.
+
+How the layers come back depends on what the nydus image still carries:
+
+| the nydus image | result |
+|---|---|
+| `--oci-ref` (zran): its data blobs are the source image's own layers | those layers, **byte-identical**, with their original digests; nothing is unpacked |
+| every data blob carries its own layer bootstrap (a RAFS blob TOC: `--blob-inline-meta`, what the Go nydusify and the containerd converter publish) | **one OCI layer per nydus layer**, whiteouts included: a layer bootstrap still records the layer's `.wh.*` entries |
+| anything else (this tool's standard-mode output) | **one flattened layer** unpacked from the merged bootstrap |
+
+The last case flattens because there is nothing else to work from: a standard-mode image publishes
+only the merged bootstrap, whose whiteouts were applied when the layers were merged, so the
+per-layer boundaries are gone. The file tree is the same as the original image's; the layering is
+not. Every original history entry is marked `empty_layer` and one entry is added for the single
+layer, so history and layers still line up.
+
+An original layer is reused only when the bootstrap names it in its blob table **and** the blob
+reads, start to end, as one tar stream (gzip or plain) followed by nothing but zero padding. A
+nydus data blob never passes that check, so it cannot be mistaken for an OCI layer. Reuse is the
+only way back for a zran image: `nydus-image unpack` cannot decode zran chunks, so an `--oci-ref`
+image whose originals cannot all be reused (a zstd original, say) fails at the unpack step rather
+than producing a broken layer.
+
+Flags behave as in a forward conversion where they apply: `--platform`, `--all-platforms`, the
+`--source-*`/`--target-*` registry flags, `--source-archive`/`--target-archive`, `--work-dir`,
+`--nydus-image`, `--push-retry-*`. Manifest media types follow the source (docker schema 2 stays
+docker unless `--oci` is passed). Options that shape a nydus image (`--oci-ref`,
+`--with-referrer`, `--attach-oci-manifest`, `--prefetch-*`, `--append-in-bootstrap`), more than
+one `--source`, `--output-json` and a `--compressor` other than `gzip` are refused.
+
+Differences from the Go tool:
+
+- Layers are always gzip, as the Go CLI produces (it never passes its `--compressor` through).
+- An `--oci-ref` image gets its original layers back instead of re-encoded ones, and an image
+  without per-layer bootstraps is flattened instead of failing.
+- Converting several platforms publishes an index, as Go does, **without** `--merge-platform`,
+  unlike a forward conversion. A dual-manifest tag (`--attach-oci-manifest`) is read through its
+  nydus half.
+- `--source-archive`/`--target-archive` work here; the Go reverse path is registry-only.
 
 ## `nydusify check`
 

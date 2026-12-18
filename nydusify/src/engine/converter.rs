@@ -146,6 +146,9 @@ struct ConversionOutput {
 /// Run the full convert pipeline. `workspace` is a temp dir under `--work-dir`.
 pub async fn run_conversion(request: &ConvertRequest, workspace: &Path) -> Result<()> {
     reject_unsupported(request)?;
+    if request.mode == ConversionMode::Reverse {
+        return crate::engine::reverse::run(request, workspace).await;
+    }
     let started = std::time::Instant::now();
 
     // Both are `None` when every `--source` is a local directory: there is no source image to
@@ -191,12 +194,13 @@ pub async fn run_conversion(request: &ConvertRequest, workspace: &Path) -> Resul
 
     // Resolve which platforms to convert from the top-level source reference.
     let plan = match (&source_client, &source_ref) {
-        (Some(client), Some(source_ref)) => {
+        // An archive source holds one image, so there is no index to ask a registry about.
+        (Some(client), Some(source_ref)) if request.source_archive.is_none() => {
             let same_repo = same_registry && source_ref.repo == target_ref.repo;
             resolve_platform_plan(request, client, source_ref, same_repo).await?
         }
-        // Directory-only: there is no index to enumerate, and a multi-platform selection was
-        // refused at plan time, so `--platform` (or the host default) is the whole answer.
+        // Directory-only or archive: there is no index to enumerate, and a multi-platform
+        // selection was refused earlier, so `--platform` (or the host default) is the whole answer.
         _ => PlatformPlan {
             selectors: parse_platform_list(&request.platforms)?,
         },
@@ -565,9 +569,6 @@ async fn convert_one_platform(
 /// Reject unsupported options with explicit errors instead of silently
 /// mis-converting.
 fn reject_unsupported(request: &ConvertRequest) -> Result<()> {
-    if request.mode == ConversionMode::Reverse {
-        bail!("--reverse (nydus->OCI) conversion is not yet supported by nydusify-rs (follow-up)");
-    }
     // --source-archive/--target-archive read and write OCI layout tarballs; see
     // engine::oci_archive. Multi-platform is registry-only: an archive holds one
     // image, so there is no index to assemble into.
@@ -576,6 +577,14 @@ fn reject_unsupported(request: &ConvertRequest) -> Result<()> {
     {
         bail!(
             "--target-archive writes a single image, so it cannot be combined with \
+             --all-platforms or a multi-platform --platform list"
+        );
+    }
+    if request.source_archive.is_some()
+        && (request.all_platforms || request.platforms.contains(','))
+    {
+        bail!(
+            "--source-archive reads a single image, so it cannot be combined with \
              --all-platforms or a multi-platform --platform list"
         );
     }

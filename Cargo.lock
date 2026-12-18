@@ -3845,6 +3845,7 @@ dependencies = [
  "registry-client",
  "serde",
  "serde_json",
+ "sha2",
  "tar",
  "tempfile",
  "tracing",
