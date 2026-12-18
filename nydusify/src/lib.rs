@@ -8,6 +8,7 @@ pub mod cli;
 pub mod commands;
 pub mod engine;
 pub mod logging;
+pub mod signal;
 
 use anyhow::Result;
 use clap::Parser;
