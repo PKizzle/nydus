@@ -1819,6 +1819,7 @@ pub async fn serve_with_supervisor(
             content_store,
             lookup,
             content_root: config.snapshotter.containerd.content_root(),
+            metrics: metrics.clone(),
         });
     }
     // Share the reconciler between the background loop and the snapshotter's

@@ -542,6 +542,8 @@ pub struct ImageRecord {
     pub target_media_type: String,
     /// When the record was last updated (seconds, nanoseconds).
     pub updated: (i64, i32),
+    /// The record's labels.
+    pub labels: HashMap<String, String>,
 }
 
 /// The records pointing at one target.
