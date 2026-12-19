@@ -613,6 +613,15 @@ impl Util {
             p.as_os_str().as_bytes().last() == Some(&b'/')
         }
 
+        // Paths come from untrusted dirent names. The tar crate refuses `..` only in the
+        // header field, not in the PAX record that carries a long path, so check here.
+        if path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            bail!("path {:?} leaves the archive root", path);
+        }
+
         let mut normalized = if path.has_root() {
             path.strip_prefix("/")
                 .with_context(|| "fail to strip prefix /")?
