@@ -435,14 +435,7 @@ pub async fn serve_unix(path: PathBuf, controller: SystemController) -> Result<(
         std::fs::remove_file(&path)
             .with_context(|| format!("failed to remove stale sysctl socket {}", path.display()))?;
     }
-    let listener = UnixListener::bind(&path)
-        .await
-        .with_context(|| format!("failed to bind sysctl socket {}", path.display()))?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to chmod sysctl socket {} to 0600", path.display()))?;
-    }
+    let listener = bind_owner_only(&path).await?;
     info!(path = %path.display(), "starting nydus system-controller API");
 
     // Serve over cyper-axum (hyper-on-compio) like the gRPC server, instead of a raw
@@ -453,6 +446,19 @@ pub async fn serve_unix(path: PathBuf, controller: SystemController) -> Result<(
         .with_state(controller);
     cyper_axum::serve(listener, app.into_make_service()).await?;
     Ok(())
+}
+
+/// Bind a Unix socket at `path` and chmod it to `0600` before anything is served on it, so the
+/// umask never decides who may connect. Neither the sysctl API nor the containerd gRPC service
+/// authenticates its callers; containerd and the probes connect as root.
+pub(crate) async fn bind_owner_only(path: &Path) -> Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let listener = UnixListener::bind(path)
+        .await
+        .with_context(|| format!("failed to bind socket {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to chmod socket {} to 0600", path.display()))?;
+    Ok(listener)
 }
 
 /// Bridge an axum request to the `route_request` dispatcher.
