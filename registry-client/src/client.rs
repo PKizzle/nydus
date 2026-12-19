@@ -500,6 +500,54 @@ impl RegistryClient {
         }
     }
 
+    /// HEAD a blob for its size: `Some(Content-Length)` when it exists, `None`
+    /// on 404, error on anything else. A `Docker-Content-Digest` naming a
+    /// different blob is an error; the content is still verified when it is
+    /// downloaded.
+    pub async fn blob_size(&self, repo: &str, digest: &str) -> Result<Option<u64>, RegistryError> {
+        let url = self.blob_url(repo, digest);
+        let response = self
+            .request_with_auth(
+                Method::HEAD,
+                &url,
+                &pull_scope(repo),
+                &[],
+                BodySource::Empty,
+                self.timeout,
+            )
+            .await?;
+        match response.status() {
+            status if status.is_success() => {
+                let header = |name: &str| {
+                    response
+                        .headers()
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                };
+                if let Some(served) = header("docker-content-digest")
+                    && served != digest
+                {
+                    return Err(RegistryError::Other(anyhow::anyhow!(
+                        "blob HEAD {digest} at {url} answered for {served}"
+                    )));
+                }
+                let size = header("content-length")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .ok_or_else(|| {
+                        RegistryError::Other(anyhow::anyhow!(
+                            "blob HEAD {digest} at {url} gave no Content-Length"
+                        ))
+                    })?;
+                Ok(Some(size))
+            }
+            StatusCode::NOT_FOUND => Ok(None),
+            _ => Err(self
+                .error_for_status(response, &format!("blob HEAD {digest}"), &url)
+                .await),
+        }
+    }
+
     /// Try to cross-repo mount `digest` from `from_repo` into `repo`
     /// (`POST /v2/<repo>/blobs/uploads/?mount=<digest>&from=<from_repo>`).
     /// Returns `true` on `201 Created` (mounted). A `202 Accepted` means the
@@ -1743,6 +1791,37 @@ mod tests {
             "{err}"
         );
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[compio::test]
+    #[cfg_attr(miri, ignore = "Miri does not support io_uring")]
+    async fn blob_size_reads_the_head_response() {
+        let digest = sha256_digest(b"the whole blob");
+        let other = sha256_digest(b"another blob");
+        let head = |digest: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nDocker-Content-Digest: {digest}\r\n\
+                 Connection: close\r\n\r\n"
+            )
+        };
+        let (port, server) = serve_raw(vec![
+            head(&digest),
+            raw_response("404 Not Found", ""),
+            head(&other),
+        ]);
+        let client = loopback_client(port);
+        assert_eq!(client.blob_size("app", &digest).await.unwrap(), Some(14));
+        assert_eq!(client.blob_size("app", &digest).await.unwrap(), None);
+        // A registry answering for another blob is not believed.
+        let err = client.blob_size("app", &digest).await.unwrap_err();
+        assert!(err.to_string().contains(&other), "{err}");
+        assert!(
+            server
+                .join()
+                .unwrap()
+                .iter()
+                .all(|l| l.starts_with("HEAD "))
+        );
     }
 
     #[compio::test]

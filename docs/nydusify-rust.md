@@ -327,7 +327,7 @@ How the layers come back depends on what the nydus image still carries:
 
 | the nydus image | result |
 |---|---|
-| `--oci-ref` (zran): its data blobs are the source image's own layers | those layers, **byte-identical**, with their original digests; nothing is unpacked |
+| `--oci-ref` (zran): its data blobs are the source image's own layers, or (the Go nydusify's layout) zran metadata naming them | those layers, **byte-identical**, with their original digests; nothing is unpacked |
 | every data blob carries its own layer bootstrap (a RAFS blob TOC: `--blob-inline-meta`, what the Go nydusify and the containerd converter publish) | **one OCI layer per nydus layer**, whiteouts included: a layer bootstrap still records the layer's `.wh.*` entries |
 | anything else (this tool's standard-mode output) | **one flattened layer** unpacked from the merged bootstrap |
 
@@ -344,10 +344,14 @@ layer that passes it comes back, in manifest order: that includes a layer the bl
 name because it holds no file data (only directories, symlinks or empty files). Reuse is the
 only way back for a zran image: `nydus-image unpack` cannot decode zran chunks, so an `--oci-ref`
 image whose originals cannot all be reused (a zstd original, say) fails at the unpack step rather
-than producing a broken layer. An `--oci-ref` image from the Go nydusify is refused up front: its
-manifest carries zran metadata in place of each layer, naming the original only in a
-`containerd.io/snapshot/nydus-ref` annotation, so there is no layer to reuse. Its source image is
-the OCI image.
+than producing a broken layer. An `--oci-ref` image from the Go nydusify carries zran metadata in
+place of each layer and names the original only in a `containerd.io/snapshot/nydus-ref`
+annotation. Those originals are fetched instead, from the nydus image's own repository (where
+the snapshotter reads them too; their size comes from a blob HEAD and the download is
+digest-verified). When the Go tool wrote the nydus image to another repository than its source,
+the originals are not there, and the conversion fails naming the missing layer; an
+`--source-archive` of such an image fails the same way. Reused layers keep the media type family
+of the manifest: Docker schema-2 types in a Docker manifest, OCI types otherwise.
 
 Flags behave as in a forward conversion where they apply: `--platform`, `--all-platforms`, the
 `--source-*`/`--target-*` registry flags, `--source-archive`/`--target-archive`, `--work-dir`,

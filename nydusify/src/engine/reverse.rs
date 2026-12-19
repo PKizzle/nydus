@@ -30,8 +30,8 @@ use anyhow::{Context, Result, bail};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use registry_client::types::{
-    History, ImageConfig, MEDIA_TYPE_DOCKER_LAYER_TAR_GZIP, MEDIA_TYPE_DOCKER_MANIFEST,
-    MEDIA_TYPE_OCI_LAYER_TAR_GZIP, Manifest, Platform,
+    History, ImageConfig, MEDIA_TYPE_DOCKER_LAYER_TAR, MEDIA_TYPE_DOCKER_LAYER_TAR_GZIP,
+    MEDIA_TYPE_DOCKER_MANIFEST, MEDIA_TYPE_OCI_LAYER_TAR_GZIP, Manifest, Platform,
 };
 use registry_client::{Descriptor, ImageReference, Index, RegistryClient};
 use sha2::{Digest, Sha256};
@@ -127,6 +127,33 @@ impl Source<'_> {
             }
         }
         Ok(path)
+    }
+
+    /// The descriptor of an original layer the manifest names only by digest.
+    async fn original(&self, digest: &str) -> Result<Descriptor> {
+        let Source::Registry { client, reference } = self else {
+            bail!(
+                "the archive holds a Go nydusify --oci-ref image, whose original layers \
+                 ({digest} and others) are not in the archive; reverse it from its registry"
+            );
+        };
+        let size = client
+            .blob_size(&reference.repo, digest)
+            .await
+            .with_context(|| format!("look up original layer {digest}"))?
+            .with_context(|| {
+                format!(
+                    "original layer {digest} is not in {}: a Go nydusify --oci-ref image \
+                     reads its layers from its own repository",
+                    reference.repo
+                )
+            })?;
+        Ok(Descriptor {
+            media_type: MEDIA_TYPE_OCI_LAYER_TAR_GZIP.to_string(),
+            digest: digest.to_string(),
+            size,
+            ..Descriptor::default()
+        })
     }
 }
 
@@ -357,7 +384,6 @@ async fn convert_manifest(
     workspace: &Path,
 ) -> Result<(Vec<u8>, String, Vec<ArchiveBlob>)> {
     let bootstrap_desc = validate_nydus_manifest(manifest)?.clone();
-    check_layers_present(&manifest.layers)?;
     let blob_dir = workspace.join("blobs");
     let out_dir = workspace.join("layers");
     for dir in [&blob_dir, &out_dir] {
@@ -382,7 +408,12 @@ async fn convert_manifest(
         .iter()
         .filter(|l| l.digest != bootstrap_desc.digest)
     {
-        data.push((layer.clone(), source.blob(layer, &blob_dir).await?));
+        let layer = match referenced_original(layer)? {
+            Some(original) => source.original(original).await?,
+            None => layer.clone(),
+        };
+        let path = source.blob(&layer, &blob_dir).await?;
+        data.push((layer, path));
     }
 
     let docker = manifest.media_type.as_deref() == Some(MEDIA_TYPE_DOCKER_MANIFEST)
@@ -395,42 +426,41 @@ async fn convert_manifest(
     let nydus_image = request.driver.builder.as_path();
 
     let blob_ids = bootstrap_blob_ids(nydus_image, &bootstrap, workspace)?;
-    let (layers, flattened) =
-        if let Some(originals) = original_layers(&data, &blob_ids, layer_media_type)? {
-            info!(
-                layers = originals.len(),
-                "nydus image references its original OCI layers; reusing them"
-            );
-            (originals, false)
-        } else if !data.is_empty() && all_carry_a_toc(&data)? {
-            info!(
-                layers = data.len(),
-                "every data blob carries its layer bootstrap; unpacking per layer"
-            );
-            let mut layers = Vec::with_capacity(data.len());
-            for (i, (_, blob)) in data.iter().enumerate() {
-                let tar = out_dir.join(format!("l{i}.tar"));
-                unpack(nydus_image, blob, &blob_dir, &tar)?;
-                layers.push(gzip_layer(
-                    &tar,
-                    &out_dir.join(format!("l{i}.tar.gz")),
-                    layer_media_type,
-                )?);
-            }
-            (layers, false)
-        } else {
-            info!("unpacking the merged bootstrap into one flattened layer");
-            let tar = out_dir.join("rootfs.tar");
-            unpack(nydus_image, &bootstrap, &blob_dir, &tar)?;
-            (
-                vec![gzip_layer(
-                    &tar,
-                    &out_dir.join("rootfs.tar.gz"),
-                    layer_media_type,
-                )?],
-                true,
-            )
-        };
+    let (layers, flattened) = if let Some(originals) = original_layers(&data, &blob_ids, docker)? {
+        info!(
+            layers = originals.len(),
+            "nydus image references its original OCI layers; reusing them"
+        );
+        (originals, false)
+    } else if !data.is_empty() && all_carry_a_toc(&data)? {
+        info!(
+            layers = data.len(),
+            "every data blob carries its layer bootstrap; unpacking per layer"
+        );
+        let mut layers = Vec::with_capacity(data.len());
+        for (i, (_, blob)) in data.iter().enumerate() {
+            let tar = out_dir.join(format!("l{i}.tar"));
+            unpack(nydus_image, blob, &blob_dir, &tar)?;
+            layers.push(gzip_layer(
+                &tar,
+                &out_dir.join(format!("l{i}.tar.gz")),
+                layer_media_type,
+            )?);
+        }
+        (layers, false)
+    } else {
+        info!("unpacking the merged bootstrap into one flattened layer");
+        let tar = out_dir.join("rootfs.tar");
+        unpack(nydus_image, &bootstrap, &blob_dir, &tar)?;
+        (
+            vec![gzip_layer(
+                &tar,
+                &out_dir.join("rootfs.tar.gz"),
+                layer_media_type,
+            )?],
+            true,
+        )
+    };
 
     let diff_ids: Vec<String> = layers.iter().map(|l| l.diff_id.clone()).collect();
     let config = reverse_image_config(&config_bytes, &diff_ids, flattened)?;
@@ -473,22 +503,22 @@ async fn convert_manifest(
     Ok((bytes, media_type, blobs))
 }
 
-/// Refuse an image whose file data lives outside its manifest, before anything
-/// is downloaded. The Go nydusify's `--oci-ref` publishes zran metadata in place
-/// of each layer and leaves the original in the source repository, so there is
-/// nothing here to reuse, and `nydus-image unpack` cannot read zran chunks.
-fn check_layers_present(layers: &[Descriptor]) -> Result<()> {
-    let referenced = layers
-        .iter()
-        .find_map(|l| l.annotations.as_ref()?.get(ANNOTATION_NYDUS_REF));
-    if let Some(original) = referenced {
-        bail!(
-            "the nydus image references its original layers instead of carrying them \
-             (a Go nydusify --oci-ref image; {ANNOTATION_NYDUS_REF} = {original}), which \
-             --reverse cannot rebuild; use the source OCI image those layers come from"
-        );
-    }
-    Ok(())
+/// The original OCI layer a Go nydusify `--oci-ref` data layer stands for.
+///
+/// That layout publishes zran metadata in place of each layer and names the
+/// original only in an annotation, leaving it in the source repository. The
+/// annotation is untrusted input that becomes a path and a URL.
+fn referenced_original(layer: &Descriptor) -> Result<Option<&str>> {
+    let Some(original) = layer
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(ANNOTATION_NYDUS_REF))
+    else {
+        return Ok(None);
+    };
+    registry_client::types::validate_digest(original)
+        .with_context(|| format!("{ANNOTATION_NYDUS_REF} of layer {}", layer.digest))?;
+    Ok(Some(original))
 }
 
 /// The blob ids (hex) in the bootstrap's blob table, in table order.
@@ -534,7 +564,7 @@ fn bootstrap_blob_ids(
 fn original_layers(
     data: &[(Descriptor, PathBuf)],
     blob_ids: &[String],
-    gzip_media_type: &str,
+    docker: bool,
 ) -> Result<Option<Vec<OciLayer>>> {
     let mut layers = Vec::with_capacity(data.len());
     for (desc, path) in data {
@@ -542,8 +572,10 @@ fn original_layers(
             continue;
         };
         let media_type = match sniff(path)? {
-            Codec::Gzip => gzip_media_type,
+            Codec::Gzip if docker => MEDIA_TYPE_DOCKER_LAYER_TAR_GZIP,
+            Codec::Gzip => MEDIA_TYPE_OCI_LAYER_TAR_GZIP,
             Codec::Zstd => unreachable!("zstd originals are not reused"),
+            Codec::None if docker => MEDIA_TYPE_DOCKER_LAYER_TAR,
             Codec::None => registry_client::types::MEDIA_TYPE_OCI_LAYER_TAR,
         };
         let mut descriptor = Descriptor {
@@ -797,6 +829,7 @@ mod tests {
 
     use crate::cli::{Cli, Commands};
     use crate::engine::manifest::ANNOTATION_NYDUS_DATA;
+    use registry_client::types::MEDIA_TYPE_NYDUS_BLOB;
 
     fn convert_args(extra: &[&str]) -> ConvertArgs {
         let mut argv = vec![
@@ -954,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn a_layer_that_only_references_its_original_is_refused() {
+    fn a_go_oci_ref_layer_names_its_original() {
         let blob = |annotations: &[(&str, &str)]| Descriptor {
             annotations: Some(
                 annotations
@@ -962,17 +995,57 @@ mod tests {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
             ),
-            ..Descriptor::for_bytes("application/vnd.oci.image.layer.nydus.blob.v1", b"meta")
+            ..Descriptor::for_bytes(MEDIA_TYPE_NYDUS_BLOB, b"meta")
         };
         let original = registry_client::types::sha256_digest(b"original layer");
-        assert!(check_layers_present(&[blob(&[(ANNOTATION_NYDUS_DATA, "true")])]).is_ok());
-        // The Go nydusify's `--oci-ref` layout: zran metadata standing in for the layer.
-        let err = check_layers_present(&[blob(&[
+        let plain = blob(&[(ANNOTATION_NYDUS_DATA, "true")]);
+        assert_eq!(referenced_original(&plain).unwrap(), None);
+        let zran = blob(&[
             (ANNOTATION_NYDUS_DATA, "true"),
             (ANNOTATION_NYDUS_REF, &original),
-        ])])
-        .unwrap_err();
-        assert!(format!("{err:#}").contains(&original), "{err:#}");
+        ]);
+        assert_eq!(referenced_original(&zran).unwrap(), Some(original.as_str()));
+        // The digest becomes a staging path and a request URL.
+        let hostile = blob(&[(ANNOTATION_NYDUS_REF, "sha256:../../etc/passwd")]);
+        assert!(referenced_original(&hostile).is_err());
+    }
+
+    #[test]
+    fn a_reused_original_gets_the_media_type_of_its_manifest_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let tar = tar_of(&[("etc/hostname", b"box\n")]);
+        let mut data = Vec::new();
+        for (name, bytes) in [("gz", gzip(&tar)), ("plain", tar.clone())] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            data.push((Descriptor::for_bytes(MEDIA_TYPE_NYDUS_BLOB, &bytes), path));
+        }
+        let ids: Vec<_> = data
+            .iter()
+            .map(|(d, _)| blob_hex(&d.digest).to_string())
+            .collect();
+        let types = |docker| -> Vec<String> {
+            original_layers(&data, &ids, docker)
+                .unwrap()
+                .unwrap()
+                .into_iter()
+                .map(|l| l.descriptor.media_type)
+                .collect()
+        };
+        assert_eq!(
+            types(true),
+            [
+                MEDIA_TYPE_DOCKER_LAYER_TAR_GZIP,
+                MEDIA_TYPE_DOCKER_LAYER_TAR
+            ]
+        );
+        assert_eq!(
+            types(false),
+            [
+                MEDIA_TYPE_OCI_LAYER_TAR_GZIP,
+                registry_client::types::MEDIA_TYPE_OCI_LAYER_TAR
+            ]
+        );
     }
 
     #[test]
@@ -998,7 +1071,7 @@ mod tests {
         // The blob table lists blobs in its own order, not the manifest's.
         let ids = [&data[1].0, &data[0].0].map(|d| blob_hex(&d.digest).to_string());
 
-        let layers = original_layers(&data, &ids, MEDIA_TYPE_OCI_LAYER_TAR_GZIP)
+        let layers = original_layers(&data, &ids, false)
             .unwrap()
             .expect("an --oci-ref image");
         let digests: Vec<_> = layers.iter().map(|l| &l.descriptor.digest).collect();
@@ -1007,11 +1080,7 @@ mod tests {
 
         // A blob the bootstrap reads that is no tar stream: not an --oci-ref image.
         let ids = [&data[0].0, &data[4].0].map(|d| blob_hex(&d.digest).to_string());
-        assert!(
-            original_layers(&data, &ids, MEDIA_TYPE_OCI_LAYER_TAR_GZIP)
-                .unwrap()
-                .is_none()
-        );
+        assert!(original_layers(&data, &ids, false).unwrap().is_none());
     }
 
     #[test]
