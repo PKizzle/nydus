@@ -51,14 +51,30 @@ pub fn cancelled() -> bool {
     ARMED.with(Cell::get) && terminated()
 }
 
+/// A reader that fails once [`cancelled`] says so, for long synchronous copies.
+pub struct CancelOnSignal<R>(pub R);
+
+impl<R: std::io::Read> std::io::Read for CancelOnSignal<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if cancelled() {
+            return Err(std::io::Error::other("interrupted by a termination signal"));
+        }
+        self.0.read(buf)
+    }
+}
+
 /// Run `work` until it completes or a termination signal arrives.
 ///
 /// The default action of these signals ends the process without running any
 /// destructor, which leaves every `TempDir` a command created under
 /// `--work-dir` behind. Here the signal only sets a flag; `work` is then
 /// dropped at its next await point, which removes the temporary directories it
-/// owns, and the command fails with an error. Synchronous stages in between
-/// poll [`cancelled`] and fail early, killing a `nydus-image` child they wait on.
+/// owns, and the command fails with an error. Synchronous stages have no await
+/// point; those that poll [`cancelled`] fail early: `convert --reverse`'s unpack
+/// (killing its `nydus-image` child), gzip and layer hashing, and the
+/// `--source-archive`/`--target-archive` import and export. Every other
+/// synchronous stage, a forward conversion's `nydus-image` children included,
+/// finishes (or dies of the terminal's SIGINT) first.
 pub async fn interruptible<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     struct Disarm;
     impl Drop for Disarm {
@@ -106,6 +122,16 @@ mod tests {
         })
         .await;
         assert!(matches!(seen, Ok(true)), "{seen:?}");
+        let read = interruptible(async {
+            let mut buf = [0u8; 4];
+            Ok(std::io::Read::read(
+                &mut CancelOnSignal(&b"data"[..]),
+                &mut buf,
+            ))
+        })
+        .await
+        .unwrap();
+        assert!(read.is_err(), "a cancelled read fails: {read:?}");
         assert!(!cancelled(), "disarmed once the command returns");
         assert!(!std::thread::spawn(cancelled).join().unwrap());
     }

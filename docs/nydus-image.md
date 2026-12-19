@@ -286,10 +286,13 @@ nydus-image unpack --blob-dir=image/ --max-output-size 10737418240 image/bootstr
 ```
 
 The bootstrap decides how much `unpack` writes, and a few deduplicated chunks can stand for a file
-of any declared size. The output is therefore bounded by what the bootstrap declares (every regular
-file at its size, plus headers and PAX records for each entry), and nothing past that bound is
-written. `--max-output-size` adds a ceiling: a bootstrap declaring more is refused before the
-output file is created. Entry paths containing `..` are refused too.
+of any declared size. The output is therefore bounded by what the bootstrap declares, counted the
+way the tar is written: a header for every entry, the data of each regular file once per inode
+(further hard links to it carry none), a PAX extension only for an entry whose path or link target
+is longer than 100 bytes or that has xattrs, and the end-of-archive blocks. Nothing past that
+bound is written. `--max-output-size` adds a ceiling: a bootstrap declaring more is refused before
+the output file is created. Entry paths containing `..` are refused too, and sockets, which a tar
+cannot hold, are skipped with a warning.
 
 ## Compact Nydus Image
 `nydus-image` tool supports to compact Nydus image for

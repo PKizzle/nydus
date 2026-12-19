@@ -795,7 +795,8 @@ mod tests {
 
     #[test]
     fn test_ref_inode_reports_its_file_type() {
-        // `nydus-image unpack` asks every inode of a loaded bootstrap these in turn.
+        // `nydus-image unpack` asks this of every inode that is not a socket, link, directory
+        // or regular file.
         let wrapper = InodeWrapper::from_inode_info(Arc::new(CachedInodeV5::default()));
         assert!(!wrapper.is_fifo());
         assert!(!wrapper.is_blkdev());

@@ -947,7 +947,9 @@ fn real_image_entries(entries: &[Descriptor]) -> Vec<&Descriptor> {
 /// missing either is not one this can speak for, so the caller keeps whatever
 /// it had. `variant` and `os.version` are optional and carried through when
 /// present.
-fn platform_from_config(config_bytes: &[u8]) -> Option<registry_client::types::Platform> {
+pub(crate) fn platform_from_config(
+    config_bytes: &[u8],
+) -> Option<registry_client::types::Platform> {
     let config: serde_json::Value = serde_json::from_slice(config_bytes).ok()?;
     let string_field = |key: &str| {
         config
@@ -966,7 +968,7 @@ fn platform_from_config(config_bytes: &[u8]) -> Option<registry_client::types::P
 }
 
 /// `os/arch[/variant]`, for log lines.
-fn format_platform(p: &registry_client::types::Platform) -> String {
+pub(crate) fn format_platform(p: &registry_client::types::Platform) -> String {
     match p.variant.as_deref().filter(|v| !v.is_empty()) {
         Some(v) => format!("{}/{}/{}", p.os, p.architecture, v),
         None => format!("{}/{}", p.os, p.architecture),
@@ -2031,6 +2033,43 @@ fn link_or_copy(target: &Path, link: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_archive_source_is_one_platform() {
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+        let archive = tempfile::NamedTempFile::new().unwrap();
+        let archive = archive.path().to_str().unwrap();
+        for extra in [
+            &["--all-platforms"][..],
+            &["--platform", "linux/amd64,linux/arm64"],
+        ] {
+            let mut argv = vec![
+                "nydusify",
+                "convert",
+                "--source",
+                "localhost/app:v1-nydus",
+                "--target",
+                "localhost/app:v1",
+                "--source-archive",
+                archive,
+                "--nydus-image",
+                "nydus-image",
+            ];
+            argv.extend_from_slice(extra);
+            let Commands::Convert(args) = Cli::parse_from(argv).command else {
+                panic!("expected convert")
+            };
+            let plan = crate::commands::convert::plan(&args).unwrap();
+            let request = ConvertRequest::from_convert_args(&args, &plan, String::new()).unwrap();
+            let err = reject_unsupported(&request).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("--source-archive reads a single image"),
+                "{extra:?}: {err:#}"
+            );
+        }
+    }
 
     fn to_strings(args: &[OsString]) -> Vec<String> {
         args.iter()

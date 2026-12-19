@@ -110,61 +110,94 @@ impl Unpacker for OCIUnpacker {
     }
 }
 
-/// Tar entry header plus the header of a PAX extension.
-const ENTRY_HEADERS: u64 = 1024;
+/// One tar header block.
+const BLOCK: u64 = 512;
+
+/// The two zero blocks that end an archive.
+const END_OF_ARCHIVE: u64 = 2 * BLOCK;
+
+/// Longest path or link target a ustar header holds without a PAX record.
+const USTAR_FIELD: u64 = 100;
+
+/// Bytes a PAX record adds to its key and value: the decimal length (at most 20
+/// digits), the space, `=` and the newline.
+const PAX_RECORD_FRAMING: u64 = 23;
 
 fn tar_blocks(len: u64) -> u64 {
-    len.div_ceil(512).saturating_mul(512)
+    len.div_ceil(BLOCK).saturating_mul(BLOCK)
 }
 
-/// The most bytes a tar of `rafs` can take: every regular file at its declared
-/// size, headers and PAX records (paths, symlink targets, xattrs) for every
-/// entry, and the two end-of-archive blocks.
+/// The most bytes a tar of `rafs` can take, walking it the way the tar builders
+/// do: a header for every entry, a PAX extension (header and records) for an
+/// entry whose path or link target does not fit the header or that has xattrs,
+/// the data of each regular file once per inode (later hard links carry none),
+/// and the end of the archive.
 fn output_bound(rafs: &RafsSuper) -> Result<u64> {
-    let mut total = ENTRY_HEADERS;
-    let mut entries = 0u64;
-    let mut longest_path = 0u64;
+    let mut total = END_OF_ARCHIVE;
+    // Path length of each hard-linked inode's first entry: the target of the rest.
+    let mut first_links: HashMap<u64, u64> = HashMap::new();
     for (node, path) in RafsIterator::new(rafs) {
         let path_len = path.as_os_str().len() as u64;
-        entries += 1;
-        longest_path = longest_path.max(path_len);
-        // Record framing ("<len> path=...\n") is covered by a block of slack.
-        let mut pax = path_len + 512;
-        if node.is_symlink() {
-            pax += node.get_symlink_size() as u64;
+        let mut records = 0u64;
+        if path_len > USTAR_FIELD {
+            records += PAX_RECORD_FRAMING + "path".len() as u64 + path_len;
+        }
+        let mut data = 0;
+        let link_len = if node.is_hardlink() && !node.is_dir() {
+            match first_links.get(&node.ino()) {
+                Some(&first) => Some(first),
+                None => {
+                    first_links.insert(node.ino(), path_len);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(target) =
+            link_len.or_else(|| node.is_symlink().then(|| node.get_symlink_size() as u64))
+        {
+            if target > USTAR_FIELD {
+                records += PAX_RECORD_FRAMING + "linkpath".len() as u64 + target;
+            }
+        } else if node.is_reg() {
+            data = tar_blocks(node.size());
         }
         if node.has_xattr() {
             for name in node.get_xattrs()? {
                 let value = node.get_xattr(OsStr::from_bytes(&name))?;
-                pax += (name.len() + value.map_or(0, |v| v.len()) + 64) as u64;
+                records += PAX_RECORD_FRAMING
+                    + "SCHILY.xattr.".len() as u64
+                    + (name.len() + value.map_or(0, |v| v.len())) as u64;
             }
         }
-        total = total
-            .saturating_add(ENTRY_HEADERS + tar_blocks(pax))
-            .saturating_add(if node.is_reg() {
-                tar_blocks(node.size())
-            } else {
-                0
-            });
+        let pax = if records > 0 {
+            BLOCK + tar_blocks(records)
+        } else {
+            0
+        };
+        total = total.saturating_add(BLOCK + pax).saturating_add(data);
     }
-    // A hard link's PAX linkpath is another entry's path.
-    Ok(total.saturating_add(entries.saturating_mul(tar_blocks(longest_path))))
+    Ok(total)
 }
 
-/// A file that refuses writes past `limit` bytes.
-struct LimitedWriter {
-    inner: File,
+/// A file that refuses any write that would take it past `limit` bytes.
+struct LimitedWriter<W> {
+    inner: W,
     written: u64,
     limit: u64,
 }
 
-impl Write for LimitedWriter {
+impl<W: Write> Write for LimitedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.written.saturating_add(buf.len() as u64) > self.limit {
-            return Err(io::Error::other(format!(
-                "tar output exceeds the {} bytes the bootstrap declares",
-                self.limit
-            )));
+        match self.written.checked_add(buf.len() as u64) {
+            Some(end) if end <= self.limit => {}
+            _ => {
+                return Err(io::Error::other(format!(
+                    "tar output exceeds the {} bytes the bootstrap declares",
+                    self.limit
+                )));
+            }
         }
         let n = self.inner.write(buf)?;
         self.written += n as u64;
@@ -213,7 +246,11 @@ impl OCITarBuilderFactory {
         Ok(Box::new(builder) as Box<dyn TarBuilder>)
     }
 
-    fn create_writer(&self, output_path: &Path, limit: u64) -> Result<Builder<LimitedWriter>> {
+    fn create_writer(
+        &self,
+        output_path: &Path,
+        limit: u64,
+    ) -> Result<Builder<LimitedWriter<File>>> {
         let builder = Builder::new(LimitedWriter {
             inner: OpenOptions::new()
                 .write(true)
@@ -340,12 +377,12 @@ impl OCITarBuilderFactory {
 }
 
 struct OCITarBuilder {
-    writer: Builder<LimitedWriter>,
+    writer: Builder<LimitedWriter<File>>,
     builders: Vec<Box<dyn SectionBuilder>>,
 }
 
 impl OCITarBuilder {
-    fn new(builders: Vec<Box<dyn SectionBuilder>>, writer: Builder<LimitedWriter>) -> Self {
+    fn new(builders: Vec<Box<dyn SectionBuilder>>, writer: Builder<LimitedWriter<File>>) -> Self {
         Self { builders, writer }
     }
 }
@@ -366,5 +403,39 @@ impl TarBuilder for OCITarBuilder {
         }
 
         bail!("node {:?} can not be unpacked", path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_limited_writer_refuses_any_write_past_its_limit() {
+        let mut w = LimitedWriter {
+            inner: Vec::new(),
+            written: 0,
+            limit: 10,
+        };
+        w.write_all(b"0123456789").unwrap();
+        assert!(w.write(b"x").is_err(), "a write at the limit is refused");
+        assert_eq!(w.inner, b"0123456789", "nothing past the limit is written");
+
+        let mut w = LimitedWriter {
+            inner: Vec::new(),
+            written: 4,
+            limit: 10,
+        };
+        assert!(w.write(b"0123456").is_err(), "the whole write is refused");
+        assert!(w.inner.is_empty());
+
+        // Where the sum would overflow, the write is refused rather than wrapped.
+        let mut w = LimitedWriter {
+            inner: Vec::new(),
+            written: u64::MAX - 1,
+            limit: u64::MAX,
+        };
+        assert!(w.write(b"abc").is_err());
+        assert!(w.inner.is_empty());
     }
 }

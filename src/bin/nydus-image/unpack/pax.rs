@@ -49,7 +49,8 @@ impl SectionBuilder for OCISocketBuilder {
         InodeWrapper::from_inode_info(node).is_sock()
     }
 
-    fn build(&self, _: Arc<dyn RafsInodeExt>, _: &Path) -> Result<Vec<TarSection>> {
+    fn build(&self, _: Arc<dyn RafsInodeExt>, path: &Path) -> Result<Vec<TarSection>> {
+        warn!("skipping socket {:?}: a tar archive cannot hold one", path);
         Ok(Vec::new())
     }
 }

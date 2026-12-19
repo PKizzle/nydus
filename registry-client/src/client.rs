@@ -1808,6 +1808,7 @@ mod tests {
             head(&digest),
             raw_response("404 Not Found", ""),
             head(&other),
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string(),
         ]);
         let client = loopback_client(port);
         assert_eq!(client.blob_size("app", &digest).await.unwrap(), Some(14));
@@ -1815,6 +1816,9 @@ mod tests {
         // A registry answering for another blob is not believed.
         let err = client.blob_size("app", &digest).await.unwrap_err();
         assert!(err.to_string().contains(&other), "{err}");
+        // Nor one that does not say how big the blob is.
+        let err = client.blob_size("app", &digest).await.unwrap_err();
+        assert!(err.to_string().contains("no Content-Length"), "{err}");
         assert!(
             server
                 .join()

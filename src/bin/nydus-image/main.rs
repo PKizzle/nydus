@@ -1013,8 +1013,10 @@ fn prepare_cmd_args(bti_string: &'static str) -> App {
                 Arg::new("max-output-size")
                     .long("max-output-size")
                     .help(
-                        "Refuse to write more than this many bytes of tar; by default the \
-                         output is bounded by the file sizes and metadata the bootstrap declares",
+                        "Refuse the bootstrap if its tar can take more than this many bytes. \
+                         Either way the output is bounded by what the bootstrap declares: \
+                         entry headers, file data once per inode and the PAX records of long \
+                         paths, long link targets and xattrs",
                     )
                     .value_parser(clap::value_parser!(u64)),
             )
@@ -2723,45 +2725,12 @@ mod tests {
             std::fs::write(path, data).unwrap();
         }
         prepare(&source);
-        let blob_dir = dir.path().join("blobs");
-        std::fs::create_dir(&blob_dir).unwrap();
-        let blob_dir = blob_dir.display().to_string();
-        let bootstrap = dir.path().join("bootstrap").display().to_string();
-        let source = source.display().to_string();
-        let mut args = vec![
-            "nydus-image",
-            "create",
-            "--type",
-            "dir-rafs",
-            "--fs-version",
-            "6",
-            "--blob-dir",
-            &blob_dir,
-            "--bootstrap",
-            &bootstrap,
-        ];
-        args.extend_from_slice(extra);
-        args.push(&source);
-        let cmd = super::prepare_cmd_args(super::BTI_STRING.as_str()).get_matches_from(args);
-        register_tracer!(TraceClass::Timing, TimingTracerClass);
-        register_tracer!(TraceClass::Event, EventTracerClass);
-        Command::create(cmd.subcommand_matches("create").unwrap(), &super::BTI).unwrap();
+        let (blob_dir, bootstrap) = build_v6_image(dir.path(), &source, extra);
 
         corrupt(std::path::Path::new(&blob_dir));
 
         let output = dir.path().join("unpacked.tar").display().to_string();
-        let mut args = vec![
-            "nydus-image",
-            "unpack",
-            "--blob-dir",
-            &blob_dir,
-            "--output",
-            &output,
-        ];
-        args.extend_from_slice(unpack_extra);
-        args.push(&bootstrap);
-        let cmd = super::prepare_cmd_args(super::BTI_STRING.as_str()).get_matches_from(args);
-        let unpacked = Command::unpack(cmd.subcommand_matches("unpack").unwrap());
+        let unpacked = unpack_to(&blob_dir, &bootstrap, &output, unpack_extra);
         // Nothing past the cap is ever written, refused or not.
         if let Some(i) = unpack_extra.iter().position(|a| *a == "--max-output-size") {
             let cap: u64 = unpack_extra[i + 1].parse().unwrap();
@@ -2786,6 +2755,132 @@ mod tests {
             }
         }
         Ok(files)
+    }
+
+    /// Build `source` as a RAFS v6 image under `dir`; returns its blob dir and bootstrap.
+    fn build_v6_image(
+        dir: &std::path::Path,
+        source: &std::path::Path,
+        extra: &[&str],
+    ) -> (String, String) {
+        let blob_dir = dir.join("blobs");
+        std::fs::create_dir(&blob_dir).unwrap();
+        let blob_dir = blob_dir.display().to_string();
+        let bootstrap = dir.join("bootstrap").display().to_string();
+        let source = source.display().to_string();
+        let mut args = vec![
+            "nydus-image",
+            "create",
+            "--type",
+            "dir-rafs",
+            "--fs-version",
+            "6",
+            "--blob-dir",
+            &blob_dir,
+            "--bootstrap",
+            &bootstrap,
+        ];
+        args.extend_from_slice(extra);
+        args.push(&source);
+        let cmd = super::prepare_cmd_args(super::BTI_STRING.as_str()).get_matches_from(args);
+        register_tracer!(TraceClass::Timing, TimingTracerClass);
+        register_tracer!(TraceClass::Event, EventTracerClass);
+        Command::create(cmd.subcommand_matches("create").unwrap(), &super::BTI).unwrap();
+        (blob_dir, bootstrap)
+    }
+
+    fn unpack_to(
+        blob_dir: &str,
+        bootstrap: &str,
+        output: &str,
+        extra: &[&str],
+    ) -> anyhow::Result<()> {
+        let mut args = vec![
+            "nydus-image",
+            "unpack",
+            "--blob-dir",
+            blob_dir,
+            "--output",
+            output,
+        ];
+        args.extend_from_slice(extra);
+        args.push(bootstrap);
+        let cmd = super::prepare_cmd_args(super::BTI_STRING.as_str()).get_matches_from(args);
+        Command::unpack(cmd.subcommand_matches("unpack").unwrap())
+    }
+
+    /// The bound `unpack` enforces holds the real output, with little to spare, for
+    /// entries that need PAX records: long paths, a long hard link, a long symlink
+    /// target, xattrs. Each of them comes back intact.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support getegid")]
+    fn test_unpack_bound_is_tight_for_pax_entries() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let source = dir.path().join("source");
+        let deep = source.join("d".repeat(120)).join("e".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        for i in 0..50 {
+            std::fs::write(deep.join(format!("file-{i:02}")), vec![i as u8; 1000]).unwrap();
+        }
+        std::fs::hard_link(deep.join("file-00"), deep.join("hard-link-to-file-00")).unwrap();
+        let target = "t/".repeat(150);
+        std::os::unix::fs::symlink(&target, deep.join("symlink")).unwrap();
+        // Not every filesystem takes user xattrs.
+        let xattrs = xattr::set(deep.join("file-01"), "user.nydus", b"value").is_ok();
+        let (blob_dir, bootstrap) = build_v6_image(dir.path(), &source, &[]);
+
+        let output = dir.path().join("out.tar").display().to_string();
+        let err =
+            unpack_to(&blob_dir, &bootstrap, &output, &["--max-output-size", "0"]).unwrap_err();
+        let msg = format!("{err:#}");
+        let bound: u64 = msg
+            .split_once("declares up to ")
+            .and_then(|(_, rest)| rest.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no bound in {msg}"));
+        unpack_to(&blob_dir, &bootstrap, &output, &[]).unwrap();
+        let size = std::fs::metadata(&output).unwrap().len();
+        assert!(size <= bound, "{size} bytes of tar over a bound of {bound}");
+        assert!(
+            bound - size <= 4096,
+            "bound {bound} is loose for {size} bytes"
+        );
+
+        let rel = deep.strip_prefix(&source).unwrap().display().to_string();
+        let (mut files, mut hard, mut sym, mut xattr) = (0, None, None, None);
+        let mut archive = tar::Archive::new(std::fs::File::open(&output).unwrap());
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().display().to_string();
+            let kind = entry.header().entry_type();
+            let link = entry.link_name().unwrap().map(|l| l.display().to_string());
+            if let Some(ext) = entry.pax_extensions().unwrap() {
+                for ext in ext {
+                    let ext = ext.unwrap();
+                    if ext.key().unwrap() == "SCHILY.xattr.user.nydus" {
+                        xattr = Some(ext.value_bytes().to_vec());
+                    }
+                }
+            }
+            if kind == tar::EntryType::Regular && path.contains("/file-") {
+                let mut data = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+                let i: u8 = path.rsplit("file-").next().unwrap().parse().unwrap();
+                assert_eq!(data, vec![i; 1000], "{path}");
+                assert!(path.contains(&rel), "{path}");
+                files += 1;
+            } else if kind == tar::EntryType::Link {
+                hard = link;
+            } else if kind == tar::EntryType::Symlink {
+                sym = link;
+            }
+        }
+        assert_eq!(files, 50);
+        assert!(hard.unwrap().ends_with(&format!("{rel}/file-00")));
+        assert_eq!(sym.unwrap(), target);
+        if xattrs {
+            assert_eq!(xattr.as_deref(), Some(&b"value"[..]));
+        }
     }
 
     fn assert_unpacked_as_source(extra: &[&str]) {

@@ -71,6 +71,8 @@ pub struct ConvertRequest {
     pub source_backend_config: Option<String>,
     pub all_platforms: bool,
     pub platforms: String,
+    /// `--platform` was given; `platforms` otherwise holds the host default.
+    pub platform_explicit: bool,
     pub push_retry_count: u32,
     pub push_retry_delay: String,
     /// Plain HTTP is per-side: the two ends can legitimately disagree (an HTTPS
@@ -129,6 +131,7 @@ impl ConvertRequest {
             )?,
             all_platforms: args.all_platforms,
             platforms: crate::commands::common::resolve_platform(args.platform.as_deref()),
+            platform_explicit: args.platform.is_some(),
             push_retry_count: args.push_retry_count,
             push_retry_delay: args.push_retry_delay.clone(),
             source_plain_http: args.plain_http || args.source_plain_http,
