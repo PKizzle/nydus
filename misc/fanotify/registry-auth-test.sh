@@ -8,6 +8,7 @@
 #
 # Needs root, Linux >= 6.14, cargo, and ROOT on ext4 (tmpfs has no pre-content marks).
 set -u
+. "$(dirname "$0")/lib.sh"
 NI="${NYDUS_IMAGE:-./target/release/nydus-image}"
 CARGO="${CARGO:-cargo}"
 ROOT="${ROOT:-/var/tmp/registry-auth}"
@@ -25,8 +26,7 @@ OUT=$("$NI" create --fs-version 6 --compressor none --block-size 4096 \
   -B "$ROOT/bootstrap" -D "$ROOT/blobs" "$ROOT/src" 2>&1) || fail "nydus-image create: $OUT"
 [ -n "$(ls "$ROOT/blobs")" ] || fail "no data blob"
 
-NYDUS_E2E_ROOT="$ROOT" "$CARGO" test -p nydus-snapshotter --lib \
-  daemon::e2e_tests::registry_credentials_survive_restart_and_heal -- --ignored --exact --nocapture \
-  || fail "registry credentials on the fanotify path"
+NYDUS_E2E_ROOT="$ROOT" run_one_test "registry credentials on the fanotify path" \
+  "$CARGO" test -p nydus-snapshotter --lib daemon::e2e_tests::registry_credentials_survive_restart_and_heal -- --ignored --exact --nocapture
 grep " $ROOT/" /proc/self/mounts | awk '{print $2}' | xargs -r -n1 umount -l
 echo "==== REGISTRY AUTH: PASS ===="

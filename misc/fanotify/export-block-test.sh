@@ -7,6 +7,7 @@
 # `nydus-image check` agrees with the kernel.
 # It then mounts the image through the snapshotter's blockdev mount and checks ro,nosuid,nodev.
 set -u
+. "$(dirname "$0")/lib.sh"
 
 # Requirements: Linux with EROFS, cargo, run as root (mount(2), loop devices). The kernel mounts block
 # sizes up to its page size, so BLOCK_SIZE above the page size fails at mount time.
@@ -60,9 +61,8 @@ echo "$MNT_SUMS"
 if [ "$SRC_SUMS" = "$MNT_SUMS" ]; then
   cleanup
   step "snapshotter blockdev mount flags (ro,nosuid,nodev)"
-  NYDUS_E2E_ROOT="$ROOT" "$CARGO" test -p nydus-snapshotter --lib \
-    daemon::tests::blockdev_erofs_mount_is_nosuid_nodev -- --ignored --exact --nocapture \
-    || fail "blockdev EROFS mount flags"
+  NYDUS_E2E_ROOT="$ROOT" run_one_test "blockdev EROFS mount flags" \
+    "$CARGO" test -p nydus-snapshotter --lib daemon::tests::blockdev_erofs_mount_is_nosuid_nodev -- --ignored --exact --nocapture
   echo; echo "==== EXPORT BLOCK ($BLOCK_SIZE): PASS (reads match source) ===="
   exit 0
 fi
