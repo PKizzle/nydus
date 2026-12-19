@@ -240,6 +240,57 @@ jobs:
           name: convert-native-v6-metric
           path: convert-native-v6
 
+  convert-zstd:
+    runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
+    needs: [nydusify-build, nydus-build, fsck-erofs-build]
+    steps:
+      - name: Download Nydus
+        uses: actions/download-artifact@v7
+        with:
+          name: nydus-artifact
+          path: /usr/local/bin
+      - name: Download Nydusify
+        uses: actions/download-artifact@v7
+        with:
+          name: nydusify-artifact
+          path: /usr/local/bin
+      - name: Download fsck.erofs
+        uses: actions/download-artifact@v7
+        with:
+          name: fsck-erofs-artifact
+          path: /usr/local/bin
+      - name: Convert and check zstd-layer sources in both modes
+        run: |
+          sudo chmod +x /usr/local/bin/nydus* /usr/local/bin/fsck.erofs
+          sudo docker run -d --restart=always -p 5000:5000 registry
+          # skopeo recompresses every layer as zstd (an OCI `tar+zstd` source).
+          for I in python nginx; do
+            SRC=localhost:5000/$I:zstd
+            skopeo copy --override-os linux --override-arch amd64 --format oci \
+                 --dest-tls-verify=false --dest-compress-format zstd --dest-force-compress-format \
+                 docker://docker.io/library/$I:latest docker://$SRC
+            curl -s -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+                 localhost:5000/v2/$I/manifests/zstd \
+                 | jq -e '[.layers[].mediaType] | all(. == "application/vnd.oci.image.layer.v1.tar+zstd")'
+
+            for MODE in oci-ref native; do
+              TGT=localhost:5000/$I:nydus-zstd-$MODE
+              FLAGS=""; [ "$MODE" = oci-ref ] && FLAGS=--oci-ref
+              sudo nydusify convert $FLAGS --source $SRC --target $TGT \
+                   --plain-http --fs-version 6 --platform linux/amd64
+              sudo rm -rf ./output
+              sudo nydusify check --target $TGT --plain-http
+              sudo fsck.erofs -d1 ./output/bootstrap
+              # zran mode references the zstd layers, and each blob must say so, or
+              # readers would decode zstd contexts as gzip.
+              if [ "$MODE" = oci-ref ]; then
+                echo blobs | timeout 120 sudo nydus-image inspect -B ./output/bootstrap | head -c 1M | tee blobs.txt
+                grep -q 'Compressor: *zstd' blobs.txt
+                ! grep 'Compressor:' blobs.txt | grep -v -q zstd
+              fi
+            done
+          done
+
   convert-multiarch:
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
     needs: [nydusify-build, nydus-build]

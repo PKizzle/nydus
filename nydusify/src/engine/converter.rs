@@ -966,36 +966,64 @@ fn format_platform(p: &registry_client::types::Platform) -> String {
 
 /// Reject source layers `nydus-image create --type targz-*` cannot ingest.
 ///
-/// The converter feeds each layer to `nydus-image` as a gzip'd (or plain) tar
-/// stream. zstd-compressed layers, foreign/non-distributable layers, and any
-/// non-tar layer media type would silently mis-convert or fail deep in the
-/// subprocess; reject them up front with a clear message.
+/// The converter feeds each layer to `nydus-image` as a gzip'd, zstd'd or plain
+/// tar stream. Foreign/non-distributable layers and any non-tar layer media type
+/// would silently mis-convert or fail deep in the subprocess; reject them up
+/// front with a clear message.
 fn validate_layer_media_types(manifest: &Manifest) -> Result<()> {
     for layer in &manifest.layers {
         let mt = layer.media_type.as_str();
         let lower = mt.to_ascii_lowercase();
-        if lower.contains("zstd") {
-            bail!(
-                "source layer {} has media type {mt}: zstd-compressed layers are not supported by nydusify-rs (only gzip/uncompressed tar layers)",
-                layer.digest
-            );
-        }
         if lower.contains("foreign") || lower.contains("nondistributable") {
             bail!(
                 "source layer {} has media type {mt}: foreign/non-distributable layers cannot be converted",
                 layer.digest
             );
         }
-        // Must be a tar-based layer (…tar or …tar+gzip / …tar.gzip).
-        let is_tar = lower.contains(".tar") || lower.ends_with("tar+gzip");
+        // Must be a tar-based layer (…tar, …tar+gzip / …tar.gzip, …tar+zstd).
+        let is_tar =
+            lower.contains(".tar") || lower.ends_with("tar+gzip") || lower.ends_with("tar+zstd");
         if !is_tar {
             bail!(
-                "source layer {} has unsupported media type {mt}: expected a tar or gzip'd-tar image layer",
+                "source layer {} has unsupported media type {mt}: expected a tar, gzip'd-tar or zstd'd-tar image layer",
                 layer.digest
             );
         }
     }
     Ok(())
+}
+
+/// Whether `buf` starts with a zstd frame or a zstd skippable frame (as `zstd:chunked` writes).
+fn is_zstd_magic(buf: &[u8]) -> bool {
+    match buf {
+        [0x28, 0xb5, 0x2f, 0xfd, ..] => true,
+        [b0, 0x2a, 0x4d, 0x18, ..] => b0 & 0xf0 == 0x50,
+        _ => false,
+    }
+}
+
+/// The layer as `nydus-image create --type targz-rafs` can read it.
+///
+/// `targz-rafs` takes gzip'd and plain tar only (zstd is a `targz-ref` input), so a
+/// zstd layer is stream-decoded to `scratch` and that path is returned; any other
+/// layer is returned as-is. The magic is sniffed rather than the media type trusted,
+/// the same way `nydus-image` itself classifies its input.
+fn tar_source(layer: &Path, scratch: &Path) -> Result<PathBuf> {
+    let mut file =
+        std::fs::File::open(layer).with_context(|| format!("open layer {}", layer.display()))?;
+    let mut magic = [0u8; 4];
+    let n = std::io::Read::read(&mut file, &mut magic)
+        .with_context(|| format!("read layer {}", layer.display()))?;
+    if !is_zstd_magic(&magic[..n]) {
+        return Ok(layer.to_path_buf());
+    }
+    std::io::Seek::rewind(&mut file)
+        .with_context(|| format!("rewind layer {}", layer.display()))?;
+    let out =
+        std::fs::File::create(scratch).with_context(|| format!("create {}", scratch.display()))?;
+    zstd::stream::copy_decode(file, std::io::BufWriter::new(out))
+        .with_context(|| format!("decompress zstd layer {}", layer.display()))?;
+    Ok(scratch.to_path_buf())
 }
 
 // ---------------------------------------------------------------------------
@@ -1026,7 +1054,8 @@ fn build_artifact(
                 targz_ref_args(&layer.path, &bootstrap_i, &out_dir, fs_version)
             }
             BuildInput::Layer(layer) => targz_rafs_args(
-                &layer.path,
+                // Beside `out_dir`, not in it: `single_output` takes every file there for a blob.
+                &tar_source(&layer.path, &convert_root.join(format!("l{i}.tar")))?,
                 &bootstrap_i,
                 &out_dir,
                 fs_version,
@@ -1049,6 +1078,8 @@ fn build_artifact(
             &args,
             &format!("create from {}", input.describe()),
         )?;
+        // The decoded copy of a zstd layer is a whole uncompressed layer; drop it now.
+        let _ = std::fs::remove_file(convert_root.join(format!("l{i}.tar")));
         // A layer with no file content -- only directories, or only whiteouts --
         // yields a bootstrap but no data blob, and that is perfectly ordinary
         // (postgres:latest has a 116-byte layer holding one empty directory).
@@ -2731,7 +2762,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_layer_media_types_accepts_gzip_and_tar() {
+    fn validate_layer_media_types_accepts_gzip_zstd_and_tar() {
         use registry_client::types::{
             MEDIA_TYPE_DOCKER_LAYER_TAR_GZIP, MEDIA_TYPE_OCI_LAYER_TAR,
             MEDIA_TYPE_OCI_LAYER_TAR_GZIP,
@@ -2740,29 +2771,93 @@ mod tests {
             MEDIA_TYPE_OCI_LAYER_TAR_GZIP,
             MEDIA_TYPE_OCI_LAYER_TAR,
             MEDIA_TYPE_DOCKER_LAYER_TAR_GZIP,
+            "application/vnd.oci.image.layer.v1.tar+zstd",
         ] {
-            assert!(validate_layer_media_types(&manifest_with_layer_media_type(mt)).is_ok());
+            assert!(
+                validate_layer_media_types(&manifest_with_layer_media_type(mt)).is_ok(),
+                "{mt}"
+            );
         }
     }
 
     #[test]
-    fn validate_layer_media_types_rejects_zstd_and_foreign() {
-        let zstd = validate_layer_media_types(&manifest_with_layer_media_type(
-            "application/vnd.oci.image.layer.v1.tar+zstd",
-        ))
-        .unwrap_err();
-        assert!(zstd.to_string().contains("zstd"));
-
+    fn validate_layer_media_types_rejects_foreign_and_non_tar() {
         let foreign = validate_layer_media_types(&manifest_with_layer_media_type(
             "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip",
         ))
         .unwrap_err();
         assert!(foreign.to_string().contains("foreign"));
 
-        let bogus =
-            validate_layer_media_types(&manifest_with_layer_media_type("application/octet-stream"))
-                .unwrap_err();
-        assert!(bogus.to_string().contains("unsupported media type"));
+        for mt in ["application/octet-stream", "application/zstd"] {
+            let bogus =
+                validate_layer_media_types(&manifest_with_layer_media_type(mt)).unwrap_err();
+            assert!(bogus.to_string().contains("unsupported media type"), "{mt}");
+        }
+    }
+
+    /// A small tar holding two files, big enough to cut into several frames.
+    fn sample_tar() -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, len) in [("etc/a.txt", 3000usize), ("usr/b.bin", 9000)] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(len as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, name, data.as_slice())
+                .unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn tar_source_decodes_single_frame_zstd() {
+        let dir = tempfile::tempdir().unwrap();
+        let tar = sample_tar();
+        let layer = dir.path().join("layer");
+        std::fs::write(&layer, zstd::encode_all(tar.as_slice(), 3).unwrap()).unwrap();
+
+        let scratch = dir.path().join("l0.tar");
+        assert_eq!(tar_source(&layer, &scratch).unwrap(), scratch);
+        assert_eq!(std::fs::read(&scratch).unwrap(), tar);
+    }
+
+    #[test]
+    fn tar_source_decodes_every_frame_of_a_multi_frame_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let tar = sample_tar();
+        // Frames cut mid-file, with a skippable frame (as zstd:chunked writes) at the front
+        // and between two data frames.
+        let skippable = [0x50, 0x2a, 0x4d, 0x18, 2, 0, 0, 0, 0xaa, 0xbb];
+        let mut encoded = skippable.to_vec();
+        for (n, piece) in tar.chunks(1000).enumerate() {
+            encoded.extend(zstd::encode_all(piece, 3).unwrap());
+            if n == 2 {
+                encoded.extend(skippable);
+            }
+        }
+        let layer = dir.path().join("layer");
+        std::fs::write(&layer, encoded).unwrap();
+
+        let scratch = dir.path().join("l0.tar");
+        assert_eq!(tar_source(&layer, &scratch).unwrap(), scratch);
+        assert_eq!(std::fs::read(&scratch).unwrap(), tar);
+    }
+
+    #[test]
+    fn tar_source_passes_gzip_and_plain_tar_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let tar = sample_tar();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar).unwrap();
+        let scratch = dir.path().join("l0.tar");
+        for (name, bytes) in [("plain", tar.clone()), ("gzip", gz.finish().unwrap())] {
+            let layer = dir.path().join(name);
+            std::fs::write(&layer, bytes).unwrap();
+            assert_eq!(tar_source(&layer, &scratch).unwrap(), layer);
+        }
+        assert!(!scratch.exists());
     }
 
     #[test]

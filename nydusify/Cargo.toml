@@ -48,6 +48,8 @@ serde_json = "1"
 tar = "0.4.46"
 flate2 = "1"
 tempfile = "3"
+# Standard mode decodes zstd source layers to tar: `targz-rafs` reads gzip and plain tar only.
+zstd = "0.14.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
