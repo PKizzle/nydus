@@ -22,6 +22,15 @@
 //! container itself called that cannot be published: copied through, it would
 //! delete `<x>` from the image instead of adding a file.
 //!
+//! The upperdir belongs to a running container, which can rename anything in
+//! it at any moment, so the walk never resolves a path through it. Each entry
+//! is opened `O_PATH` relative to its parent directory's descriptor with
+//! `O_NOFOLLOW` and `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, classified by
+//! `fstat` on that descriptor, and listed, read and asked for xattrs through
+//! `/proc/self/fd/<n>`, which names the inode already opened (see
+//! `engine::volume_tar`). A directory swapped for a symlink after it was
+//! opened is still walked as the directory it was.
+//!
 //! `overlay.*` xattrs are the kernel's own bookkeeping and never belong in a
 //! published layer, so they are stripped; every other xattr is carried across as
 //! a `SCHILY.xattr.*` PAX record, which `nydus-image` reads back (see
@@ -44,9 +53,13 @@
 //! appear. If one does, [`write_upper_layer_tar`] fails loudly rather than
 //! silently committing a wrong layer.
 
+// The walk needs openat2(2); elsewhere only the shared helpers below are used.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata};
-use std::io::{self, BufWriter, Read};
+use std::io::{self, BufWriter, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -54,6 +67,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use tar::{Builder, EntryType, Header, HeaderMode};
 use tracing::{debug, warn};
+
+#[cfg(target_os = "linux")]
+use super::volume_tar::{fd_path, open_beneath, read_link};
+
+/// How each upperdir entry is resolved below its parent: one plain name, never
+/// through a symlink or a `/proc` magic link, never above the parent.
+#[cfg(target_os = "linux")]
+const UPPER_RESOLVE: u64 =
+    libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
 
 /// OCI whiteout prefix: `.wh.<name>` deletes `<name>` from the lower layers.
 pub const OCI_WHITEOUT_PREFIX: &str = ".wh.";
@@ -116,21 +138,38 @@ impl DiffStats {
 pub fn write_upper_layer_tar(upper_dir: &Path, out: &Path) -> Result<DiffStats> {
     let file =
         File::create(out).with_context(|| format!("create upper-layer tar {}", out.display()))?;
-    let mut builder = Builder::new(BufWriter::new(file));
-    // Preserve uid/gid/mtime, and never dereference a symlink: the container
-    // may well have written a dangling one, and following it would publish the
-    // wrong content (or fail).
-    builder.mode(HeaderMode::Complete);
-    builder.follow_symlinks(false);
-
-    let mut stats = DiffStats::default();
-    append_dir_contents(&mut builder, upper_dir, Path::new(""), &mut stats)?;
-
-    builder
-        .into_inner()
-        .and_then(|w| w.into_inner().map_err(io::Error::from))
+    let mut writer = BufWriter::new(file);
+    let stats = write_upper_layer_tar_to(upper_dir, &mut writer)?;
+    writer
+        .flush()
         .with_context(|| format!("finish upper-layer tar {}", out.display()))?;
     Ok(stats)
+}
+
+/// [`write_upper_layer_tar`] into any writer.
+#[cfg(target_os = "linux")]
+pub fn write_upper_layer_tar_to<W: io::Write>(upper_dir: &Path, out: W) -> Result<DiffStats> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let root = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(upper_dir)
+        .with_context(|| format!("open upper directory {}", upper_dir.display()))?;
+    let mut builder = Builder::new(out);
+    let mut stats = DiffStats::default();
+    append_dir_contents(&mut builder, &root, Path::new(""), &mut stats)?;
+
+    builder.finish().context("finish the upper-layer tar")?;
+    Ok(stats)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn write_upper_layer_tar_to<W: io::Write>(upper_dir: &Path, _out: W) -> Result<DiffStats> {
+    bail!(
+        "committing {} needs Linux: the upper directory is walked with openat2(2)",
+        upper_dir.display()
+    )
 }
 
 /// Walk one directory of the upperdir, emitting its entries in sorted order.
@@ -138,30 +177,35 @@ pub fn write_upper_layer_tar(upper_dir: &Path, out: &Path) -> Result<DiffStats> 
 /// Sorting is not cosmetic: it makes the layer — and therefore the layer digest
 /// and the committed image digest — reproducible for an unchanged upperdir,
 /// which `readdir` order alone does not give.
+#[cfg(target_os = "linux")]
 fn append_dir_contents<W: io::Write>(
     builder: &mut Builder<W>,
-    upper_root: &Path,
+    dir: &File,
     rel: &Path,
     stats: &mut DiffStats,
 ) -> Result<()> {
-    let abs = upper_root.join(rel);
-    let mut names: Vec<PathBuf> = fs::read_dir(&abs)
-        .with_context(|| format!("read upper directory {}", abs.display()))?
+    let mut names: Vec<PathBuf> = fs::read_dir(fd_path(dir))
+        .with_context(|| format!("read upper directory /{}", rel.display()))?
         .map(|entry| {
             entry
                 .map(|e| PathBuf::from(e.file_name()))
-                .with_context(|| format!("read entry of {}", abs.display()))
+                .with_context(|| format!("read entry of /{}", rel.display()))
         })
         .collect::<Result<_>>()?;
     names.sort();
 
     for name in names {
         let child_rel = rel.join(&name);
-        let child_abs = upper_root.join(&child_rel);
-        let md = fs::symlink_metadata(&child_abs)
-            .with_context(|| format!("stat {}", child_abs.display()))?;
+        let entry = open_beneath(dir.as_raw_fd(), name.as_os_str(), UPPER_RESOLVE)
+            .with_context(|| format!("open {}", child_rel.display()))?;
+        let md = entry
+            .metadata()
+            .with_context(|| format!("stat {}", child_rel.display()))?;
+        // Every xattr is read through the descriptor, from the inode just
+        // classified, a symlink's included.
+        let xattr_path = fd_path(&entry);
 
-        reject_unsupported_markers(&child_abs, &child_rel)?;
+        reject_unsupported_markers(&xattr_path, &child_rel)?;
 
         if is_oci_whiteout_name(&name) {
             warn!(
@@ -171,7 +215,7 @@ fn append_dir_contents<W: io::Write>(
             stats.skipped_whiteout_names += 1;
             continue;
         }
-        if is_whiteout(&md) || (md.is_file() && has_whiteout_xattr(&child_abs)?) {
+        if is_whiteout(&md) || (md.is_file() && has_whiteout_xattr(&xattr_path)?) {
             append_whiteout(builder, &child_rel)?;
             stats.whiteouts += 1;
             continue;
@@ -185,15 +229,15 @@ fn append_dir_contents<W: io::Write>(
             continue;
         }
 
-        append_entry(builder, &child_abs, &child_rel)?;
+        append_entry(builder, &entry, &md, &child_rel)?;
 
         if md.is_dir() {
             stats.directories += 1;
-            if is_opaque_dir(&child_abs)? {
+            if is_opaque_dir(&xattr_path)? {
                 append_opaque_marker(builder, &child_rel)?;
                 stats.opaque_dirs += 1;
             }
-            append_dir_contents(builder, upper_root, &child_rel, stats)?;
+            append_dir_contents(builder, &entry, &child_rel, stats)?;
         } else {
             stats.files += 1;
         }
@@ -201,21 +245,43 @@ fn append_dir_contents<W: io::Write>(
     Ok(())
 }
 
-/// Copy one upperdir entry into the layer, xattrs included.
-fn append_entry<W: io::Write>(builder: &mut Builder<W>, abs: &Path, rel: &Path) -> Result<()> {
-    append_pax_xattrs(builder, abs, rel)?;
-    let md = fs::symlink_metadata(abs).with_context(|| format!("stat {}", abs.display()))?;
-    if md.file_type().is_symlink() {
-        let target =
-            fs::read_link(abs).with_context(|| format!("read symlink {}", abs.display()))?;
-        let mut header = Header::new_gnu();
-        header.set_metadata_in_mode(&md, HeaderMode::Complete);
-        return append_symlink(builder, &mut header, rel, &target)
-            .with_context(|| format!("append {} to the upper layer", rel.display()));
-    }
-    builder
-        .append_path_with_name(abs, rel)
-        .with_context(|| format!("append {} to the upper layer", rel.display()))
+/// Copy one upperdir entry (an `O_PATH` descriptor) into the layer, xattrs
+/// included, keeping uid, gid, mode and mtime. A symlink is recorded, never
+/// followed, and only a regular file is ever opened for reading.
+#[cfg(target_os = "linux")]
+fn append_entry<W: io::Write>(
+    builder: &mut Builder<W>,
+    entry: &File,
+    md: &Metadata,
+    rel: &Path,
+) -> Result<()> {
+    append_pax_xattrs(builder, &fd_path(entry), rel)?;
+    let mut header = Header::new_gnu();
+    header.set_metadata_in_mode(md, HeaderMode::Complete);
+    let ft = md.file_type();
+    let appended = if ft.is_symlink() {
+        let target = read_link(entry).with_context(|| format!("read symlink {}", rel.display()))?;
+        append_symlink(builder, &mut header, rel, &target)
+    } else if ft.is_file() {
+        let file = File::open(fd_path(entry)).with_context(|| format!("open {}", rel.display()))?;
+        // The container may grow or shrink the file while it is read: write
+        // exactly the size the header promises, zero-padded.
+        let size = md.len();
+        builder.append_data(
+            &mut header,
+            rel,
+            file.take(size).chain(io::repeat(0)).take(size),
+        )
+    } else {
+        // Directories, fifos and character and block devices.
+        if ft.is_char_device() || ft.is_block_device() {
+            header.set_device_major(libc::major(md.rdev()))?;
+            header.set_device_minor(libc::minor(md.rdev()))?;
+        }
+        header.set_size(0);
+        builder.append_data(&mut header, rel, io::empty())
+    };
+    appended.with_context(|| format!("append {} to the upper layer", rel.display()))
 }
 
 /// Append a symlink whose target is stored byte for byte. `tar` rebuilds a
@@ -255,7 +321,7 @@ pub(crate) fn append_symlink<W: io::Write>(
 /// apply to the record that follows, so this must be written immediately before
 /// the entry itself.
 fn append_pax_xattrs<W: io::Write>(builder: &mut Builder<W>, abs: &Path, rel: &Path) -> Result<()> {
-    let xattrs = collect_xattrs(abs, false)?;
+    let xattrs = collect_xattrs(abs)?;
     if xattrs.is_empty() {
         return Ok(());
     }
@@ -265,18 +331,13 @@ fn append_pax_xattrs<W: io::Write>(builder: &mut Builder<W>, abs: &Path, rel: &P
         .with_context(|| format!("append xattrs of {}", rel.display()))
 }
 
-/// Read every xattr of `path` that belongs in the published layer, keyed by its
-/// PAX record name. A symlink at `path` itself is dereferenced only with
-/// `deref`, which is how a `/proc/self/fd/<n>` path reaches the file behind
-/// the descriptor.
-pub(crate) fn collect_xattrs(path: &Path, deref: bool) -> Result<BTreeMap<String, Vec<u8>>> {
+/// Read every xattr of the entry behind the descriptor path `path`
+/// (`/proc/self/fd/<n>`) that belongs in the published layer, keyed by its PAX
+/// record name. Following that magic link reaches the inode the descriptor was
+/// opened on, a symlink itself for an `O_PATH | O_NOFOLLOW` one.
+pub(crate) fn collect_xattrs(path: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut out = BTreeMap::new();
-    let listed = if deref {
-        xattr::list_deref(path)
-    } else {
-        xattr::list(path)
-    };
-    let names = match listed {
+    let names = match xattr::list_deref(path) {
         Ok(names) => names,
         Err(e) if is_absent_or_unsupported(&e) => return Ok(out),
         Err(e) => return Err(e).with_context(|| format!("list xattrs of {}", path.display())),
@@ -297,12 +358,7 @@ pub(crate) fn collect_xattrs(path: &Path, deref: bool) -> Result<BTreeMap<String
             );
             continue;
         }
-        let value = if deref {
-            xattr::get_deref(path, &name)
-        } else {
-            xattr::get(path, &name)
-        };
-        match value {
+        match xattr::get_deref(path, &name) {
             Ok(Some(value)) => {
                 out.insert(format!("{PAX_XATTR_PREFIX}{key}"), value);
             }
@@ -415,7 +471,7 @@ fn reject_unsupported_markers(abs: &Path, rel: &Path) -> Result<()> {
 
 fn read_overlay_xattr(path: &Path, namespace: &str, marker: &str) -> Result<Option<Vec<u8>>> {
     let key = format!("{namespace}{marker}");
-    match xattr::get(path, &key) {
+    match xattr::get_deref(path, &key) {
         Ok(value) => Ok(value),
         Err(e) if is_absent_or_unsupported(&e) => Ok(None),
         // Anything else — EPERM on the `trusted.` namespace, say — would make
@@ -472,6 +528,7 @@ pub(crate) mod tests {
         entries.iter().map(|(p, _, _)| p.as_str()).collect()
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
     fn copies_files_and_directories_parent_first_in_sorted_order() {
@@ -499,6 +556,7 @@ pub(crate) mod tests {
         fs::remove_file(&out).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_untouched_upperdir_produces_an_empty_layer() {
         let upper = tempfile::tempdir().unwrap();
@@ -511,6 +569,7 @@ pub(crate) mod tests {
         fs::remove_file(&out).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
     fn symlinks_are_recorded_not_followed() {
@@ -532,6 +591,74 @@ pub(crate) mod tests {
         fs::remove_file(&out).unwrap();
     }
 
+    /// A tar sink that, the moment the header of directory `a` is written,
+    /// swaps `a` for a symlink to a directory outside the upperdir, the way a
+    /// container's `renameat2(RENAME_EXCHANGE)` loop would between the walk's
+    /// look at `a` and its listing of `a`.
+    struct SwapOnHeader {
+        upper: PathBuf,
+        outside: PathBuf,
+        swapped: bool,
+        buf: Vec<u8>,
+    }
+
+    impl io::Write for SwapOnHeader {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let is_dir_a = data.len() == 512 && data.starts_with(b"a\0") && data[156] == b'5';
+            if is_dir_a && !self.swapped {
+                fs::rename(self.upper.join("a"), self.upper.join("a.real"))?;
+                std::os::unix::fs::symlink(&self.outside, self.upper.join("a"))?;
+                self.swapped = true;
+            }
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support O_PATH")]
+    fn a_directory_swapped_for_a_symlink_mid_walk_is_not_followed() {
+        let upper = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret"), b"host secret").unwrap();
+        fs::create_dir(upper.path().join("a")).unwrap();
+        fs::write(upper.path().join("a/inside"), b"container data").unwrap();
+        let mut sink = SwapOnHeader {
+            upper: upper.path().to_path_buf(),
+            outside: outside.path().to_path_buf(),
+            swapped: false,
+            buf: Vec::new(),
+        };
+
+        // The walk may fail or archive what `a` was; it must never archive
+        // what the symlink points at.
+        let _ = write_upper_layer_tar_to(upper.path(), &mut sink);
+
+        assert!(sink.swapped, "the walk never wrote a header for `a`");
+        let mut archive = tar::Archive::new(sink.buf.as_slice());
+        let mut names = Vec::new();
+        for entry in archive.entries().unwrap() {
+            let Ok(mut entry) = entry else { break };
+            let name = entry.path().unwrap().to_string_lossy().into_owned();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            assert_ne!(
+                data, b"host secret",
+                "{name} carries a file from outside the upperdir"
+            );
+            names.push(name);
+        }
+        assert!(
+            !names.contains(&"a/secret".to_string()),
+            "walked outside: {names:?}"
+        );
+    }
+
     /// Symlink targets that `Path::components` would rewrite, the last one
     /// fitting the 100-byte header only once rewritten.
     pub(crate) fn literal_link_targets() -> Vec<Vec<u8>> {
@@ -546,6 +673,7 @@ pub(crate) mod tests {
         ]
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
     fn symlink_targets_are_archived_byte_for_byte() {
@@ -576,6 +704,7 @@ pub(crate) mod tests {
         assert_eq!(links, targets);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
     fn opaque_directories_get_an_opq_marker_before_their_contents() {
@@ -604,6 +733,7 @@ pub(crate) mod tests {
         fs::remove_file(&out).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
     fn xattr_whiteouts_become_oci_whiteouts() {
@@ -627,6 +757,7 @@ pub(crate) mod tests {
         fs::remove_file(&out).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
     fn files_named_like_whiteouts_are_not_published() {
@@ -645,6 +776,7 @@ pub(crate) mod tests {
         fs::remove_file(&out).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
     fn overlay_bookkeeping_xattrs_are_stripped_and_the_rest_carried_over() {
@@ -686,6 +818,7 @@ pub(crate) mod tests {
         fs::remove_file(&out).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
     fn a_redirect_marker_fails_the_commit_instead_of_producing_a_wrong_layer() {
