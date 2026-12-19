@@ -1491,33 +1491,11 @@ async fn upload_artifact(
     //     (recon::check_orphan_sidecars); only then can GC collect the sidecar
     //     tree and, transitively, release the pinned original layers.
     //   - nydus.auto-accel.role   identifies bootstrap / index / prefetch-blob
-    //   - nydus.auto-accel.layer-digest (index/prefetch only) links to the
-    //     original gzip layer the blob accelerates
-    let subject = manifest_digest.clone();
-    let base_labels = |role: &str| -> HashMap<String, String> {
-        let mut m = HashMap::new();
-        m.insert(
-            "containerd.io/gc.ref.content.subject".to_string(),
-            subject.clone(),
-        );
-        m.insert(
-            "containerd.io/snapshot/nydus.auto-accel.role".to_string(),
-            role.to_string(),
-        );
-        // Spegel's containerd watcher only advertises blobs that carry a
-        // `distribution.source.<host>` label, since that's the signal the
-        // upstream OCI distribution conventions use to say "this blob
-        // originates from this registry host." Without it Spegel logs the
-        // image-record CREATE but never gossips the underlying digests over
-        // libp2p, so peer nodes can't discover the sidecar via the mirror.
-        // Kept UNCONDITIONALLY: Spegel-gossip-specific, but a harmless extra
-        // label for any non-Spegel peer mirror; removing it breaks Spegel.
-        m.insert(
-            "containerd.io/distribution.source.nydus.auto-accel.local".to_string(),
-            "sidecar".to_string(),
-        );
-        m
-    };
+    //   - nydus.auto-accel.layer-digest plus the gc.ref.content.layer edge
+    //     (index only, `index_blob_labels`) link to the original gzip layer
+    //     the blob accelerates
+    let subject = manifest_digest.as_str();
+    let base_labels = |role: &str| sidecar_blob_labels(subject, role);
 
     let bootstrap_meta = std::fs::metadata(&artifact.bootstrap)
         .with_context(|| format!("stat bootstrap {}", artifact.bootstrap.display()))?;
@@ -1532,6 +1510,7 @@ async fn upload_artifact(
         .context("upload bootstrap")?;
 
     let mut zran_descriptors = Vec::with_capacity(artifact.zran_index_blob_ids.len());
+    let mut skipped_edges = Vec::new();
     for (i, blob_id) in artifact.zran_index_blob_ids.iter().enumerate() {
         // Data-less layers (directory/whiteout-only tars) have no zran index; the
         // sidecar manifest simply carries no descriptor for them.
@@ -1551,13 +1530,11 @@ async fn upload_artifact(
         let size = std::fs::metadata(&path)
             .with_context(|| format!("stat zran index {}", path.display()))?
             .len();
-        let mut labels = base_labels("index");
-        labels.insert(
-            "containerd.io/snapshot/nydus.auto-accel.layer-digest".to_string(),
-            layer_digest.clone(),
-        );
+        if !crate::source::trust::is_canonical_digest(&layer_digest) {
+            skipped_edges.push(layer_digest.clone());
+        }
         let digest = upload
-            .write_blob(&path, labels)
+            .write_blob(&path, index_blob_labels(subject, &layer_digest))
             .await
             .with_context(|| format!("upload zran index for layer {layer_digest}"))?;
         zran_descriptors.push(AutoAccelLayerDescriptor {
@@ -1565,6 +1542,13 @@ async fn upload_artifact(
             digest,
             size,
         });
+    }
+    if !skipped_edges.is_empty() {
+        info!(
+            subject,
+            layers = ?skipped_edges,
+            "non-canonical layer digests; their index blobs get no GC edge"
+        );
     }
 
     let prefetch_descriptor = if let Some(prefetch_id) = &artifact.prefetch_blob_id {
@@ -1797,6 +1781,41 @@ pub async fn completeness_check(
         }
     }
     Ok(true)
+}
+
+/// Labels carried by every sidecar blob a local conversion uploads (bootstrap, index, prefetch,
+/// config, manifest).
+fn sidecar_blob_labels(subject: &str, role: &str) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    m.insert(
+        "containerd.io/gc.ref.content.subject".to_string(),
+        subject.to_string(),
+    );
+    m.insert(
+        "containerd.io/snapshot/nydus.auto-accel.role".to_string(),
+        role.to_string(),
+    );
+    // Spegel's containerd watcher only advertises blobs that carry a
+    // `distribution.source.<host>` label, since that's the signal the
+    // upstream OCI distribution conventions use to say "this blob
+    // originates from this registry host." Without it Spegel logs the
+    // image-record CREATE but never gossips the underlying digests over
+    // libp2p, so peer nodes can't discover the sidecar via the mirror.
+    // Kept UNCONDITIONALLY: Spegel-gossip-specific, but a harmless extra
+    // label for any non-Spegel peer mirror; removing it breaks Spegel.
+    m.insert(
+        "containerd.io/distribution.source.nydus.auto-accel.local".to_string(),
+        "sidecar".to_string(),
+    );
+    m
+}
+
+/// Labels of the zran index blob that accelerates `layer_digest`: the sidecar blob labels plus
+/// the layer labels, whose GC edge keeps the layer as long as the index.
+fn index_blob_labels(subject: &str, layer_digest: &str) -> HashMap<String, String> {
+    let mut labels = sidecar_blob_labels(subject, "index");
+    crate::auto_accel_sidecar::insert_layer_labels(&mut labels, layer_digest);
+    labels
 }
 
 /// Synthetic registry-shaped image name we register the auto-accel manifest
@@ -2885,11 +2904,41 @@ mod tests {
         assert!(!state.enqueue_suppressed("registry.local/other:1", failed_at));
     }
 
-    /// Fix 2 (GC pinning across promotion): the manifest GC labels reference
-    /// config + every data blob, and — only when a base record existed —
-    /// carry `gc.ref.content.base` pointing at the pre-promotion base
-    /// manifest so its tree stays GC-rooted while the optimized sidecar
-    /// lives.
+    /// A locally converted index blob roots its layer directly, beside the subject edge, so the
+    /// sidecar keeps the layer when the subject manifest has no layer edges.
+    #[test]
+    fn index_blob_labels_carry_a_gc_edge_to_the_layer() {
+        let subject = format!("sha256:{:064x}", 1);
+        let layer = format!("sha256:{:064x}", 2);
+        let labels = index_blob_labels(&subject, &layer);
+        assert_eq!(
+            labels.get("containerd.io/gc.ref.content.layer"),
+            Some(&layer)
+        );
+        assert_eq!(
+            labels.get("containerd.io/snapshot/nydus.auto-accel.layer-digest"),
+            Some(&layer)
+        );
+        assert_eq!(
+            labels.get("containerd.io/gc.ref.content.subject"),
+            Some(&subject)
+        );
+        assert_eq!(
+            labels
+                .get("containerd.io/snapshot/nydus.auto-accel.role")
+                .map(String::as_str),
+            Some("index")
+        );
+        // A non-canonical layer digest gets no edge.
+        assert!(
+            !index_blob_labels(&subject, "").contains_key("containerd.io/gc.ref.content.layer")
+        );
+    }
+
+    /// The manifest GC labels reference config + every data blob, and — only
+    /// when a base record existed — carry `gc.ref.content.base` pointing at
+    /// the pre-promotion base manifest so its tree stays GC-rooted while the
+    /// optimized sidecar lives.
     #[test]
     fn manifest_gc_labels_pin_blobs_and_optionally_the_base_manifest() {
         let zran = vec![AutoAccelLayerDescriptor {
