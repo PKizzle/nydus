@@ -31,7 +31,7 @@ TSAN_BUILTINS = --config 'profile.dev.package.compiler_builtins.rustflags=["-Cll
 TSAN_NEXTEST_ARGS = -Zbuild-std -Zprofile-rustflags $(TSAN_BUILTINS) --no-fail-fast --lib --filter-expr '$(TSAN_FILTER)' -p nydus-utils -p nydus-storage -p nydus-rafs -p nydus-service --features nydus-service/block-uffd,nydus-service/block-nbd --target $(SANITIZER_TARGET)
 CARGO_BUILD_GEARS = -v ~/.ssh/id_rsa:/root/.ssh/id_rsa -v ~/.cargo/git:/root/.cargo/git -v ~/.cargo/registry:/root/.cargo/registry
 SUDO = $(shell which sudo)
-CARGO_COMMON ?=
+CARGO_COMMON ?= --locked
 
 EXCLUDE_PACKAGES =
 UNAME_M := $(shell uname -m)
@@ -273,13 +273,13 @@ contrib-install: nydusify-release
 	@sudo install -m 755 $(TARGET_DIR)/release/nydusify $(INSTALL_DIR_PREFIX)/nydusify
 
 nydusify:
-	${CARGO} build -p nydusify
+	${CARGO} build --locked -p nydusify
 
 nydusify-release:
-	${CARGO} build --release -p nydusify
+	${CARGO} build --locked --release -p nydusify
 
 nydusify-test:
-	${CARGO} test -p nydusify
+	${CARGO} test --locked -p nydusify
 
 nydusify-clean:
 	${CARGO} clean -p nydusify

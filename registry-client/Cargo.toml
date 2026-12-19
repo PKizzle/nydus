@@ -32,11 +32,9 @@ compio = { version = "0.19", default-features = false, features = [
     "polling",
     "ring",
 ] }
-# cyper HTTP client. Git-pinned to the SAME rev as snapshotter/Cargo.toml:
-# cyper 0.9 tracks compio 0.19, but the published crates.io release still
-# targets compio 0.18. Drop trigger: cyper publishes a crates.io release built
-# against compio 0.19+, then move to a version req; see docs/dependencies.md.
-cyper = { git = "https://github.com/compio-rs/cyper", rev = "d1c8aff18dd81c4b1f817d0e8e0e05408c15a04c", default-features = false, features = [
+# cyper HTTP client, from crates.io like every other cyper dependency, so the
+# vendored cyper-core in the root [patch.crates-io] applies to it.
+cyper = { version = "0.9", default-features = false, features = [
     "rustls",
     "json",
     "http2",

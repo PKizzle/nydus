@@ -68,11 +68,11 @@ jobs:
           echo "OK: no openssl-sys in the dependency tree"
       - name: Build static binaries (nydusd, nydus-image, nydusctl)
         run: |
-          cargo build --release --target ${{ matrix.target }} \
+          cargo build --locked --release --target ${{ matrix.target }} \
             --bin nydusd --bin nydus-image --bin nydusctl
       - name: Build static snapshotter (containerd-nydus)
         run: |
-          cargo build --release --target ${{ matrix.target }} \
+          cargo build --locked --release --target ${{ matrix.target }} \
             -p nydus-snapshotter --bin containerd-nydus
       - name: Assert binaries are fully static
         run: |

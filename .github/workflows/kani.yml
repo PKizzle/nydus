@@ -57,6 +57,6 @@ jobs:
         env:
           RUSTFLAGS: --cfg nydus_loom
         run: |
-          cargo test -p nydus-storage --release --lib loom_ 2>&1 | tee loom.log
+          cargo test --locked -p nydus-storage --release --lib loom_ 2>&1 | tee loom.log
           # A filter that matches nothing passes too; require that the loom tests ran.
           grep -q 'test result: ok\. [1-9]' loom.log
