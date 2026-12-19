@@ -326,6 +326,21 @@ write fails the job. A `Write` that ends in `AlreadyExists` counts as stored onc
 the blob, as in containerd's own client. Files stream to containerd in 1 MiB reads after one
 hashing pass, never held in memory whole.
 
+**Layer roots and live mounts.** Every sidecar blob carries `containerd.io/gc.ref.content.subject`
+= the original platform manifest, whose `gc.ref.content.l.<n>` labels root the gzip layers. Each
+zran index blob also carries `containerd.io/gc.ref.content.layer` = its own gzip layer, written by
+the auto-zran upload and by the peer pull, so a sidecar roots its layers even when the subject
+manifest has no layer labels (CRI's `discard_unpacked_layers = true`). containerd's GC ignores an
+edge to content it does not have, and Spegel walks manifests, not labels. Sidecars created before
+3.6.3 get the edge only when they are converted or pulled again. A running daemon reads its layers
+through the descriptors it opened, so a lost layer hurts only a daemon rebuild (restart, takeover,
+in-place heal, `recover()`), which reopens each blob by its `auto-accel/<id>/backend/` link. The
+sidecar sweep therefore keeps a record, whatever the reason to delete it, while a live daemon
+record serves its `auto-accel/<id>/stage/bootstrap`, and deletes it on the first pass after that
+record goes. The slow recon pass counts the data blobs (the bootstrap's blob table) of live accel
+mounts whose link no longer resolves as `snapshotter_auto_accel_live_blobs_missing`, warning once
+per blob when it goes missing.
+
 **Sidecar record lifecycle.** A sidecar Image record lives in the configured containerd namespace
 (Spegel advertises only image records there), so CRI lists it as an image. No container ever uses
 it, and kubelet's age-based image GC would delete it under a running subject image, after which

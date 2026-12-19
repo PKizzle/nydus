@@ -84,6 +84,9 @@ pub struct Reconciler {
     /// Allocated bytes of each retained stage, with the `updated_at` of the record it was
     /// measured under: a retained stage has no writer, so it is measured once per retention.
     retained_sizes: std::sync::Mutex<HashMap<String, (i64, u64)>>,
+    /// (slug, blob id) of the live accel data blobs the last pass found missing, so each one is
+    /// logged once when it goes missing rather than on every pass.
+    missing_live_blobs: std::sync::Mutex<HashSet<(String, String)>>,
 }
 
 impl Reconciler {
@@ -107,6 +110,7 @@ impl Reconciler {
             refcount_recon: None,
             dead_mounts: std::sync::Mutex::new(HashSet::new()),
             retained_sizes: std::sync::Mutex::new(HashMap::new()),
+            missing_live_blobs: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -256,6 +260,9 @@ impl Reconciler {
 
             // 7. Sweep sidecar Image records whose subject image is gone.
             note("orphan sidecars", self.check_orphan_sidecars().await);
+
+            // 7a. Count live accel data blobs a daemon rebuild could no longer open.
+            self.check_live_accel_blobs().await;
 
             // 7b. Sweep short links whose snapshot directory is gone.
             note("orphan short links", self.check_orphan_short_links().await);
@@ -440,6 +447,15 @@ impl Reconciler {
             }
         }
 
+        // A live mount's daemon rebuild reopens the sidecar's layer and index blobs by path, so
+        // its record stays until the mount is gone, whatever the reason to delete it.
+        let in_use: HashSet<String> = self
+            .live_accel_work_dirs()
+            .await
+            .into_iter()
+            .filter_map(|(_, work_dir)| Some(work_dir.file_name()?.to_str()?.to_string()))
+            .collect();
+
         let mut removed = 0usize;
         for sidecar in sidecars {
             let subject_hex = &sidecar.name[SIDECAR_PREFIX.len()..];
@@ -468,6 +484,14 @@ impl Reconciler {
                     }
                 }
             };
+            if in_use.contains(&crate::auto_accel_sidecar::slug_for_digest(&subject)) {
+                debug!(
+                    sidecar = %sidecar.name,
+                    reason,
+                    "recon: keeping auto-accel sidecar record a live mount serves"
+                );
+                continue;
+            }
             // Conditional on the listed target, so a record a conversion repointed
             // since the listing is kept.
             match deps
@@ -495,6 +519,58 @@ impl Reconciler {
             info!(removed, "recon: orphan sidecar sweep completed");
         }
         Ok(())
+    }
+
+    /// (slug, `auto-accel/<id>` work dir) of every live daemon record serving a staged
+    /// auto-accel bootstrap.
+    async fn live_accel_work_dirs(&self) -> Vec<(String, PathBuf)> {
+        self.supervisor
+            .daemon_records()
+            .await
+            .into_iter()
+            .filter(|record| record.live)
+            .filter_map(|record| {
+                let backend = DaemonSupervisor::accel_backend_for(&record.bootstrap)?;
+                Some((record.slug, backend.parent()?.to_path_buf()))
+            })
+            .collect()
+    }
+
+    /// Set `snapshotter_auto_accel_live_blobs_missing` to the data blobs of live accel mounts
+    /// whose backend link no longer resolves, warning once per blob when it goes missing. A
+    /// running daemon keeps reading through its open descriptor, but a rebuild (restart,
+    /// takeover, heal, recovery) reopens each blob by its link and fails.
+    async fn check_live_accel_blobs(&self) {
+        let Some(deps) = &self.sidecar_gc else {
+            return;
+        };
+        let live = self.live_accel_work_dirs().await;
+        let missing = blocking::unblock(move || {
+            let mut missing = HashSet::new();
+            for (slug, work_dir) in live {
+                let bootstrap = work_dir.join("stage/bootstrap");
+                match missing_data_blobs(&bootstrap, &work_dir.join("backend")) {
+                    Ok(blobs) => missing.extend(blobs.into_iter().map(|b| (slug.clone(), b))),
+                    Err(e) => debug!(
+                        slug = %slug,
+                        error = %format_args!("{e:#}"),
+                        "recon: cannot read the blob table of a live accel mount"
+                    ),
+                }
+            }
+            missing
+        })
+        .await;
+        deps.metrics.set_live_accel_blobs_missing(missing.len());
+        let mut seen = self.missing_live_blobs.lock().unwrap();
+        for (slug, blob) in missing.difference(&seen) {
+            warn!(
+                slug = %slug,
+                blob = %blob,
+                "live auto-accel mount lost a layer blob; a daemon rebuild cannot serve it"
+            );
+        }
+        *seen = missing;
     }
 
     /// Scan `/proc/mounts` for overlay or fuse mounts rooted under the
@@ -1198,6 +1274,29 @@ fn dead_mount_transitions<'a>(
     (newly_dead, recovered)
 }
 
+/// Ids of the data blobs in `bootstrap`'s blob table whose link in `backend` does not resolve.
+/// zran index and prefetch links that the blob table does not name are not counted.
+fn missing_data_blobs(bootstrap: &Path, backend: &Path) -> Result<Vec<String>> {
+    let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(
+        bootstrap,
+        Arc::new(nydus_api::ConfigV2::default()),
+        false,
+    )
+    .with_context(|| format!("load bootstrap {}", bootstrap.display()))?;
+    let ids = rs.superblock.get_blob_infos();
+    Ok(unresolved_links(
+        backend,
+        ids.iter().map(|blob| blob.raw_blob_id()),
+    ))
+}
+
+/// The `ids` whose link in `backend` is absent or dangling.
+fn unresolved_links<'a>(backend: &Path, ids: impl Iterator<Item = &'a str>) -> Vec<String> {
+    ids.filter(|id| !backend.join(id).exists())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Name prefix of the auto-accel sidecar Image records.
 const SIDECAR_PREFIX: &str = "nydus.auto-accel.local/sidecar:";
 
@@ -1708,6 +1807,100 @@ proc /proc proc rw,nosuid 0 0
         assert_eq!(stats.evictions(crate::retention::Reason::GcMaxBytes), 1);
         let gauges = stats.gauges().unwrap();
         assert_eq!((gauges.retained_stages, gauges.retained_bytes), (0, 0));
+    }
+
+    /// The orphan sweep keeps a sidecar whose subject image is gone while a live daemon record
+    /// serves its staged bootstrap, and deletes it on the first pass after the record goes.
+    #[test]
+    fn orphan_sweep_keeps_a_sidecar_a_live_mount_serves() {
+        use crate::content_store::ContentStoreClient;
+        use crate::test_containerd::{FakeContainerd, config, image, serve};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("containerd.sock");
+        let subject = format!("sha256:{:064x}", 7);
+        let sidecar = format!("{SIDECAR_PREFIX}{}", &subject["sha256:".len()..]);
+        let fake = FakeContainerd {
+            images: vec![image(
+                &sidecar,
+                "application/vnd.oci.image.manifest.v1+json",
+                "sha256:t",
+            )],
+            ..Default::default()
+        };
+        let images = serve(&socket, fake);
+        let client = ContentStoreClient::new(&config(&socket, dir.path())).unwrap();
+
+        let root = dir.path().join("root");
+        let work_dir = root
+            .join("auto-accel")
+            .join(crate::auto_accel_sidecar::slug_for_digest(&subject));
+        std::fs::create_dir_all(work_dir.join("backend")).unwrap();
+        std::fs::create_dir_all(work_dir.join("stage")).unwrap();
+        std::fs::write(work_dir.join("stage/bootstrap"), b"").unwrap();
+        let records = root.join("daemons/records");
+        std::fs::create_dir_all(&records).unwrap();
+        let record = records.join("app.json");
+        let json = serde_json::json!({
+            "image_ref": "registry.example/app:1",
+            "slug": "app",
+            "mountpoint": root.join("daemons/app/mnt"),
+            "bootstrap": work_dir.join("stage/bootstrap"),
+            "refcount": 1,
+            "state": "RUNNING",
+            "live": true,
+            "updated_at": unix_now(),
+        });
+        std::fs::write(&record, json.to_string()).unwrap();
+
+        let mut snapshotter: crate::config::SnapshotterConfig = toml::from_str("").unwrap();
+        snapshotter.snapshotter.root = root.clone();
+        let reconciler = Reconciler::new(
+            Arc::new(DaemonSupervisor::new(snapshotter)),
+            Arc::new(SnapshotStore::open(&root.join("metadata.fjall")).unwrap()),
+            Duration::from_secs(3600),
+        )
+        .with_sidecar_gc(SidecarGcDeps {
+            content_store: client.clone(),
+            lookup: Arc::new(crate::containerd_lookup::ContainerdLookup::new(client)),
+            content_root: dir.path().to_path_buf(),
+            metrics: Arc::new(crate::metrics::SnapshotterMetrics::new()),
+        });
+        let runtime = compio::runtime::Runtime::new().unwrap();
+
+        runtime
+            .block_on(reconciler.check_orphan_sidecars())
+            .unwrap();
+        assert_eq!(
+            images.lock().unwrap().len(),
+            1,
+            "a served sidecar was deleted"
+        );
+
+        std::fs::remove_file(&record).unwrap();
+        runtime
+            .block_on(reconciler.check_orphan_sidecars())
+            .unwrap();
+        assert!(images.lock().unwrap().is_empty(), "the orphan was kept");
+    }
+
+    /// Only absent and dangling links count as missing; a link to an existing blob does not.
+    #[cfg(unix)]
+    #[test]
+    fn unresolved_links_counts_absent_and_dangling_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = dir.path().join("blob");
+        std::fs::write(&blob, b"x").unwrap();
+        let backend = dir.path().join("backend");
+        std::fs::create_dir(&backend).unwrap();
+        std::os::unix::fs::symlink(&blob, backend.join("present")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), backend.join("dangling")).unwrap();
+
+        let ids = ["present", "dangling", "absent"];
+        assert_eq!(
+            unresolved_links(&backend, ids.into_iter()),
+            vec!["dangling".to_string(), "absent".to_string()]
+        );
     }
 
     /// The pin pass labels only sidecar records that lack the pin, and keeps

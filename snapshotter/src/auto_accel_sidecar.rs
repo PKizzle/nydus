@@ -45,6 +45,20 @@ use crate::peer_mirror::{
 const LABEL_ROLE: &str = "containerd.io/snapshot/nydus.auto-accel.role";
 const LABEL_SUBJECT: &str = "containerd.io/gc.ref.content.subject";
 const LABEL_DISTRIBUTION_SOURCE: &str = "containerd.io/distribution.source.nydus.auto-accel.local";
+const LABEL_LAYER_DIGEST: &str = "containerd.io/snapshot/nydus.auto-accel.layer-digest";
+/// GC edge from an index blob to the original layer it reads, so the sidecar keeps its layers
+/// even when the subject manifest carries no layer edges (CRI's `discard_unpacked_layers`).
+/// containerd ignores an edge to content it does not have.
+const LABEL_LAYER_GC_REF: &str = "containerd.io/gc.ref.content.layer";
+
+/// Add the layer labels of an index blob that accelerates `layer_digest`: the plain
+/// `layer-digest` label and, for a canonical digest, the GC edge to the layer.
+pub(crate) fn insert_layer_labels(labels: &mut HashMap<String, String>, layer_digest: &str) {
+    labels.insert(LABEL_LAYER_DIGEST.to_string(), layer_digest.to_string());
+    if crate::source::trust::is_canonical_digest(layer_digest) {
+        labels.insert(LABEL_LAYER_GC_REF.to_string(), layer_digest.to_string());
+    }
+}
 /// Set only by this node's auto-zran worker on a bootstrap `local_accel` built here; a peer pull
 /// writes its own labels (`labels_for_role`) and never this one. Provenance only: nothing
 /// served depends on it, page cache sharing fingerprints come from the node view.
@@ -725,10 +739,7 @@ fn labels_for_role(
     m.insert(LABEL_ROLE.to_string(), role.to_string());
     m.insert(LABEL_DISTRIBUTION_SOURCE.to_string(), "sidecar".to_string());
     if let Some(ld) = layer_digest {
-        m.insert(
-            "containerd.io/snapshot/nydus.auto-accel.layer-digest".to_string(),
-            ld,
-        );
+        insert_layer_labels(&mut m, &ld);
     }
     // The synthetic ref is also kept as an annotation hint so logs +
     // `ctr content ls` show which sidecar this blob belongs to.
@@ -802,7 +813,7 @@ fn split_synthetic_ref(synthetic_ref: &str) -> Option<(String, String, String)> 
 
 /// Per-manifest slug for staging dirs. Uses the bare hex (no `sha256:`
 /// prefix) so the resulting path is short and `ls`-friendly.
-fn slug_for_digest(manifest_digest: &str) -> String {
+pub(crate) fn slug_for_digest(manifest_digest: &str) -> String {
     let hex = strip_sha256(manifest_digest);
     // 16 chars is plenty for collision avoidance in the per-manifest scratch
     // namespace; the full digest already lives in the auto-accel manifest.
@@ -977,6 +988,23 @@ mod tests {
             let labels = labels_for_role("sha256:s", role, "r:t", Some("sha256:l".into()));
             assert!(!labels.contains_key(LABEL_BUILT_ON_NODE), "{role}");
         }
+    }
+
+    /// A peer-pulled index blob roots its layer directly, beside the subject edge; a
+    /// non-canonical digest from the peer gets the plain label only.
+    #[test]
+    fn peer_pulled_index_blob_has_a_gc_edge_to_its_layer() {
+        let layer = format!("sha256:{}", "ab".repeat(32));
+        let labels = labels_for_role("sha256:s", "index", "r:t", Some(layer.clone()));
+        assert_eq!(labels.get(LABEL_LAYER_GC_REF), Some(&layer));
+        assert_eq!(labels.get(LABEL_LAYER_DIGEST), Some(&layer));
+        assert_eq!(labels.get(LABEL_SUBJECT).unwrap(), "sha256:s");
+
+        let labels = labels_for_role("sha256:s", "index", "r:t", Some("sha256:l".into()));
+        assert!(!labels.contains_key(LABEL_LAYER_GC_REF));
+        assert_eq!(labels.get(LABEL_LAYER_DIGEST).unwrap(), "sha256:l");
+        let labels = labels_for_role("sha256:s", "bootstrap", "r:t", None);
+        assert!(!labels.contains_key(LABEL_LAYER_GC_REF));
     }
 
     #[test]

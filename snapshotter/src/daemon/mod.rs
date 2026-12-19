@@ -1712,7 +1712,7 @@ impl DaemonSupervisor {
     /// auto-accel stage bootstrap (`auto-accel/<id>/stage/bootstrap` with the
     /// localfs backend dir beside it). `None` means a registry-shaped
     /// bootstrap.
-    fn accel_backend_for(bootstrap: &Path) -> Option<PathBuf> {
+    pub(crate) fn accel_backend_for(bootstrap: &Path) -> Option<PathBuf> {
         bootstrap
             .parent()
             .filter(|p| p.file_name().is_some_and(|n| n == "stage"))

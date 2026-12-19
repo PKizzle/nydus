@@ -133,6 +133,23 @@ Caveat: the TCP endpoint emits the process and snapshot-operation metrics plus
 tracked inside the sysctl controller and are unreachable from the TCP handler, so they render as
 `0`/absent there. Scrape the UDS `/metrics` if you need the GC counters.
 
+`snapshotter_auto_accel_live_blobs_missing` counts the data blobs of live auto-accel mounts whose
+link in `auto-accel/<id>/backend` no longer resolves, as of the reconciler's last slow pass, and
+appears once a pass has run. Links the bootstrap's blob table does not name, such as zran index
+links, are not counted. The first pass that finds a blob missing logs `live auto-accel mount lost a
+layer blob` with the daemon slug and the blob id. Such a mount keeps serving, since its daemon holds
+the layer open, but its next daemon rebuild fails: a snapshotter restart, a takeover, an in-place
+heal or a recovery. When the gauge is non-zero, do not restart the snapshotter on that node until
+the blob is back or the mount is gone. Fetch the original image's content again (`ctr -n k8s.io
+content fetch <image>`; a plain pull skips layers whose snapshot exists), or restart the pods that
+use the image so the mount is released. The sidecar sweep keeps the sidecar record of a live mount
+even after its subject image is removed, and deletes it on the first pass after the mount is gone.
+
+Auto-accel assumes CRI's default `discard_unpacked_layers = false`. With it set to true, the subject
+manifest carries no layer labels, and a sidecar keeps its gzip layers only through the
+`containerd.io/gc.ref.content.layer` label on each zran index blob, which sidecars created by 3.6.3
+or later carry.
+
 `snapshotter_auto_accel_sidecar_records` and `snapshotter_auto_accel_sidecar_records_pinned` count
 the auto-accel sidecar image records, and those carrying CRI's pin label, as of the reconciler's
 last sidecar sweep. Both appear once a sweep has run. Sidecars are pinned so kubelet's image GC

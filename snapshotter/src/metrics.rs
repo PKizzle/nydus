@@ -41,6 +41,9 @@ pub struct SnapshotterMetrics {
     /// label, as of the reconciler's last sidecar sweep. `None` until a sweep
     /// listed the records.
     sidecar_records: Mutex<Option<(usize, usize)>>,
+    /// Data blobs of live auto-accel mounts whose backend link no longer
+    /// resolves, as of the reconciler's last slow pass. `None` until one ran.
+    live_accel_blobs_missing: Mutex<Option<usize>>,
     /// Snapshot removals where the owning daemon could not be resolved due to
     /// an error (store stat / meta-chain walk failed): each one is a refcount
     /// release that never happened. The reconciler's clamp pass repairs the
@@ -104,6 +107,7 @@ impl SnapshotterMetrics {
             snapshot_operations: Mutex::new(BTreeMap::new()),
             peer_mirror_selfcheck_ok: Mutex::new(None),
             sidecar_records: Mutex::new(None),
+            live_accel_blobs_missing: Mutex::new(None),
             daemon_release_missing_total: AtomicU64::new(0),
             ambiguous_chain_total: AtomicU64::new(0),
             unapplied_chain_refused_total: AtomicU64::new(0),
@@ -154,6 +158,15 @@ impl SnapshotterMetrics {
     pub fn set_sidecar_records(&self, total: usize, pinned: usize) {
         if let Ok(mut slot) = self.sidecar_records.lock() {
             *slot = Some((total, pinned));
+        }
+    }
+
+    /// Record how many data blobs of live auto-accel mounts the reconciler
+    /// found without a resolving backend link. Feeds the
+    /// `snapshotter_auto_accel_live_blobs_missing` gauge.
+    pub fn set_live_accel_blobs_missing(&self, missing: usize) {
+        if let Ok(mut slot) = self.live_accel_blobs_missing.lock() {
+            *slot = Some(missing);
         }
     }
 
@@ -241,6 +254,7 @@ impl SnapshotterMetrics {
         self.render_cache_metrics(&mut out, cache);
         self.render_peer_mirror_selfcheck(&mut out);
         self.render_sidecar_records(&mut out);
+        self.render_live_accel_blobs_missing(&mut out);
         self.render_release_missing(&mut out);
         self.render_ambiguous_chain(&mut out);
         self.render_auto_zran(&mut out);
@@ -363,6 +377,30 @@ impl SnapshotterMetrics {
             out,
             "snapshotter_auto_accel_sidecar_records_pinned",
             pinned as u64,
+        );
+    }
+
+    /// Render the missing live accel blob gauge, once a pass has counted: a
+    /// non-zero value is a mount that keeps serving through its open
+    /// descriptors but fails its next daemon rebuild.
+    fn render_live_accel_blobs_missing(&self, out: &mut String) {
+        let Some(missing) = self
+            .live_accel_blobs_missing
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+        else {
+            return;
+        };
+        push_help_gauge(
+            out,
+            "snapshotter_auto_accel_live_blobs_missing",
+            "Data blobs of live auto-accel mounts whose backend link no longer resolves, as of the last reconciler pass.",
+        );
+        push_metric(
+            out,
+            "snapshotter_auto_accel_live_blobs_missing",
+            missing as u64,
         );
     }
 
@@ -991,6 +1029,11 @@ mod tests {
         let body = metrics.render_prometheus(CacheMetricSnapshot::default());
         assert!(body.contains("snapshotter_auto_accel_sidecar_records 5\n"));
         assert!(body.contains("snapshotter_auto_accel_sidecar_records_pinned 3\n"));
+        assert!(!body.contains("snapshotter_auto_accel_live_blobs_missing"));
+
+        metrics.set_live_accel_blobs_missing(2);
+        let body = metrics.render_prometheus(CacheMetricSnapshot::default());
+        assert!(body.contains("snapshotter_auto_accel_live_blobs_missing 2\n"));
     }
 
     #[test]
