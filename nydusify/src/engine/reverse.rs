@@ -503,18 +503,20 @@ fn bootstrap_blob_ids(
 /// layers, and those layers are in the manifest byte for byte. A blob that is a
 /// readable tar stream under that name can only be the layer it was converted
 /// from, so it is reused, and its diff id computed by decompressing it once.
+///
+/// The layers come back in manifest order, and every tar-stream layer is kept:
+/// the blob table lists blobs in its own order and leaves out a layer that has
+/// no file data (only directories, symlinks or empty files). The zran metadata
+/// blobs published next to the originals are not tar streams and are skipped.
 fn original_layers(
     data: &[(Descriptor, PathBuf)],
     blob_ids: &[String],
     gzip_media_type: &str,
 ) -> Result<Option<Vec<OciLayer>>> {
-    let mut layers = Vec::with_capacity(blob_ids.len());
-    for id in blob_ids {
-        let Some((desc, path)) = data.iter().find(|(d, _)| blob_hex(&d.digest) == id) else {
-            return Ok(None);
-        };
+    let mut layers = Vec::with_capacity(data.len());
+    for (desc, path) in data {
         let Some(diff_id) = oci_layer_diff_id(path)? else {
-            return Ok(None);
+            continue;
         };
         let media_type = match sniff(path)? {
             Codec::Gzip => gzip_media_type,
@@ -538,7 +540,9 @@ fn original_layers(
             path: path.clone(),
         });
     }
-    Ok((!layers.is_empty()).then_some(layers))
+    // Only an `--oci-ref` image reads nothing but such layers.
+    let reused = |id: &String| layers.iter().any(|l| blob_hex(&l.descriptor.digest) == id);
+    Ok((!blob_ids.is_empty() && blob_ids.iter().all(reused)).then_some(layers))
 }
 
 enum Codec {
@@ -558,10 +562,12 @@ fn sniff(path: &Path) -> Result<Codec> {
 }
 
 /// sha256 of the decompressed layer, or `None` unless the whole stream is one
-/// non-empty tar archive followed by nothing but zero padding.
+/// tar archive followed by nothing but zero padding. An uncompressed archive
+/// must not be empty: all zeros would pass.
 fn oci_layer_diff_id(path: &Path) -> Result<Option<String>> {
     let file = File::open(path)?;
-    let reader: Box<dyn Read> = match sniff(path)? {
+    let codec = sniff(path)?;
+    let reader: Box<dyn Read> = match codec {
         Codec::Gzip => Box::new(flate2::read::MultiGzDecoder::new(file)),
         // A zstd original is published by the flattening path instead.
         Codec::Zstd => return Ok(None),
@@ -583,7 +589,7 @@ fn oci_layer_diff_id(path: &Path) -> Result<Option<String>> {
         }
         Err(_) => return Ok(None),
     }
-    if count == 0 {
+    if count == 0 && matches!(codec, Codec::None) {
         return Ok(None);
     }
     let mut rest = [0u8; 64 * 1024];
@@ -921,6 +927,45 @@ mod tests {
 
         std::fs::write(&layer, b"\x28\xb5\x2f\xfd not a zstd tar").unwrap();
         assert_eq!(oci_layer_diff_id(&layer).unwrap(), None);
+    }
+
+    #[test]
+    fn every_original_layer_comes_back_in_manifest_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = |name: &str, bytes: Vec<u8>| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let desc = Descriptor::for_bytes(MEDIA_TYPE_OCI_LAYER_TAR_GZIP, &bytes);
+            (desc, path)
+        };
+        let data = vec![
+            stage("base", gzip(&tar_of(&[("etc/os-release", b"base\n")]))),
+            stage("app", gzip(&tar_of(&[("app/main", b"code")]))),
+            // Only empty files (or symlinks, directories): no chunks, so the bootstrap's
+            // blob table does not name it, but it is still one of the image's layers.
+            stage("links", gzip(&tar_of(&[("usr/bin/python", b"")]))),
+            // The empty layer older docker builds emit for some instructions.
+            stage("empty", gzip(&tar_of(&[]))),
+            // The per-layer zran metadata an `--oci-ref` conversion also publishes.
+            stage("meta", b"\x28\xb5\x2f\xfd zran contexts".to_vec()),
+        ];
+        // The blob table lists blobs in its own order, not the manifest's.
+        let ids = [&data[1].0, &data[0].0].map(|d| blob_hex(&d.digest).to_string());
+
+        let layers = original_layers(&data, &ids, MEDIA_TYPE_OCI_LAYER_TAR_GZIP)
+            .unwrap()
+            .expect("an --oci-ref image");
+        let digests: Vec<_> = layers.iter().map(|l| &l.descriptor.digest).collect();
+        let want: Vec<_> = data[..4].iter().map(|(d, _)| &d.digest).collect();
+        assert_eq!(digests, want);
+
+        // A blob the bootstrap reads that is no tar stream: not an --oci-ref image.
+        let ids = [&data[0].0, &data[4].0].map(|d| blob_hex(&d.digest).to_string());
+        assert!(
+            original_layers(&data, &ids, MEDIA_TYPE_OCI_LAYER_TAR_GZIP)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

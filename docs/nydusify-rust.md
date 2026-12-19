@@ -337,9 +337,11 @@ per-layer boundaries are gone. The file tree is the same as the original image's
 not. Every original history entry is marked `empty_layer` and one entry is added for the single
 layer, so history and layers still line up.
 
-An original layer is reused only when the bootstrap names it in its blob table **and** the blob
+Original layers are reused only when every blob in the bootstrap's blob table is a data layer that
 reads, start to end, as one tar stream (gzip or plain) followed by nothing but zero padding. A
-nydus data blob never passes that check, so it cannot be mistaken for an OCI layer. Reuse is the
+nydus data blob never passes that check, so it cannot be mistaken for an OCI layer. Every data
+layer that passes it comes back, in manifest order: that includes a layer the blob table does not
+name because it holds no file data (only directories, symlinks or empty files). Reuse is the
 only way back for a zran image: `nydus-image unpack` cannot decode zran chunks, so an `--oci-ref`
 image whose originals cannot all be reused (a zstd original, say) fails at the unpack step rather
 than producing a broken layer.
