@@ -294,6 +294,9 @@ mod tests {
             "--with-referrer",
             "--work-dir",
             work_dir.to_str().unwrap(),
+            // Explicit, so a NYDUS_IMAGE in the environment (set for the e2e tests) is not read.
+            "--nydus-image",
+            "nydus-image",
         ]);
         let Commands::Convert(args) = cli.command else {
             panic!("expected convert command");
