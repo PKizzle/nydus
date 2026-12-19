@@ -334,9 +334,18 @@ carries CRI's pin label `io.cri-containerd.pinned=pinned`, which kubelet's image
 auto-zran upsert and the peer pull write it, and the reconciler's sidecar sweep
 (`check_orphan_sidecars`) adds it to any record without it. That sweep owns the record's lifecycle:
 it deletes a sidecar record once its subject image is gone or its content is incomplete. Only
-kubelet's image GC honours the pin. A sidecar whose record lost a blob it roots is repaired by the next `Prepare` of its image: `AutoAccelDiscovery::resolve`
-deletes the record (only while it still points at the broken manifest) and resolves the sidecar
-again, which pulls it from a peer or, without one, falls back to overlay and a fresh conversion.
+kubelet's image GC honours the pin. The record roots the blobs a live mount's daemon rebuild
+(restart, takeover, heal, `recover()`) reopens by their `auto-accel/<slug>/backend/` links, so
+neither the sweep nor `resolve` deletes it while a mount serves or starts on that work dir. A
+mount serves it when a live daemon record or in-memory instance has the bootstrap
+`auto-accel/<slug>/stage/bootstrap` (`layout::accel_work_dir`, from the path alone), and starts
+on it while a `Prepare` holds `DaemonSupervisor::hold_accel_work_dir`, from before staging until
+its daemon is recorded live or has failed. The sweep reads that set again on the blocking pool
+before each delete, holds first, and deletes nothing in a pass where a daemon record cannot be
+read or decoded. A sidecar whose record lost a blob it roots is repaired by the next `Prepare` of
+its image: `AutoAccelDiscovery::resolve` deletes the record (only while it still points at the
+broken manifest and no live mount uses it) and resolves the sidecar again, which pulls it from a
+peer or, without one, falls back to overlay and a fresh conversion.
 A daemon that has served needs none of the sidecar's own blobs to restart: the staged bootstrap is
 a copy, and a zran index is only the source of the blob meta file the cache keeps next to its
 layer's data file (`<blob_id>.blob.meta`). A cache entry whose meta blob the backend cannot open

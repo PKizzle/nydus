@@ -763,7 +763,16 @@ impl NydusSnapshotter {
             );
             return Ok(None);
         }
-        let staged = match discovery.resolve(&info.manifest_digest).await {
+        // Held until the daemon is up or failed, so the sidecar sweep sees it starting.
+        let slug = crate::auto_accel_sidecar::slug_for_digest(&info.manifest_digest);
+        let _hold = self.supervisor.hold_accel_work_dir(&slug);
+        let in_use = async || {
+            self.supervisor
+                .live_accel_slugs(false)
+                .await
+                .is_none_or(|live| live.contains(&slug))
+        };
+        let staged = match discovery.resolve(&info.manifest_digest, in_use).await {
             Ok(Some(s)) => s,
             Ok(None) => {
                 // No sidecar for this manifest. If the ref previously resolved

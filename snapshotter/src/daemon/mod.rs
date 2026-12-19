@@ -596,6 +596,28 @@ pub struct DaemonSupervisor {
     /// Daemon records the last read of the records dir could not read, and could not decode.
     records_unreadable: AtomicUsize,
     records_undecodable: AtomicUsize,
+    /// Slugs of the `auto-accel/<slug>` work dirs a Prepare is staging or starting a daemon on,
+    /// with how many Prepares hold each (see [`Self::hold_accel_work_dir`]).
+    accel_holds: Arc<StdMutex<HashMap<String, usize>>>,
+}
+
+/// Marks an `auto-accel/<slug>` work dir in use while held (see
+/// [`DaemonSupervisor::hold_accel_work_dir`]).
+pub struct AccelWorkDirHold {
+    holds: Arc<StdMutex<HashMap<String, usize>>>,
+    slug: String,
+}
+
+impl Drop for AccelWorkDirHold {
+    fn drop(&mut self) {
+        let mut holds = self.holds.lock().unwrap();
+        if let Some(n) = holds.get_mut(&self.slug) {
+            *n -= 1;
+            if *n == 0 {
+                holds.remove(&self.slug);
+            }
+        }
+    }
 }
 
 /// A stopped daemon record whose stage is gone is deleted after this long idle. It outlives its
@@ -648,6 +670,7 @@ impl DaemonSupervisor {
             unswept: StdMutex::new(HashSet::new()),
             records_unreadable: AtomicUsize::new(0),
             records_undecodable: AtomicUsize::new(0),
+            accel_holds: Arc::default(),
         }
     }
 
@@ -1467,6 +1490,45 @@ impl DaemonSupervisor {
         Ok(protected)
     }
 
+    /// Mark the `auto-accel/<slug>` work dir in use until the returned hold drops. A Prepare
+    /// takes it before staging the sidecar and keeps it until its daemon is inserted and
+    /// recorded live (or failed to start), so the sidecar sweep sees a daemon still starting.
+    pub fn hold_accel_work_dir(&self, slug: &str) -> AccelWorkDirHold {
+        *self
+            .accel_holds
+            .lock()
+            .unwrap()
+            .entry(slug.to_string())
+            .or_default() += 1;
+        AccelWorkDirHold {
+            holds: self.accel_holds.clone(),
+            slug: slug.to_string(),
+        }
+    }
+
+    /// Slugs of the `auto-accel/<slug>` work dirs a live daemon serves (an in-memory instance or
+    /// a live record), plus with `starting` the held ones ([`Self::hold_accel_work_dir`]).
+    /// `None` when the records cannot all be read: any of them may be such a daemon.
+    ///
+    /// The holds are read first, then the records and instances: a Prepare inserts and records
+    /// its daemon before it drops its hold, so one that finishes meanwhile is seen.
+    pub async fn live_accel_slugs(&self, starting: bool) -> Option<HashSet<String>> {
+        let mut slugs: HashSet<String> = if starting {
+            self.accel_holds.lock().unwrap().keys().cloned().collect()
+        } else {
+            HashSet::new()
+        };
+        let records = self.complete_daemon_records().await?;
+        slugs.extend(
+            records
+                .iter()
+                .filter(|r| r.live)
+                .filter_map(|r| crate::layout::accel_slug(&r.bootstrap))
+                .map(str::to_string),
+        );
+        Some(slugs)
+    }
+
     /// Probe every live daemon instance's mountpoint and report which mounts
     /// are dead from a consumer's point of view.
     ///
@@ -2070,7 +2132,31 @@ impl DaemonSupervisor {
     /// Return live and persisted daemon records. Live records take precedence
     /// over older persisted records with the same slug.
     pub async fn daemon_records(&self) -> Vec<DaemonStatusRecord> {
-        let mut records = self.read_persisted_records();
+        self.with_live_records(self.read_persisted_records()).await
+    }
+
+    /// [`Self::daemon_records`] with the persisted records read on the blocking pool, or `None`
+    /// when one of them cannot be read or decoded.
+    pub(crate) async fn complete_daemon_records(&self) -> Option<Vec<DaemonStatusRecord>> {
+        let dir = self.record_dir();
+        let read = match blocking::unblock(move || read_record_dir(&dir)).await {
+            Ok(read) => read,
+            Err(e) => {
+                warn!(error = %e, "failed to read daemon records directory");
+                return None;
+            }
+        };
+        self.note_record_read(&read);
+        if !read.complete() {
+            return None;
+        }
+        Some(self.with_live_records(read.records).await)
+    }
+
+    async fn with_live_records(
+        &self,
+        mut records: Vec<DaemonStatusRecord>,
+    ) -> Vec<DaemonStatusRecord> {
         let instances = self.instances.read().await;
         for inst in instances.values() {
             let live = self.record_for_instance(inst, true);

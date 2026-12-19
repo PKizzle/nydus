@@ -84,6 +84,8 @@ pub struct Reconciler {
     /// Allocated bytes of each retained stage, with the `updated_at` of the record it was
     /// measured under: a retained stage has no writer, so it is measured once per retention.
     retained_sizes: std::sync::Mutex<HashMap<String, (i64, u64)>>,
+    /// Sidecar records the last sweep kept for a live or starting mount, so each is logged once.
+    kept_live_sidecars: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Reconciler {
@@ -107,6 +109,7 @@ impl Reconciler {
             refcount_recon: None,
             dead_mounts: std::sync::Mutex::new(HashSet::new()),
             retained_sizes: std::sync::Mutex::new(HashMap::new()),
+            kept_live_sidecars: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -441,6 +444,7 @@ impl Reconciler {
         }
 
         let mut removed = 0usize;
+        let mut kept = HashSet::new();
         for sidecar in sidecars {
             let subject_hex = &sidecar.name[SIDECAR_PREFIX.len()..];
             let subject = format!("sha256:{subject_hex}");
@@ -468,6 +472,32 @@ impl Reconciler {
                     }
                 }
             };
+            // A live mount's daemon rebuild reopens the sidecar's layer and index blobs by path,
+            // and the record is what roots them, so it stays while a mount serves or starts on
+            // its work dir, whatever the reason to delete it. Read right before the delete, so a
+            // daemon started during the sweep is seen.
+            let Some(live) = self.supervisor.live_accel_slugs(true).await else {
+                warn!(
+                    "recon: daemon records not fully readable; skipping sidecar deletions this pass"
+                );
+                break;
+            };
+            if live.contains(&crate::auto_accel_sidecar::slug_for_digest(&subject)) {
+                if !self
+                    .kept_live_sidecars
+                    .lock()
+                    .unwrap()
+                    .contains(&sidecar.name)
+                {
+                    info!(
+                        sidecar = %sidecar.name,
+                        reason,
+                        "recon: keeping auto-accel sidecar record a live mount uses"
+                    );
+                }
+                kept.insert(sidecar.name.clone());
+                continue;
+            }
             // Conditional on the listed target, so a record a conversion repointed
             // since the listing is kept.
             match deps
@@ -491,6 +521,7 @@ impl Reconciler {
                 ),
             }
         }
+        *self.kept_live_sidecars.lock().unwrap() = kept;
         if removed > 0 {
             info!(removed, "recon: orphan sidecar sweep completed");
         }
@@ -1743,6 +1774,225 @@ proc /proc proc rw,nosuid 0 0
         assert_eq!(stats.evictions(crate::retention::Reason::GcMaxBytes), 1);
         let gauges = stats.gauges().unwrap();
         assert_eq!((gauges.retained_stages, gauges.retained_bytes), (0, 0));
+    }
+
+    /// A reconciler over a fake containerd holding one orphan sidecar record per subject, with
+    /// the root it keeps its state under.
+    struct SweepFixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        images: crate::test_containerd::Images,
+        reconciler: Reconciler,
+    }
+
+    fn sidecar_name(subject: &str) -> String {
+        format!("{SIDECAR_PREFIX}{}", &subject["sha256:".len()..])
+    }
+
+    fn sweep_fixture(
+        subjects: &[&str],
+        on_delete: Option<crate::test_containerd::DeleteHook>,
+    ) -> SweepFixture {
+        use crate::content_store::ContentStoreClient;
+        use crate::test_containerd::{FakeContainerd, config, image, serve};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("containerd.sock");
+        let fake = FakeContainerd {
+            images: subjects
+                .iter()
+                .map(|s| {
+                    image(
+                        &sidecar_name(s),
+                        "application/vnd.oci.image.manifest.v1+json",
+                        "sha256:t",
+                    )
+                })
+                .collect(),
+            on_delete,
+            ..Default::default()
+        };
+        let images = serve(&socket, fake);
+        let client = ContentStoreClient::new(&config(&socket, dir.path())).unwrap();
+        let root = dir.path().join("root");
+        let mut snapshotter: crate::config::SnapshotterConfig = toml::from_str("").unwrap();
+        snapshotter.snapshotter.root = root.clone();
+        let reconciler = Reconciler::new(
+            Arc::new(DaemonSupervisor::new(snapshotter)),
+            Arc::new(SnapshotStore::open(&root.join("metadata.fjall")).unwrap()),
+            Duration::from_secs(3600),
+        )
+        .with_sidecar_gc(SidecarGcDeps {
+            content_store: client.clone(),
+            lookup: Arc::new(crate::containerd_lookup::ContainerdLookup::new(client)),
+            content_root: dir.path().to_path_buf(),
+            metrics: Arc::new(crate::metrics::SnapshotterMetrics::new()),
+        });
+        SweepFixture {
+            _dir: dir,
+            root,
+            images,
+            reconciler,
+        }
+    }
+
+    /// The `auto-accel/<id>` work dir of `subject`'s sidecar under `root`, with its stage dir
+    /// (holding `bootstrap`) and, if `backend`, its backend dir.
+    fn accel_work_dir_with(root: &Path, subject: &str, bootstrap: &[u8], backend: bool) -> PathBuf {
+        let work_dir = root
+            .join("auto-accel")
+            .join(crate::auto_accel_sidecar::slug_for_digest(subject));
+        std::fs::create_dir_all(work_dir.join("stage")).unwrap();
+        if backend {
+            std::fs::create_dir_all(work_dir.join("backend")).unwrap();
+        }
+        std::fs::write(work_dir.join("stage/bootstrap"), bootstrap).unwrap();
+        work_dir
+    }
+
+    /// Persist a live daemon record `slug` serving `work_dir`'s staged bootstrap.
+    fn write_live_record(root: &Path, slug: &str, work_dir: &Path) -> PathBuf {
+        let records = root.join("daemons/records");
+        std::fs::create_dir_all(&records).unwrap();
+        let record = records.join(format!("{slug}.json"));
+        let json = serde_json::json!({
+            "image_ref": format!("registry.example/{slug}:1"),
+            "slug": slug,
+            "mountpoint": root.join("daemons").join(slug).join("mnt"),
+            "bootstrap": work_dir.join("stage/bootstrap"),
+            "refcount": 1,
+            "state": "RUNNING",
+            "live": true,
+            "updated_at": unix_now(),
+        });
+        std::fs::write(&record, json.to_string()).unwrap();
+        record
+    }
+
+    /// The orphan sweep keeps a sidecar whose subject image is gone while a live daemon record
+    /// serves its staged bootstrap, and deletes it on the next slow-pass sweep after the mount
+    /// is gone.
+    #[test]
+    fn orphan_sweep_keeps_a_sidecar_a_live_mount_serves() {
+        let subject = format!("sha256:{:064x}", 7);
+        let f = sweep_fixture(&[&subject], None);
+        let work_dir = accel_work_dir_with(&f.root, &subject, b"", true);
+        let record = write_live_record(&f.root, "app", &work_dir);
+        let runtime = compio::runtime::Runtime::new().unwrap();
+
+        runtime
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+        assert_eq!(
+            f.images.lock().unwrap().len(),
+            1,
+            "a served sidecar was deleted"
+        );
+
+        std::fs::remove_file(&record).unwrap();
+        runtime
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+        assert!(f.images.lock().unwrap().is_empty(), "the orphan was kept");
+    }
+
+    /// A live mount whose `backend/` is gone still keeps its sidecar record: whether it is an
+    /// accel mount is decided from the bootstrap path.
+    #[test]
+    fn orphan_sweep_keeps_a_sidecar_whose_backend_dir_is_gone() {
+        let subject = format!("sha256:{:064x}", 7);
+        let f = sweep_fixture(&[&subject], None);
+        let work_dir = accel_work_dir_with(&f.root, &subject, b"", false);
+        write_live_record(&f.root, "app", &work_dir);
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+        assert_eq!(
+            f.images.lock().unwrap().len(),
+            1,
+            "a served sidecar was deleted"
+        );
+    }
+
+    /// A daemon record the sweep cannot decode might be a live mount of the sidecar, so the
+    /// sweep deletes nothing that pass.
+    #[test]
+    fn orphan_sweep_deletes_nothing_while_a_record_is_undecodable() {
+        let subject = format!("sha256:{:064x}", 7);
+        let f = sweep_fixture(&[&subject], None);
+        let records = f.root.join("daemons/records");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::write(records.join("app.json"), b"{ not a record").unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+
+        runtime
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+        assert_eq!(f.images.lock().unwrap().len(), 1, "deleted while blind");
+
+        std::fs::remove_file(records.join("app.json")).unwrap();
+        runtime
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+        assert!(f.images.lock().unwrap().is_empty(), "the orphan was kept");
+    }
+
+    /// The live mounts are read again before each delete: a mount that comes up while the
+    /// sweep runs keeps its sidecar.
+    #[test]
+    fn orphan_sweep_sees_a_mount_started_during_the_sweep() {
+        let (first, second) = (format!("sha256:{:064x}", 7), format!("sha256:{:064x}", 8));
+        let root = Arc::new(std::sync::OnceLock::<PathBuf>::new());
+        let hook_root = root.clone();
+        let hook_second = second.clone();
+        let on_delete: crate::test_containerd::DeleteHook = Arc::new(move |_| {
+            let root = hook_root.get().unwrap();
+            let work_dir = accel_work_dir_with(root, &hook_second, b"", true);
+            write_live_record(root, "late", &work_dir);
+        });
+        let f = sweep_fixture(&[&first, &second], Some(on_delete));
+        root.set(f.root.clone()).unwrap();
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+        let names: Vec<_> = f
+            .images
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        assert_eq!(names, [sidecar_name(&second)]);
+    }
+
+    /// A sidecar whose work dir a Prepare holds, staging it or starting its daemon, is kept
+    /// until the hold drops.
+    #[test]
+    fn orphan_sweep_keeps_a_sidecar_a_starting_mount_holds() {
+        let subject = format!("sha256:{:064x}", 7);
+        let f = sweep_fixture(&[&subject], None);
+        let hold = f
+            .reconciler
+            .supervisor
+            .hold_accel_work_dir(&crate::auto_accel_sidecar::slug_for_digest(&subject));
+        let runtime = compio::runtime::Runtime::new().unwrap();
+
+        runtime
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+        assert_eq!(
+            f.images.lock().unwrap().len(),
+            1,
+            "a held sidecar was deleted"
+        );
+
+        drop(hold);
+        runtime
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+        assert!(f.images.lock().unwrap().is_empty(), "the orphan was kept");
     }
 
     /// The pin pass labels only sidecar records that lack the pin, and keeps
