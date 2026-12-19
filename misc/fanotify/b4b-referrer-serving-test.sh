@@ -12,6 +12,7 @@
 #
 # Needs root, Linux >= 6.14, cargo, and ROOT on ext4 (tmpfs has no pre-content marks).
 set -u
+. "$(dirname "$0")/lib.sh"
 NI=$(realpath "${NYDUS_IMAGE:-./target/release/nydus-image}")
 BLOCK_SIZE="${BLOCK_SIZE:-4096}"
 CARGO="${CARGO:-cargo}"
@@ -29,15 +30,12 @@ OUT=$("$NI" create --fs-version 6 --compressor none --block-size "$BLOCK_SIZE" \
   -B "$ROOT/bootstrap" -D "$ROOT/blobs" "$ROOT/src" 2>&1) || fail "nydus-image create: $OUT"
 [ -n "$(ls "$ROOT/blobs")" ] || fail "no data blob"
 
-NYDUS_IMAGE="$NI" "$CARGO" test -p nydus-snapshotter --lib \
-  daemon::tests::stage_mount_source_stages_a_real_view -- --ignored --exact \
-  || fail "the node view was not staged"
-NYDUS_IMAGE="$NI" NYDUS_E2E_ROOT="$ROOT" "$CARGO" test -p nydus-snapshotter --lib \
-  daemon::e2e_tests::referrer_daemon_serves_every_file -- --ignored --exact --nocapture \
-  || fail "the referrer daemon did not serve every file"
-NYDUS_IMAGE="$NI" NYDUS_E2E_ROOT="$ROOT" "$CARGO" test -p nydus-snapshotter --lib \
-  daemon::e2e_tests::released_stage_starts_warm -- --ignored --exact --nocapture \
-  || fail "a released stage did not start warm"
+NYDUS_IMAGE="$NI" run_one_test "the node view was not staged" "$CARGO" test -p nydus-snapshotter --lib \
+  daemon::tests::stage_mount_source_stages_a_real_view -- --ignored --exact
+NYDUS_IMAGE="$NI" NYDUS_E2E_ROOT="$ROOT" run_one_test "the referrer daemon did not serve every file" \
+  "$CARGO" test -p nydus-snapshotter --lib daemon::e2e_tests::referrer_daemon_serves_every_file -- --ignored --exact --nocapture
+NYDUS_IMAGE="$NI" NYDUS_E2E_ROOT="$ROOT" run_one_test "a released stage did not start warm" \
+  "$CARGO" test -p nydus-snapshotter --lib daemon::e2e_tests::released_stage_starts_warm -- --ignored --exact --nocapture
 if grep -q " $ROOT/" /proc/self/mounts; then
   grep " $ROOT/" /proc/self/mounts
   fail "mount still present under $ROOT"

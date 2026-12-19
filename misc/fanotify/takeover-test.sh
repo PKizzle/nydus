@@ -12,6 +12,7 @@
 #
 # Needs root, Linux >= 6.14, cargo, and ROOT on ext4 (tmpfs has no pre-content marks).
 set -u
+. "$(dirname "$0")/lib.sh"
 NI="${NYDUS_IMAGE:-./target/release/nydus-image}"
 CARGO="${CARGO:-cargo}"
 ROOT="${ROOT:-/var/tmp/takeover}"
@@ -62,8 +63,9 @@ for run in "" "taskset -c 0" "env NYDUS_TAKEOVER_STATE_WITHOUT_BLOB_LIST=1" "env
   "env NYDUS_TAKEOVER_REMOVE_BLOB=$META"; do
   rm -rf "$ROOT/snapshotter"
   [ -f "$ROOT/artifact/backend/$META" ] || cp "$ROOT/out/$META" "$ROOT/artifact/backend/$META"
-  NYDUS_E2E_ROOT="$ROOT" $run "$CARGO" test -p nydus-snapshotter --lib \
-    daemon::tests::fanotify_takeover_serves_uncached_file_data -- --ignored --exact --nocapture
+  # A subshell, so the mounts are cleaned up before a failure ends the script.
+  (NYDUS_E2E_ROOT="$ROOT" run_one_test "the takeover test${run:+ ($run)}" $run "$CARGO" test -p nydus-snapshotter \
+    --lib daemon::tests::fanotify_takeover_serves_uncached_file_data -- --ignored --exact --nocapture)
   rc=$?
   grep " $ROOT/" /proc/self/mounts | awk '{print $2}' | xargs -r -n1 umount -l
   [ $rc = 0 ] || fail "the successor did not serve the taken-over mount${run:+ ($run)}"

@@ -11,6 +11,7 @@
 #
 # Needs root, Linux >= 6.14, cargo, zstd, and ROOT on ext4 (tmpfs has no pre-content marks).
 set -u
+. "$(dirname "$0")/lib.sh"
 # Absolute: cargo runs the test from the crate directory.
 NI=$(realpath "${NYDUS_IMAGE:-./target/release/nydus-image}")
 CARGO="${CARGO:-cargo}"
@@ -67,9 +68,8 @@ for layer in "$R"/layers/*; do
   esac | sha256sum | awk '{print "sha256:" $1}' > "$R/diff-ids/$(basename "$layer")"
 done
 
-NYDUS_IMAGE="$NI" NYDUS_E2E_ROOT="$R" "$CARGO" test -p nydus-snapshotter --lib \
-  daemon::e2e_tests::auto_accel_sidecar_serves_converted_layers -- --ignored --exact --nocapture \
-  || { echo "==== REF LAYER FORMATS: FAIL ===="; exit 1; }
+NYDUS_IMAGE="$NI" NYDUS_E2E_ROOT="$R" run_one_test "the auto-accel sidecar did not serve the converted layers" \
+  "$CARGO" test -p nydus-snapshotter --lib daemon::e2e_tests::auto_accel_sidecar_serves_converted_layers -- --ignored --exact --nocapture
 if grep -q " $R/" /proc/self/mounts; then
   grep " $R/" /proc/self/mounts; echo "==== REF LAYER FORMATS: FAIL (mount left behind) ===="; exit 1
 fi
