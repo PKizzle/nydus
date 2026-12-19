@@ -350,7 +350,12 @@ before each delete, holds first, and deletes nothing in a pass where a daemon re
 read or decoded. A sidecar whose record lost a blob it roots is repaired by the next `Prepare` of
 its image: `AutoAccelDiscovery::resolve` deletes the record (only while it still points at the
 broken manifest and no live mount uses it) and resolves the sidecar again, which pulls it from a
-peer or, without one, falls back to overlay and a fresh conversion.
+peer or, without one, falls back to overlay and a fresh conversion. The same slow pass counts, per
+(mount, blob), the links a rebuild of a live accel mount would fail to open as
+`snapshotter_auto_accel_live_blobs_missing`: each data blob in the bootstrap's blob table, and each
+zran index (separate meta blob) whose blob meta in `daemons/<slug>/stage/` does not load through
+the meta loader (`BlobCompressionContextInfo::new`, read-only). A mount whose bootstrap cannot be
+read counts in `snapshotter_auto_accel_live_mounts_unchecked` instead.
 A daemon that has served needs none of the sidecar's own blobs to restart: the staged bootstrap is
 a copy, and a zran index is only the source of the blob meta file the cache keeps next to its
 layer's data file (`<blob_id>.blob.meta`). A cache entry whose meta blob the backend cannot open
