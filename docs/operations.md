@@ -140,6 +140,13 @@ skips them, and the snapshotter removes one itself when its subject image goes; 
 record without the label and logs how many it pinned. A drop in the total that no
 `removed auto-accel sidecar record` log line explains means something else deleted them.
 
+A node whose sidecar blobs were collected anyway (before the pin, or by hand) keeps its
+accelerated mounts across a snapshotter restart: each daemon serves from the blob meta its cache
+already holds, and logs `meta blob <id> unavailable (...); serving its cached copy` once per layer.
+New containers of such an image get overlay until the sidecar is pulled from a peer or converted
+again. A daemon that never loaded a layer's blob meta, or whose gzip layer is gone too, is
+detached at restart, and its containers fail until kubelet restarts them.
+
 ## Stage retention
 
 With `[snapshotter.cache] retention = true`, the node view and caches of a released fanotify image

@@ -6546,6 +6546,11 @@ mod tests {
     /// `artifact/backend/` of a zran image, laid out as an auto-accel sidecar.
     /// With `NYDUS_TAKEOVER_STATE_WITHOUT_BLOB_LIST` set, the successor starts
     /// from the state as releases up to 3.3.0 saved it.
+    /// With `NYDUS_TAKEOVER_REMOVE_BLOB` naming a file of the backend dir (a zran
+    /// index blob), the predecessor reads a file before it is killed and the
+    /// file is removed before the successor starts, as containerd's garbage
+    /// collector removes a sidecar's blobs: the successor serves from the blob
+    /// meta the predecessor cached.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs root, Linux >= 6.14 and an ext4 work dir; run misc/fanotify/takeover-test.sh"]
@@ -6579,6 +6584,10 @@ mod tests {
                         "k1",
                     ))
                     .unwrap();
+                // Loads the blob meta into the cache, as any daemon that served a read has.
+                if std::env::var_os("NYDUS_TAKEOVER_REMOVE_BLOB").is_some() {
+                    fs::read(handle.mountpoint().join("passwd")).unwrap();
+                }
                 println!("PREDECESSOR_READY {}", handle.mountpoint().display());
                 // Stdin closes when the test asks for a graceful exit.
                 let _ = io::Read::read_to_end(&mut io::stdin(), &mut Vec::new());
@@ -6694,6 +6703,9 @@ mod tests {
             None
         };
         assert_eq!(mount_fstype_at(&mountpoint).as_deref(), Some("erofs"));
+        if let Some(blob) = std::env::var_os("NYDUS_TAKEOVER_REMOVE_BLOB") {
+            fs::remove_file(root.join("artifact/backend").join(blob)).unwrap();
+        }
         // An upgrade from a release whose saved state has no blob list.
         if std::env::var_os("NYDUS_TAKEOVER_STATE_WITHOUT_BLOB_LIST").is_some() {
             let state_path = supervisor().failover_state_path(&fd_name);
