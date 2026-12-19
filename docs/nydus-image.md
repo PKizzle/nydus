@@ -280,7 +280,19 @@ nydus-image unpack --blob-dir=image/ image/bootstrap --output tmp.tar
 
 # use backend config file to specify remote storage for RAFS data blobs
 nydus-image unpack --backend-type oss --backend-config-file example-oss.config image/bootstrap --output tmp.tar
+
+# refuse to write more than 10 GiB of tar
+nydus-image unpack --blob-dir=image/ --max-output-size 10737418240 image/bootstrap --output tmp.tar
 ```
+
+The bootstrap decides how much `unpack` writes, and a few deduplicated chunks can stand for a file
+of any declared size. The output is therefore bounded by what the bootstrap declares, counted the
+way the tar is written: a header for every entry, the data of each regular file once per inode
+(further hard links to it carry none), a PAX extension only for an entry whose path or link target
+is longer than 100 bytes or that has xattrs, and the end-of-archive blocks. Nothing past that
+bound is written. `--max-output-size` adds a ceiling: a bootstrap declaring more is refused before
+the output file is created. Entry paths containing `..` are refused too, and sockets, which a tar
+cannot hold, are skipped with a warning.
 
 ## Compact Nydus Image
 `nydus-image` tool supports to compact Nydus image for

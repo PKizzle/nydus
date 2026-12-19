@@ -166,7 +166,7 @@ impl InodeWrapper {
         match self {
             InodeWrapper::V5(i) => i.is_blkdev(),
             InodeWrapper::V6(i) => i.is_blkdev(),
-            InodeWrapper::Ref(_i) => unimplemented!(),
+            InodeWrapper::Ref(i) => i.as_inode().is_blkdev(),
         }
     }
 
@@ -175,7 +175,7 @@ impl InodeWrapper {
         match self {
             InodeWrapper::V5(i) => i.is_fifo(),
             InodeWrapper::V6(i) => i.is_fifo(),
-            InodeWrapper::Ref(_i) => unimplemented!(),
+            InodeWrapper::Ref(i) => i.as_inode().is_fifo(),
         }
     }
 
@@ -794,6 +794,17 @@ mod tests {
     };
 
     #[test]
+    fn test_ref_inode_reports_its_file_type() {
+        // `nydus-image unpack` asks this of every inode that is not a socket, link, directory
+        // or regular file.
+        let wrapper = InodeWrapper::from_inode_info(Arc::new(CachedInodeV5::default()));
+        assert!(!wrapper.is_fifo());
+        assert!(!wrapper.is_blkdev());
+        assert!(!wrapper.is_chrdev());
+        assert!(!wrapper.is_sock());
+    }
+
+    #[test]
     fn test_inode_wrapper() {
         let mut wrapper_v5 = InodeWrapper::new(RafsVersion::V5);
         let mut wrapper_v6 = InodeWrapper::new(RafsVersion::V6);
@@ -953,20 +964,6 @@ mod tests {
     fn test_set_mode_ref() {
         let mut wrapper_mock = InodeWrapper::from_inode_info(Arc::new(MockInode::default()));
         wrapper_mock.set_mode(0x0000_0001);
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_is_blk_dev_ref() {
-        let wrapper_mock = InodeWrapper::from_inode_info(Arc::new(MockInode::default()));
-        wrapper_mock.is_blkdev();
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_is_fifo_ref() {
-        let wrapper_mock = InodeWrapper::from_inode_info(Arc::new(MockInode::default()));
-        wrapper_mock.is_fifo();
     }
 
     #[test]

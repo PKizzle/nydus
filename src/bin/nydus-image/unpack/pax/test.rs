@@ -318,3 +318,21 @@ fn test_set_link_keeps_target_bytes() {
         assert_eq!(stored, target);
     }
 }
+
+#[test]
+fn test_set_path_refuses_parent_components() {
+    use std::path::Path;
+
+    // A bootstrap is untrusted: a dirent named `..` or `../x` must not put an entry
+    // outside the archive root, whether its path fits the header or needs a PAX record.
+    let long = format!("/{}/../../../etc/passwd", "d".repeat(120));
+    for path in ["/a/../../etc/passwd", "/../x", long.as_str()] {
+        let mut header = tar::Header::new_ustar();
+        assert!(
+            super::PAXUtil::set_path(&mut header, Path::new(path)).is_err(),
+            "{path} must be refused"
+        );
+    }
+    let mut header = tar::Header::new_ustar();
+    super::PAXUtil::set_path(&mut header, Path::new("/a/./b")).unwrap();
+}

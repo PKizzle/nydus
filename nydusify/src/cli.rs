@@ -304,6 +304,7 @@ pub struct ConvertArgs {
     pub with_referrer: bool,
     #[arg(long, env = "OCI")]
     pub oci: bool,
+    /// Convert a nydus image back into an OCI image (experimental).
     #[arg(long, env = "REVERSE")]
     pub reverse: bool,
     #[arg(long = "fs-version", env = "FS_VERSION", default_value = "6")]

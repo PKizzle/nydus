@@ -118,6 +118,17 @@ jobs:
           sudo chmod +x /usr/local/bin/fsck.erofs
           sudo docker run -d --restart=always -p 5000:5000 registry
           sudo mkdir convert-zran
+          # Layer digests of an image in the local registry (its linux/amd64 manifest).
+          layer_digests() {
+            local accept='application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json'
+            local m ref=$2
+            m=$(curl -sf -H "Accept: $accept" localhost:5000/v2/$1/manifests/$ref | head -c 1M)
+            if echo "$m" | jq -e '.manifests' >/dev/null; then
+              ref=$(echo "$m" | jq -r '[.manifests[] | select(.platform.architecture == "amd64")][0].digest')
+              m=$(curl -sf -H "Accept: $accept" localhost:5000/v2/$1/manifests/$ref | head -c 1M)
+            fi
+            echo "$m" | jq -c '[.layers[].digest]'
+          }
           for I in $(cat ${{ env.IMAGE_LIST_PATH }}); do
             echo "converting $I:latest to $I:nydus-nightly-oci-ref"
             ghcr_repo=${{ env.REGISTRY }}/${GITHUB_REPOSITORY,,}
@@ -160,6 +171,17 @@ jobs:
             # implementation's nested layout and is never created here.
             sudo fsck.erofs -d1 ./output/bootstrap
             sudo rm -rf ./output
+
+            # reverse: the original layers come back byte for byte
+            sudo nydusify convert --reverse \
+                 --source localhost:5000/$I:nydus-nightly-oci-ref \
+                 --target localhost:5000/$I:reverse-oci-ref \
+                 --plain-http \
+                 --platform linux/amd64
+            want=$(layer_digests $I latest)
+            got=$(layer_digests $I reverse-oci-ref)
+            echo "source layers $want, reversed $got"
+            test -n "$want" && test "$want" = "$got"
           done
       - name: Save Nydusify Metric
         uses: actions/upload-artifact@v6
@@ -233,6 +255,22 @@ jobs:
             # implementation's nested layout and is never created here.
             sudo fsck.erofs -d1 ./output/bootstrap
             sudo rm -rf ./output
+
+            # reverse: a standard-mode image comes back as one layer whose diff id is its
+            # decompressed digest
+            sudo rm -rf ./tmp
+            sudo nydusify convert --reverse \
+                 --source localhost:5000/$I:nydus-nightly-v6 \
+                 --target localhost:5000/$I:reverse-v6 \
+                 --plain-http \
+                 --platform linux/amd64
+            accept='application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
+            curl -sf -H "Accept: $accept" localhost:5000/v2/$I/manifests/reverse-v6 | head -c 1M > reverse.json
+            jq -e '.layers | length == 1' reverse.json
+            layer=$(jq -r '.layers[0].digest' reverse.json)
+            config=$(jq -r '.config.digest' reverse.json)
+            diff_id=$(curl -sf localhost:5000/v2/$I/blobs/$config | head -c 1M | jq -r '.rootfs.diff_ids[0]')
+            test "sha256:$(curl -sf localhost:5000/v2/$I/blobs/$layer | gzip -dc | sha256sum | cut -d' ' -f1)" = "$diff_id"
           done
       - name: Save Nydusify Metric
         uses: actions/upload-artifact@v6

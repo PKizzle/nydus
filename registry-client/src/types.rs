@@ -35,6 +35,8 @@ pub const MEDIA_TYPE_DOCKER_CONFIG: &str = "application/vnd.docker.container.ima
 /// Docker gzip-compressed tar layer media type.
 pub const MEDIA_TYPE_DOCKER_LAYER_TAR_GZIP: &str =
     "application/vnd.docker.image.rootfs.diff.tar.gzip";
+/// Docker uncompressed tar layer media type.
+pub const MEDIA_TYPE_DOCKER_LAYER_TAR: &str = "application/vnd.docker.image.rootfs.diff.tar";
 /// Raw blob media type (used as the Accept header for blob GETs).
 pub const MEDIA_TYPE_OCTET_STREAM: &str = "application/octet-stream";
 

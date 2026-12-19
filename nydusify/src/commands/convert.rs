@@ -237,6 +237,9 @@ pub async fn run(args: ConvertArgs) -> Result<()> {
 }
 
 pub fn plan(args: &ConvertArgs) -> Result<ConvertPlan> {
+    if args.reverse {
+        crate::engine::reverse::validate_args(args)?;
+    }
     let sources: Vec<SourceSpec> = args
         .source
         .iter()

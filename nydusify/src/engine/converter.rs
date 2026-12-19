@@ -146,6 +146,9 @@ struct ConversionOutput {
 /// Run the full convert pipeline. `workspace` is a temp dir under `--work-dir`.
 pub async fn run_conversion(request: &ConvertRequest, workspace: &Path) -> Result<()> {
     reject_unsupported(request)?;
+    if request.mode == ConversionMode::Reverse {
+        return crate::engine::reverse::run(request, workspace).await;
+    }
     let started = std::time::Instant::now();
 
     // Both are `None` when every `--source` is a local directory: there is no source image to
@@ -191,12 +194,13 @@ pub async fn run_conversion(request: &ConvertRequest, workspace: &Path) -> Resul
 
     // Resolve which platforms to convert from the top-level source reference.
     let plan = match (&source_client, &source_ref) {
-        (Some(client), Some(source_ref)) => {
+        // An archive source holds one image, so there is no index to ask a registry about.
+        (Some(client), Some(source_ref)) if request.source_archive.is_none() => {
             let same_repo = same_registry && source_ref.repo == target_ref.repo;
             resolve_platform_plan(request, client, source_ref, same_repo).await?
         }
-        // Directory-only: there is no index to enumerate, and a multi-platform selection was
-        // refused at plan time, so `--platform` (or the host default) is the whole answer.
+        // Directory-only or archive: there is no index to enumerate, and a multi-platform
+        // selection was refused earlier, so `--platform` (or the host default) is the whole answer.
         _ => PlatformPlan {
             selectors: parse_platform_list(&request.platforms)?,
         },
@@ -565,9 +569,6 @@ async fn convert_one_platform(
 /// Reject unsupported options with explicit errors instead of silently
 /// mis-converting.
 fn reject_unsupported(request: &ConvertRequest) -> Result<()> {
-    if request.mode == ConversionMode::Reverse {
-        bail!("--reverse (nydus->OCI) conversion is not yet supported by nydusify-rs (follow-up)");
-    }
     // --source-archive/--target-archive read and write OCI layout tarballs; see
     // engine::oci_archive. Multi-platform is registry-only: an archive holds one
     // image, so there is no index to assemble into.
@@ -576,6 +577,14 @@ fn reject_unsupported(request: &ConvertRequest) -> Result<()> {
     {
         bail!(
             "--target-archive writes a single image, so it cannot be combined with \
+             --all-platforms or a multi-platform --platform list"
+        );
+    }
+    if request.source_archive.is_some()
+        && (request.all_platforms || request.platforms.contains(','))
+    {
+        bail!(
+            "--source-archive reads a single image, so it cannot be combined with \
              --all-platforms or a multi-platform --platform list"
         );
     }
@@ -938,7 +947,9 @@ fn real_image_entries(entries: &[Descriptor]) -> Vec<&Descriptor> {
 /// missing either is not one this can speak for, so the caller keeps whatever
 /// it had. `variant` and `os.version` are optional and carried through when
 /// present.
-fn platform_from_config(config_bytes: &[u8]) -> Option<registry_client::types::Platform> {
+pub(crate) fn platform_from_config(
+    config_bytes: &[u8],
+) -> Option<registry_client::types::Platform> {
     let config: serde_json::Value = serde_json::from_slice(config_bytes).ok()?;
     let string_field = |key: &str| {
         config
@@ -957,7 +968,7 @@ fn platform_from_config(config_bytes: &[u8]) -> Option<registry_client::types::P
 }
 
 /// `os/arch[/variant]`, for log lines.
-fn format_platform(p: &registry_client::types::Platform) -> String {
+pub(crate) fn format_platform(p: &registry_client::types::Platform) -> String {
     match p.variant.as_deref().filter(|v| !v.is_empty()) {
         Some(v) => format!("{}/{}/{}", p.os, p.architecture, v),
         None => format!("{}/{}", p.os, p.architecture),
@@ -2022,6 +2033,43 @@ fn link_or_copy(target: &Path, link: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_archive_source_is_one_platform() {
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+        let archive = tempfile::NamedTempFile::new().unwrap();
+        let archive = archive.path().to_str().unwrap();
+        for extra in [
+            &["--all-platforms"][..],
+            &["--platform", "linux/amd64,linux/arm64"],
+        ] {
+            let mut argv = vec![
+                "nydusify",
+                "convert",
+                "--source",
+                "localhost/app:v1-nydus",
+                "--target",
+                "localhost/app:v1",
+                "--source-archive",
+                archive,
+                "--nydus-image",
+                "nydus-image",
+            ];
+            argv.extend_from_slice(extra);
+            let Commands::Convert(args) = Cli::parse_from(argv).command else {
+                panic!("expected convert")
+            };
+            let plan = crate::commands::convert::plan(&args).unwrap();
+            let request = ConvertRequest::from_convert_args(&args, &plan, String::new()).unwrap();
+            let err = reject_unsupported(&request).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("--source-archive reads a single image"),
+                "{extra:?}: {err:#}"
+            );
+        }
+    }
 
     fn to_strings(args: &[OsString]) -> Vec<String> {
         args.iter()

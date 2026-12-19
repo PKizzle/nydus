@@ -49,7 +49,8 @@ impl SectionBuilder for OCISocketBuilder {
         InodeWrapper::from_inode_info(node).is_sock()
     }
 
-    fn build(&self, _: Arc<dyn RafsInodeExt>, _: &Path) -> Result<Vec<TarSection>> {
+    fn build(&self, _: Arc<dyn RafsInodeExt>, path: &Path) -> Result<Vec<TarSection>> {
+        warn!("skipping socket {:?}: a tar archive cannot hold one", path);
         Ok(Vec::new())
     }
 }
@@ -611,6 +612,15 @@ impl Util {
     fn normalize_path(path: &Path) -> Result<PathBuf> {
         fn end_with_slash(p: &Path) -> bool {
             p.as_os_str().as_bytes().last() == Some(&b'/')
+        }
+
+        // Paths come from untrusted dirent names. The tar crate refuses `..` only in the
+        // header field, not in the PAX record that carries a long path, so check here.
+        if path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            bail!("path {:?} leaves the archive root", path);
         }
 
         let mut normalized = if path.has_root() {
