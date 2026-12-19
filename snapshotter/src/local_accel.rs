@@ -106,8 +106,8 @@ pub struct LocalAccelConfig {
     pub sched: SchedClass,
     /// `nice` level when `sched` is `Idle`.
     pub nice: i32,
-    /// Run each `nydus-image` subprocess without capabilities, with `no_new_privs` and under
-    /// Landlock (Linux only; see [`sandbox`]).
+    /// Run each `nydus-image` subprocess with no capability but `CAP_DAC_READ_SEARCH`, with
+    /// `no_new_privs` and under Landlock (Linux only; see [`sandbox`]).
     pub sandbox: bool,
 }
 
@@ -519,16 +519,18 @@ fn stage_blob(src: &Path, dst: &Path, what: &str) -> Result<()> {
 }
 
 /// Confinement for the converter subprocesses. They parse untrusted gzip, zstd and tar layers as
-/// root, so each one drops every capability and gets `no_new_privs` and a Landlock domain that
-/// allows reading its inputs and the system directories the `SchedClass` wrappers and the dynamic
-/// loader need, and writing only the per-image work dir. TCP bind/connect (ABI 4) and signals and
-/// abstract unix sockets leaving the domain (ABI 6) are denied too. Enforcement is best-effort by
-/// kernel ABI: rights the running kernel does not know are dropped, never an error. A Landlock
-/// call failing on a kernel that has Landlock is an error, and that conversion fails.
+/// root, so each one drops every capability but `CAP_DAC_READ_SEARCH` and gets `no_new_privs`
+/// and a Landlock domain that allows reading its inputs and the system directories the
+/// `SchedClass` wrappers and the dynamic loader need, and writing only the per-image work dir.
+/// TCP bind/connect (ABI 4) and signals and abstract unix sockets leaving the domain (ABI 6) are
+/// denied too. Enforcement is best-effort by kernel ABI: rights the running kernel does not know
+/// are dropped, never an error. A Landlock call failing on a kernel that has Landlock is an
+/// error, and that conversion fails.
 ///
-/// The subprocess keeps uid 0 because the snapshotter root is private to root (`0700`), but it
-/// needs no capability: everything it opens is owned by root and grants its owner access. There
-/// is no seccomp filter. Module loading, kexec, mount, swapon and reboot all need a capability,
+/// The subprocess keeps uid 0 because the snapshotter root is private to root (`0700`). Inside a
+/// standard install it needs no capability, since everything it opens is root-owned; it keeps
+/// `CAP_DAC_READ_SEARCH` for a binary or inputs under directories root does not own. There is no
+/// seccomp filter. Module loading, kexec, mount, swapon and reboot all need a capability,
 /// ptrace needs one against any process holding more than it does, and Landlock confines ptrace
 /// to its own domain.
 #[cfg(target_os = "linux")]
@@ -582,14 +584,14 @@ mod sandbox {
             let abi = kernel_abi();
             if abi == ABI::Unsupported {
                 tracing::info!(
-                    "nydus-image sandbox: Landlock unavailable on this kernel, enforcing no capabilities and no_new_privs only"
+                    "nydus-image sandbox: Landlock unavailable on this kernel, enforcing CAP_DAC_READ_SEARCH only and no_new_privs"
                 );
             } else {
                 tracing::info!(
                     landlock_abi = ?abi,
                     tcp_denied = abi >= ABI::V4,
                     signals_and_abstract_sockets_scoped = abi >= ABI::V6,
-                    "nydus-image sandbox: no capabilities, no_new_privs + Landlock filesystem confinement"
+                    "nydus-image sandbox: CAP_DAC_READ_SEARCH only, no_new_privs + Landlock filesystem confinement"
                 );
             }
         });
@@ -613,18 +615,24 @@ mod sandbox {
 
     const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
-    /// Drop every capability for good, in the forked child before exec. The bounding set goes
-    /// first, because dropping from it needs `CAP_SETPCAP` and an exec as uid 0 is granted the
-    /// whole bounding set; then the ambient set, then the effective, permitted and inheritable
-    /// sets. A caller that is not root and lacks `CAP_SETPCAP` keeps its bounding set: under
-    /// `no_new_privs` its exec gains nothing from it. Syscalls only, nothing allocates.
+    /// `CAP_DAC_READ_SEARCH`, the one capability the subprocess keeps: uid 0 reaches its binary
+    /// and inputs through directories it may not own (a checkout under a user's home, say).
+    /// Landlock still bounds what it can read.
+    const CAP_DAC_READ_SEARCH: u32 = 2;
+
+    /// Drop every capability but [`CAP_DAC_READ_SEARCH`] for good, in the forked child before
+    /// exec. The bounding set goes first, because dropping from it needs `CAP_SETPCAP` and an
+    /// exec as uid 0 is granted the whole bounding set; then the ambient and inheritable sets,
+    /// and effective and permitted down to `CAP_DAC_READ_SEARCH` if held. A caller that is not
+    /// root and lacks `CAP_SETPCAP` keeps its bounding set: under `no_new_privs` its exec gains
+    /// nothing from it. Syscalls only, nothing allocates.
     fn drop_capabilities() -> io::Result<()> {
         // SAFETY: prctl and geteuid take and return integers only.
         unsafe {
             let mut cap = 0;
             // PR_CAPBSET_READ fails with EINVAL past the last capability the kernel knows.
             while libc::prctl(libc::PR_CAPBSET_READ, cap) >= 0 {
-                if libc::prctl(libc::PR_CAPBSET_DROP, cap) < 0 {
+                if cap != CAP_DAC_READ_SEARCH && libc::prctl(libc::PR_CAPBSET_DROP, cap) < 0 {
                     let e = io::Error::last_os_error();
                     if e.raw_os_error() != Some(libc::EPERM) || libc::geteuid() == 0 {
                         return Err(e);
@@ -648,20 +656,35 @@ mod sandbox {
             version: LINUX_CAPABILITY_VERSION_3,
             pid: 0,
         };
-        let data = [CapData {
+        let mut data = [CapData {
             effective: 0,
             permitted: 0,
             inheritable: 0,
         }; 2];
-        // SAFETY: version 3 takes a header and two data structs, both of which outlive the call.
+        // SAFETY: version 3 takes a header and two data structs, both of which outlive the calls.
+        if unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let keep = 1u32 << CAP_DAC_READ_SEARCH;
+        data[0] = CapData {
+            effective: data[0].effective & keep,
+            permitted: data[0].permitted & keep,
+            inheritable: 0,
+        };
+        data[1] = CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        };
+        // SAFETY: as above.
         if unsafe { libc::syscall(libc::SYS_capset, &mut header, data.as_ptr()) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
 
-    /// Make `cmd` drop every capability and confine itself before exec: read-only (plus execute) on `read` and
-    /// [`SYSTEM_PATHS`], full access under `write_dir`, nothing else.
+    /// Make `cmd` drop its capabilities and confine itself before exec: read-only (plus execute)
+    /// on `read` and [`SYSTEM_PATHS`], full access under `write_dir`, nothing else.
     ///
     /// The ruleset and its path fds are built here, in the parent; the child only calls
     /// `landlock_restrict_self`, because nothing between fork and exec may allocate.
@@ -901,12 +924,12 @@ mod tests {
         assert!(stderr.contains("Permission denied"), "stderr: {stderr}");
     }
 
-    /// A child under the sandbox holds no capability: none effective, permitted, inheritable or
-    /// ambient, and, when the test runs as root, an empty bounding set, so its exec as uid 0
-    /// regains nothing.
+    /// A child under the sandbox holds no capability but `CAP_DAC_READ_SEARCH`: in its
+    /// effective, permitted and, when the test runs as root, bounding sets, so its exec as uid 0
+    /// regains nothing else. Inheritable and ambient are empty.
     #[cfg(target_os = "linux")]
     #[test]
-    fn sandbox_drops_every_capability() {
+    fn sandbox_keeps_only_dac_read_search() {
         let work = tempfile::tempdir().unwrap();
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "grep ^Cap /proc/self/status"]);
@@ -926,7 +949,12 @@ mod tests {
             if name == "CapBnd" && !root {
                 continue;
             }
-            assert_eq!(u64::from_str_radix(mask.trim(), 16).unwrap(), 0, "{line}");
+            let allowed = match name {
+                "CapInh" | "CapAmb" => 0,
+                _ => 1 << 2,
+            };
+            let mask = u64::from_str_radix(mask.trim(), 16).unwrap();
+            assert_eq!(mask & !allowed, 0, "{line}");
             checked += 1;
         }
         assert!(checked >= 4, "capability lines missing: {status}");
@@ -952,6 +980,13 @@ mod tests {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
+        // Run as root, everything below sits in a directory owned by someone else, as in a
+        // checkout under a user's home: reached only through CAP_DAC_READ_SEARCH.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            std::os::unix::fs::chown(tmp.path(), Some(65534), Some(65534)).unwrap();
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let outside = tempfile::tempdir().unwrap();
         let work = tmp.path().join("work");
         let bin = work.join("bin/nydus-image");
