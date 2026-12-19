@@ -79,6 +79,11 @@ pub async fn run(args: ChunkdictArgs) -> Result<()> {
     // so the work dir has to be absolute before it is composed in.
     let work_dir = std::path::absolute(&args.work_dir)
         .with_context(|| format!("resolve --work-dir {}", args.work_dir.display()))?;
+    let workspace = tempfile::Builder::new()
+        .prefix("nydusify-chunkdict-")
+        .tempdir_in(&work_dir)
+        .with_context(|| format!("create workspace in {}", work_dir.display()))?;
+    let work_dir = workspace.path();
 
     let source_plain_http = args.plain_http || args.source_plain_http;
     let target_plain_http = args.plain_http || args.target_plain_http;
@@ -86,7 +91,7 @@ pub async fn run(args: ChunkdictArgs) -> Result<()> {
     // (1) Stage every source bootstrap under the name nydus-image parses.
     let mut staged = Vec::with_capacity(sources.len());
     for source in &sources {
-        staged.push(stage_source(source, &args, source_plain_http, &work_dir).await?);
+        staged.push(stage_source(source, &args, source_plain_http, work_dir).await?);
     }
 
     // (2) Train the dictionary.
@@ -95,7 +100,7 @@ pub async fn run(args: ChunkdictArgs) -> Result<()> {
     run_chunkdict_generate(
         &args.nydus_image,
         &chunkdict_bootstrap,
-        &work_dir,
+        work_dir,
         &output_json,
         &staged,
     )?;
@@ -137,7 +142,7 @@ pub async fn run(args: ChunkdictArgs) -> Result<()> {
         target_plain_http,
         &blob_ids,
         &chunkdict_bootstrap,
-        &work_dir,
+        work_dir,
     )
     .await
 }

@@ -55,6 +55,8 @@ pub struct SidecarGcDeps {
     pub content_store: crate::content_store::ContentStoreClient,
     pub lookup: Arc<crate::containerd_lookup::ContainerdLookup>,
     pub content_root: PathBuf,
+    /// Receives the sidecar record counts of each sweep.
+    pub metrics: Arc<crate::metrics::SnapshotterMetrics>,
 }
 
 /// Reconciler that periodically checks and repairs system state.
@@ -391,7 +393,6 @@ impl Reconciler {
         let Some(deps) = &self.sidecar_gc else {
             return Ok(());
         };
-        const SIDECAR_PREFIX: &str = "nydus.auto-accel.local/sidecar:";
 
         let images = match deps.content_store.images_list().await {
             Ok(images) => images,
@@ -404,6 +405,8 @@ impl Reconciler {
             .iter()
             .filter(|img| img.name.starts_with(SIDECAR_PREFIX))
             .collect();
+        let pinned = pin_sidecar_records(&deps.content_store, &images).await;
+        deps.metrics.set_sidecar_records(sidecars.len(), pinned);
         if sidecars.is_empty() {
             return Ok(());
         }
@@ -1195,6 +1198,47 @@ fn dead_mount_transitions<'a>(
     (newly_dead, recovered)
 }
 
+/// Name prefix of the auto-accel sidecar Image records.
+const SIDECAR_PREFIX: &str = "nydus.auto-accel.local/sidecar:";
+
+/// Add CRI's pin label to every sidecar record in `images` that lacks it, so
+/// kubelet's image GC never deletes one: no container uses a sidecar, so its
+/// age-based GC otherwise would, under a running subject image. The
+/// reconciler's sidecar sweep owns their lifecycle instead. Other records are
+/// left alone. Returns how many sidecar records are pinned afterwards.
+async fn pin_sidecar_records(
+    content_store: &crate::content_store::ContentStoreClient,
+    images: &[crate::containerd_lookup::ImageRecord],
+) -> usize {
+    use crate::content_store::{CRI_PINNED_LABEL, CRI_PINNED_VALUE};
+    let mut pinned = 0;
+    let mut newly = 0;
+    for sidecar in images.iter().filter(|i| i.name.starts_with(SIDECAR_PREFIX)) {
+        if sidecar.labels.get(CRI_PINNED_LABEL).map(String::as_str) == Some(CRI_PINNED_VALUE) {
+            pinned += 1;
+            continue;
+        }
+        match content_store.images_pin(&sidecar.name).await {
+            Ok(()) => {
+                pinned += 1;
+                newly += 1;
+            }
+            Err(e) => warn!(
+                sidecar = %sidecar.name,
+                error = %format_args!("{e:#}"),
+                "recon: failed to pin auto-accel sidecar record"
+            ),
+        }
+    }
+    if newly > 0 {
+        info!(
+            pinned = newly,
+            "recon: pinned auto-accel sidecar records against kubelet image GC"
+        );
+    }
+    pinned
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1664,5 +1708,58 @@ proc /proc proc rw,nosuid 0 0
         assert_eq!(stats.evictions(crate::retention::Reason::GcMaxBytes), 1);
         let gauges = stats.gauges().unwrap();
         assert_eq!((gauges.retained_stages, gauges.retained_bytes), (0, 0));
+    }
+
+    /// The pin pass labels only sidecar records that lack the pin, and keeps
+    /// their other labels.
+    #[test]
+    fn pin_pass_pins_only_unpinned_sidecars_and_keeps_other_labels() {
+        use crate::content_store::{CRI_PINNED_LABEL, CRI_PINNED_VALUE, ContentStoreClient};
+        use crate::test_containerd::{FakeContainerd, config, image, serve};
+
+        const ROLE: &str = "containerd.io/snapshot/nydus.auto-accel.role";
+        let record = |name: &str, labels: &[(&str, &str)]| {
+            let mut record = image(
+                name,
+                "application/vnd.oci.image.manifest.v1+json",
+                "sha256:t",
+            );
+            record.labels = labels
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            record
+        };
+        let unpinned = format!("{SIDECAR_PREFIX}aa");
+        let pinned = format!("{SIDECAR_PREFIX}bb");
+        let fake = FakeContainerd {
+            images: vec![
+                record(&unpinned, &[(ROLE, "manifest")]),
+                record(&pinned, &[(CRI_PINNED_LABEL, CRI_PINNED_VALUE)]),
+                record("reg/app:1", &[("other", "x")]),
+            ],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("containerd.sock");
+        let images = serve(&socket, fake);
+        let client = ContentStoreClient::new(&config(&socket, dir.path())).unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        for _ in 0..2 {
+            let listed = runtime.block_on(client.images_list()).unwrap();
+            assert_eq!(runtime.block_on(pin_sidecar_records(&client, &listed)), 2);
+        }
+
+        let images = images.lock().unwrap();
+        let labels = |name: &str| &images.iter().find(|i| i.name == name).unwrap().labels;
+        let pin = |name: &str| labels(name).get(CRI_PINNED_LABEL).map(String::as_str);
+        assert_eq!(pin(&unpinned), Some(CRI_PINNED_VALUE));
+        assert_eq!(
+            labels(&unpinned).get(ROLE).map(String::as_str),
+            Some("manifest")
+        );
+        assert_eq!(pin(&pinned), Some(CRI_PINNED_VALUE));
+        assert_eq!(pin("reg/app:1"), None);
+        assert_eq!(labels("reg/app:1").len(), 1);
     }
 }

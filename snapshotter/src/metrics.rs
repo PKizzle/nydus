@@ -37,6 +37,10 @@ pub struct SnapshotterMetrics {
     /// only once it holds a value, so a "never probed" node is distinguishable
     /// from a failing one by the metric's absence.
     peer_mirror_selfcheck_ok: Mutex<Option<bool>>,
+    /// Auto-accel sidecar Image records, and how many of them carry CRI's pin
+    /// label, as of the reconciler's last sidecar sweep. `None` until a sweep
+    /// listed the records.
+    sidecar_records: Mutex<Option<(usize, usize)>>,
     /// Snapshot removals where the owning daemon could not be resolved due to
     /// an error (store stat / meta-chain walk failed): each one is a refcount
     /// release that never happened. The reconciler's clamp pass repairs the
@@ -99,6 +103,7 @@ impl SnapshotterMetrics {
             started_at: Instant::now(),
             snapshot_operations: Mutex::new(BTreeMap::new()),
             peer_mirror_selfcheck_ok: Mutex::new(None),
+            sidecar_records: Mutex::new(None),
             daemon_release_missing_total: AtomicU64::new(0),
             ambiguous_chain_total: AtomicU64::new(0),
             unapplied_chain_refused_total: AtomicU64::new(0),
@@ -140,6 +145,15 @@ impl SnapshotterMetrics {
     pub fn set_peer_mirror_selfcheck(&self, ok: bool) {
         if let Ok(mut slot) = self.peer_mirror_selfcheck_ok.lock() {
             *slot = Some(ok);
+        }
+    }
+
+    /// Record the sidecar Image records the reconciler's sweep found: `total`,
+    /// of which `pinned` carry CRI's pin label. Feeds the
+    /// `snapshotter_auto_accel_sidecar_records` gauges.
+    pub fn set_sidecar_records(&self, total: usize, pinned: usize) {
+        if let Ok(mut slot) = self.sidecar_records.lock() {
+            *slot = Some((total, pinned));
         }
     }
 
@@ -226,6 +240,7 @@ impl SnapshotterMetrics {
         self.render_process_metrics(&mut out);
         self.render_cache_metrics(&mut out, cache);
         self.render_peer_mirror_selfcheck(&mut out);
+        self.render_sidecar_records(&mut out);
         self.render_release_missing(&mut out);
         self.render_ambiguous_chain(&mut out);
         self.render_auto_zran(&mut out);
@@ -323,6 +338,32 @@ impl SnapshotterMetrics {
             );
             push_metric(out, "snapshotter_peer_mirror_selfcheck_ok", ok as u64);
         }
+    }
+
+    /// Render the sidecar record gauges, once a sweep has listed the records:
+    /// a drop of the total that the sweep did not log is a mass deletion by
+    /// something else, and `total - pinned` is what kubelet's image GC can
+    /// still delete.
+    fn render_sidecar_records(&self, out: &mut String) {
+        let Some((total, pinned)) = self.sidecar_records.lock().ok().and_then(|slot| *slot) else {
+            return;
+        };
+        push_help_gauge(
+            out,
+            "snapshotter_auto_accel_sidecar_records",
+            "Auto-accel sidecar image records in containerd, as of the last reconciler sweep.",
+        );
+        push_metric(out, "snapshotter_auto_accel_sidecar_records", total as u64);
+        push_help_gauge(
+            out,
+            "snapshotter_auto_accel_sidecar_records_pinned",
+            "Auto-accel sidecar image records carrying the CRI pin label, which kubelet image GC skips.",
+        );
+        push_metric(
+            out,
+            "snapshotter_auto_accel_sidecar_records_pinned",
+            pinned as u64,
+        );
     }
 
     fn render_snapshot_operations(&self, out: &mut String) {
@@ -938,6 +979,18 @@ mod tests {
                 "snapshotter_snapshot_operation_inflight{snapshot_operation=\"prepare\"} 0"
             )
         );
+    }
+
+    #[test]
+    fn sidecar_record_gauges_absent_until_a_sweep_then_report_counts() {
+        let metrics = SnapshotterMetrics::new();
+        let body = metrics.render_prometheus(CacheMetricSnapshot::default());
+        assert!(!body.contains("snapshotter_auto_accel_sidecar_records"));
+
+        metrics.set_sidecar_records(5, 3);
+        let body = metrics.render_prometheus(CacheMetricSnapshot::default());
+        assert!(body.contains("snapshotter_auto_accel_sidecar_records 5\n"));
+        assert!(body.contains("snapshotter_auto_accel_sidecar_records_pinned 3\n"));
     }
 
     #[test]

@@ -95,38 +95,58 @@ pub fn parse_platform_list(value: &str) -> Result<Vec<String>> {
     Ok(selectors)
 }
 
-/// Every index entry that is a convertible image, formatted as
-/// `os/arch[/variant]` selectors. Used to expand `--all-platforms`.
+/// Whether an index entry holds no image of its own: an artifact (anything
+/// with an `artifactType` other than a nydus manifest, e.g. a SOCI index) or a
+/// buildkit SBOM/provenance attestation. buildkit marks attestations with the
+/// `vnd.docker.reference.type` annotation and tags them `unknown/unknown`
+/// (their layers are `application/vnd.in-toto+json`, not tars);
+/// `docker.io/library/busybox` carries them.
+pub fn is_non_image_entry(desc: &Descriptor) -> bool {
+    desc.artifact_type
+        .as_deref()
+        .is_some_and(|t| t != registry_client::NYDUS_MANIFEST_ARTIFACT_TYPE)
+        || desc
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("vnd.docker.reference.type"))
+            .is_some_and(|v| v == "attestation-manifest")
+        || desc
+            .platform
+            .as_ref()
+            .is_some_and(|p| p.os == "unknown" && p.architecture == "unknown")
+}
+
+/// Whether an index entry is a source image nydusify converts: a Linux image
+/// that is neither a [non-image entry](is_non_image_entry) nor the nydus half
+/// of a dual-manifest index. Windows entries are skipped: their layers are
+/// foreign (non-distributable) and nydus serves Linux only. An entry without a
+/// platform passes; callers that need one check it themselves.
+pub fn is_convertible_entry(desc: &Descriptor) -> bool {
+    !is_non_image_entry(desc)
+        && !registry_client::is_nydus_entry(desc)
+        && desc.platform.as_ref().is_none_or(|p| p.os == "linux")
+}
+
+/// Every [convertible](is_convertible_entry) index entry with a platform,
+/// formatted as `os/arch[/variant]` selectors. Used to expand
+/// `--all-platforms`.
 ///
-/// Three kinds of entry are excluded, all of which would otherwise become
-/// spurious conversion work:
-///
-/// * buildkit attaches SBOM/provenance attestations as extra index entries
-///   tagged `unknown/unknown` (their layers are `application/vnd.in-toto+json`,
-///   not tars). `docker.io/library/busybox` carries them, so `--all-platforms`
-///   hits this on a very ordinary source.
-/// * the nydus half of a dual-manifest index published by
-///   `--attach-oci-manifest`: it carries the *same* platform as its OCI sibling,
-///   so without this filter re-converting an already-attached tag yields the
-///   platform twice — either a nonsensical "source resolves to 2 platforms
-///   (linux/amd64, linux/amd64)" error, or (with `--merge-platform`) a doubled
-///   conversion publishing two entries for one platform.
-/// * exact duplicates after normalisation, so a hand-assembled index that names
-///   one platform twice still converts it once.
+/// The nydus half of a dual-manifest index published by
+/// `--attach-oci-manifest` carries the *same* platform as its OCI sibling, so
+/// without the filter re-converting an already-attached tag yields the platform
+/// twice. Exact duplicates after normalisation are dropped too, so a
+/// hand-assembled index that names one platform twice still converts it once.
 pub fn all_platform_selectors(index: &Index) -> Vec<String> {
     let mut seen: Vec<(String, String, Option<String>)> = Vec::new();
     let mut selectors = Vec::new();
     for desc in &index.manifests {
-        if registry_client::is_nydus_entry(desc) {
+        if !is_convertible_entry(desc) {
             continue;
         }
         let Some(p) = desc.platform.as_ref() else {
             continue;
         };
-        if p.os.is_empty() || p.architecture.is_empty() {
-            continue;
-        }
-        if p.os == "unknown" && p.architecture == "unknown" {
+        if p.architecture.is_empty() {
             continue;
         }
         let key = (
@@ -191,6 +211,7 @@ fn select_matching_platform<'a>(
     keep: impl Fn(&Descriptor) -> bool,
 ) -> Result<&'a Descriptor> {
     let (os, arch, variant) = parse_platform(platform_selector)?;
+    let keep = |d: &Descriptor| !is_non_image_entry(d) && keep(d);
     let exact = |d: &&Descriptor| {
         keep(d)
             && d.platform
@@ -361,7 +382,7 @@ async fn fetch_selected_manifest(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use registry_client::Platform;
     use registry_client::types::{MEDIA_TYPE_OCI_INDEX, MEDIA_TYPE_OCI_MANIFEST};
@@ -610,6 +631,54 @@ mod tests {
         assert_eq!(
             all_platform_selectors(&index),
             vec!["linux/amd64".to_string()]
+        );
+    }
+
+    /// The shape of Docker Hub's `library/golang`: Linux images, buildkit
+    /// attestations annotated with the image they describe, Windows images
+    /// whose layers are foreign, plus an artifact carrying a real platform.
+    pub(crate) fn mixed_index() -> Index {
+        let mut attestation = platform_desc("unknown", "unknown", None, "sha256:att");
+        attestation.annotations = Some(
+            [
+                (
+                    "vnd.docker.reference.type".to_string(),
+                    "attestation-manifest".to_string(),
+                ),
+                (
+                    "vnd.docker.reference.digest".to_string(),
+                    "sha256:amd".to_string(),
+                ),
+            ]
+            .into(),
+        );
+        let mut artifact = platform_desc("linux", "amd64", None, "sha256:soci");
+        artifact.artifact_type = Some("application/vnd.amazon.soci.index.v2+json".to_string());
+        index_of(vec![
+            artifact,
+            platform_desc("linux", "amd64", None, "sha256:amd"),
+            attestation,
+            platform_desc("windows", "amd64", None, "sha256:win"),
+            platform_desc("linux", "arm64", Some("v8"), "sha256:arm"),
+        ])
+    }
+
+    #[test]
+    fn all_platform_selectors_keeps_linux_images_only() {
+        assert_eq!(
+            all_platform_selectors(&mixed_index()),
+            vec!["linux/amd64".to_string(), "linux/arm64/v8".to_string()]
+        );
+    }
+
+    /// An artifact listed ahead of the image under the same platform must not
+    /// be what `--platform linux/amd64` converts.
+    #[test]
+    fn select_platform_skips_artifacts() {
+        let index = mixed_index();
+        assert_eq!(
+            select_platform(&index, "linux/amd64").unwrap().digest,
+            "sha256:amd"
         );
     }
 

@@ -276,11 +276,19 @@ Useful flags (see `--help` for the full list; `nydusify/src/cli.rs` is the sourc
   > the exposure the plain-http notes elsewhere in this repo warn about, so HTTP has to be asked
   > for. Scripts carried over from the Go tool against a plain-HTTP registry need one of these
   > flags added.
-- `--work-dir` (default `./tmp`), `--nydus-image` (default `nydus-image` on `$PATH`).
+- `--work-dir` (default `./tmp`), `--nydus-image` (default `nydus-image` on `$PATH`). Every
+  command except `mount` (and `check`, which writes the bootstrap it checks there) works in a
+  `nydusify-*` temporary directory under it and removes that directory when it exits, also on
+  SIGINT, SIGTERM and SIGHUP. The signal ends the command at its next await point; a running
+  `nydus-image` child finishes first. The work dir itself is never removed.
 - `--push-retry-count` (default `3`) / `--push-retry-delay` (default `5s`).
 - `--platform <os/arch[/variant]>` — a single selector, or a comma-separated list to convert
   several architectures of a multi-arch source. `--all-platforms` converts every
-  platform-tagged manifest in the source index. Converting more than one platform requires
+  Linux image in the source index. It skips entries that are not convertible images: other
+  operating systems (Windows images carry foreign layers), entries with an `artifactType`
+  (other than a nydus manifest, which is skipped too), and buildkit attestations (annotated
+  `vnd.docker.reference.type: attestation-manifest`, platform `unknown/unknown`). Platform
+  selection never picks an artifact or attestation entry. Converting more than one platform requires
   `--merge-platform`, which publishes the per-platform manifests (by digest) under one pushed
   OCI image index / docker manifest list at the target tag; a single platform pushes the manifest
   directly at the tag with no index wrapper.

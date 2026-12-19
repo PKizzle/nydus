@@ -37,7 +37,7 @@ use crate::auto_accel_oci::{
 // doesn't fail the build only in test mode.
 use crate::auto_zran::{AUTO_ACCEL_MANIFEST_VERSION, AutoAccelManifest};
 use crate::config::PeerMirrorConfig;
-use crate::content_store::{ContentInfo, ContentStoreClient};
+use crate::content_store::{CRI_PINNED_LABEL, CRI_PINNED_VALUE, ContentInfo, ContentStoreClient};
 use crate::peer_mirror::{
     FetchResult, MAX_MANIFEST_BYTES, PeerMirror, PullOutcome, build_peer_mirror,
 };
@@ -311,7 +311,12 @@ impl SidecarLocator {
         //    by their bare blob_id (no algorithm prefix).
         for layer in &manifest.zran_indexes {
             let layer_path = self.content_store.blob_path(&layer.layer_digest);
-            ensure_present(&layer_path, "gzip layer")?;
+            if !layer_path.is_file() {
+                return Err(anyhow!(
+                    "gzip layer {} missing from content store",
+                    layer_path.display()
+                ));
+            }
             let link = backend_dir.join(strip_sha256(&layer.layer_digest));
             symlink_force(&layer_path, &link)?;
 
@@ -344,6 +349,21 @@ impl SidecarLocator {
             backend_dir,
             work_dir,
         })
+    }
+
+    /// Delete the sidecar Image record for `manifest_digest`, only while it
+    /// still points at the target read here: a record repointed meanwhile is
+    /// kept.
+    async fn drop_record(&self, manifest_digest: &str) -> Result<()> {
+        let image_name = crate::auto_zran::auto_accel_image_name(manifest_digest);
+        match self.content_store.images_get(&image_name).await? {
+            Some(record) => {
+                self.content_store
+                    .images_delete(&image_name, Some(&record.digest))
+                    .await
+            }
+            None => Ok(()),
+        }
     }
 
     /// Pull the auto-accel sidecar manifest + every referenced blob from
@@ -595,12 +615,22 @@ fn pick_latest_manifest(blobs: &[ContentInfo]) -> Option<&ContentInfo> {
     best
 }
 
-fn ensure_present(path: &Path, kind: &str) -> Result<()> {
+/// A blob the sidecar's Image record roots (bootstrap, zran index, prefetch
+/// blob) is missing from the content store, so the record cannot be served.
+#[derive(Debug, thiserror::Error)]
+#[error("{kind} {} missing from content store", path.display())]
+struct MissingSidecarBlob {
+    kind: &'static str,
+    path: PathBuf,
+}
+
+fn ensure_present(path: &Path, kind: &'static str) -> Result<()> {
     if !path.is_file() {
-        return Err(anyhow!(
-            "{kind} {} missing from content store (peer mirror cache miss?)",
-            path.display()
-        ));
+        return Err(MissingSidecarBlob {
+            kind,
+            path: path.to_path_buf(),
+        }
+        .into());
     }
     Ok(())
 }
@@ -736,12 +766,14 @@ fn manifest_blob_labels(
 
 /// Labels stamped on the Image record itself. The producer uses the same
 /// shape — keep it identical so an `images_get` after a peer-mirror-pulled
-/// record returns the same labels callers expect.
+/// record returns the same labels callers expect. Pinned like the producer's
+/// record, so kubelet's image GC leaves it to the reconciler's sidecar sweep.
 fn image_record_labels(manifest_digest: &str) -> HashMap<String, String> {
     let mut m = HashMap::new();
     m.insert(LABEL_SUBJECT.to_string(), manifest_digest.to_string());
     m.insert(LABEL_ROLE.to_string(), "manifest".to_string());
     m.insert(LABEL_DISTRIBUTION_SOURCE.to_string(), "sidecar".to_string());
+    m.insert(CRI_PINNED_LABEL.to_string(), CRI_PINNED_VALUE.to_string());
     m
 }
 
@@ -802,12 +834,34 @@ impl AutoAccelDiscovery {
 
     /// One-shot helper: resolve-or-pull + stage in one call. Returns
     /// `Ok(None)` if no sidecar exists; the caller falls back to overlay.
+    ///
+    /// A sidecar whose record lost a blob it roots is repaired here, on the
+    /// first Prepare that needs it: the record is deleted (only while it
+    /// still points at the manifest just found broken) and the sidecar is
+    /// resolved again, which pulls it from a peer. Without a peer this is
+    /// `Ok(None)`: the caller serves overlay and enqueues a conversion.
     pub async fn resolve(&self, manifest_digest: &str) -> Result<Option<StagedSidecar>> {
         let Some(manifest) = self.locator.resolve_or_pull(manifest_digest).await? else {
             return Ok(None);
         };
-        let staged = self.locator.stage(manifest_digest, &manifest).await?;
-        Ok(Some(staged))
+        match self.locator.stage(manifest_digest, &manifest).await {
+            Err(e) if e.is::<MissingSidecarBlob>() => {
+                warn!(
+                    subject = manifest_digest,
+                    error = %e,
+                    "auto-accel sidecar lost a blob; dropping its record and resolving it again"
+                );
+                self.locator.drop_record(manifest_digest).await?;
+                let Some(manifest) = self.locator.resolve_or_pull(manifest_digest).await? else {
+                    return Ok(None);
+                };
+                self.locator
+                    .stage(manifest_digest, &manifest)
+                    .await
+                    .map(Some)
+            }
+            staged => staged.map(Some),
+        }
     }
 }
 
@@ -1242,5 +1296,106 @@ mod tests {
             assert_eq!(served.version, AUTO_ACCEL_MANIFEST_VERSION);
             assert_eq!(served.subject_manifest_digest, current);
         });
+    }
+
+    /// A sidecar record that lost a blob it roots is dropped on the first
+    /// resolve, so the image is pulled from a peer or converted again instead
+    /// of failing every Prepare. A dangling `backend/` link from an earlier
+    /// staging is replaced once the blobs are back.
+    #[test]
+    fn resolve_drops_a_record_with_a_missing_blob_and_restages_later() {
+        use crate::auto_zran::{
+            AutoAccelDescriptor, AutoAccelLayerDescriptor, auto_accel_image_name,
+        };
+        use crate::test_containerd::{FakeContainerd, config, image, serve};
+
+        let digest = |n: u32| format!("sha256:{n:064x}");
+        let (subject, wrapper, config_digest) = (digest(1), digest(2), digest(3));
+        let (bootstrap, layer, index) = (digest(4), digest(5), digest(6));
+        let manifest = AutoAccelManifest {
+            version: AUTO_ACCEL_MANIFEST_VERSION,
+            subject_manifest_digest: subject.clone(),
+            image_ref: "reg/app:1".to_string(),
+            bootstrap: AutoAccelDescriptor {
+                digest: bootstrap.clone(),
+                size: 1,
+            },
+            zran_indexes: vec![AutoAccelLayerDescriptor {
+                layer_digest: layer.clone(),
+                digest: index.clone(),
+                size: 1,
+            }],
+            prefetch_blob: None,
+            architecture: "amd64".to_string(),
+            os: "linux".to_string(),
+            rootfs: crate::auto_zran::OciConfigRootfs {
+                kind: "layers".to_string(),
+                diff_ids: Vec::new(),
+            },
+        };
+        let record = image(
+            &auto_accel_image_name(&subject),
+            OCI_MANIFEST_MEDIATYPE,
+            &wrapper,
+        );
+        let mut fake = FakeContainerd::default();
+        fake.images.push(record.clone());
+        let oci = serde_json::json!({ "config": { "digest": config_digest } });
+        fake.blobs.insert(wrapper, Ok(oci.to_string().into_bytes()));
+        fake.blobs
+            .insert(config_digest, Ok(serde_json::to_vec(&manifest).unwrap()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("containerd.sock");
+        let images = serve(&socket, fake);
+        let client = ContentStoreClient::new(&config(&socket, dir.path())).unwrap();
+        std::fs::create_dir_all(dir.path().join("blobs/sha256")).unwrap();
+        // The gzip layer is there; the zran index and the bootstrap are not.
+        std::fs::write(client.blob_path(&layer), b"layer").unwrap();
+        let discovery =
+            AutoAccelDiscovery::new(client.clone(), dir.path(), &PeerMirrorConfig::default());
+        let runtime = compio::runtime::Runtime::new().unwrap();
+
+        assert!(
+            runtime
+                .block_on(discovery.resolve(&subject))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            images.lock().unwrap().is_empty(),
+            "broken record is dropped"
+        );
+
+        // A peer pull or a conversion brings the record and its blobs back.
+        std::fs::write(client.blob_path(&index), b"index").unwrap();
+        std::fs::write(client.blob_path(&bootstrap), b"bootstrap").unwrap();
+        images.lock().unwrap().push(record);
+        let backend = dir
+            .path()
+            .join("auto-accel")
+            .join(slug_for_digest(&subject))
+            .join("backend");
+        std::fs::create_dir_all(&backend).unwrap();
+        let link = backend.join(strip_sha256(&index));
+        std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+
+        let staged = runtime
+            .block_on(discovery.resolve(&subject))
+            .unwrap()
+            .unwrap();
+        assert_eq!(staged.backend_dir, backend);
+        assert_eq!(std::fs::read(&link).unwrap(), b"index");
+        assert_eq!(std::fs::read(&staged.bootstrap).unwrap(), b"bootstrap");
+        assert_eq!(images.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn peer_pulled_sidecar_record_is_pinned() {
+        let labels = image_record_labels("sha256:subject");
+        assert_eq!(
+            labels.get(CRI_PINNED_LABEL).map(String::as_str),
+            Some(CRI_PINNED_VALUE)
+        );
     }
 }

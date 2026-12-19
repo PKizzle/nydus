@@ -211,9 +211,13 @@ pub async fn run(args: CommitArgs) -> Result<()> {
         );
     }
 
-    let work_dir = &args.work_dir;
-    std::fs::create_dir_all(work_dir)
-        .with_context(|| format!("create work directory {}", work_dir.display()))?;
+    std::fs::create_dir_all(&args.work_dir)
+        .with_context(|| format!("create work directory {}", args.work_dir.display()))?;
+    let workspace = tempfile::Builder::new()
+        .prefix("nydusify-commit-")
+        .tempdir_in(&args.work_dir)
+        .with_context(|| format!("create workspace in {}", args.work_dir.display()))?;
+    let work_dir = workspace.path();
     let base_bootstrap = bootstrap_layer::fetch(
         &source_client,
         &source_ref.repo,

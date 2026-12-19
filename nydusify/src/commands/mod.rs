@@ -14,15 +14,20 @@ pub mod optimize;
 use anyhow::Result;
 
 use crate::cli::{ChunkdictCommands, Commands};
+use crate::signal::interruptible;
 
+/// Every command but `mount` (which supervises its own teardown) runs under
+/// [`interruptible`], so a termination signal removes its temporary work.
 pub async fn execute(command: Commands) -> Result<()> {
     match command {
-        Commands::Convert(args) => convert::run(*args).await,
-        Commands::Check(args) => check::run(*args).await,
         Commands::Mount(args) => mount::run(*args).await,
-        Commands::Copy(args) => copy::run(*args).await,
-        Commands::Optimize(args) => optimize::run(*args).await,
-        Commands::Commit(args) => commit::run(*args).await,
-        Commands::Chunkdict(ChunkdictCommands::Generate(args)) => chunkdict::run(*args).await,
+        Commands::Convert(args) => interruptible(convert::run(*args)).await,
+        Commands::Check(args) => interruptible(check::run(*args)).await,
+        Commands::Copy(args) => interruptible(copy::run(*args)).await,
+        Commands::Optimize(args) => interruptible(optimize::run(*args)).await,
+        Commands::Commit(args) => interruptible(commit::run(*args)).await,
+        Commands::Chunkdict(ChunkdictCommands::Generate(args)) => {
+            interruptible(chunkdict::run(*args)).await
+        }
     }
 }

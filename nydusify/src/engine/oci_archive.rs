@@ -283,7 +283,12 @@ pub fn export(
         &blob_entry_path(&manifest_digest)?,
         manifest_bytes,
     )?;
+    // A source manifest may list one layer twice; its blob is stored once.
+    let mut written = std::collections::HashSet::new();
     for blob in blobs {
+        if !written.insert(blob.digest.as_str()) {
+            continue;
+        }
         let name = blob_entry_path(&blob.digest)?;
         let mut f = std::fs::File::open(&blob.path)
             .with_context(|| format!("open blob {} for archiving", blob.path.display()))?;
@@ -572,6 +577,35 @@ mod tests {
         );
         let lyr = imported.blob_path(&imported.manifest.layers[0]).unwrap();
         assert_eq!(std::fs::read(lyr).unwrap(), b"layer-bytes-here".to_vec());
+    }
+
+    /// A manifest that lists one layer twice must not get two tar entries for
+    /// its blob: readers disagree on which duplicate wins.
+    #[test]
+    fn export_writes_a_repeated_blob_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = staged(dir.path(), "config", b"{}");
+        let layer = staged(dir.path(), "layer", b"layer-bytes-here");
+        let again = staged(dir.path(), "layer-again", b"layer-bytes-here");
+        let manifest = sample_manifest(&config, &layer);
+        let layer_entry = blob_entry_path(&layer.digest).unwrap();
+        let archive = dir.path().join("saved.tar");
+        export(
+            &archive,
+            &manifest,
+            MEDIA_TYPE_OCI_MANIFEST,
+            "localhost:5077/app:nydus",
+            &[config, layer, again],
+        )
+        .unwrap();
+
+        let mut ar = tar::Archive::new(std::fs::File::open(&archive).unwrap());
+        let copies = ar
+            .entries()
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().unwrap().to_str() == Some(layer_entry.as_str()))
+            .count();
+        assert_eq!(copies, 1);
     }
 
     #[test]

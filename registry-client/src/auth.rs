@@ -105,10 +105,14 @@ fn random_u64() -> u64 {
 }
 
 /// Lifetime to assume for a token the service described as `expires_in`.
+///
+/// `expires_in: 0` counts as not given: some token services send it for "no
+/// expiry stated", and taken literally it would make every token single-use.
 fn ttl_from(expires_in: Option<u64>) -> Duration {
     // Capped: `Instant + Duration` panics on overflow, and the lifetime comes from the server.
     Duration::from_secs(
         expires_in
+            .filter(|&secs| secs > 0)
             .unwrap_or(DEFAULT_TOKEN_TTL_SECS)
             .min(MAX_TOKEN_TTL_SECS),
     )
@@ -621,10 +625,28 @@ mod tests {
     #[test]
     fn token_cache_expires_entries() {
         let mut cache = TokenCache::new();
-        // A zero-lifetime token is floored at ttl/2 = 0, so it is immediately
-        // past its refresh point and must never be served.
-        cache.insert("repository:a:pull", "tok", Some(0));
+        let refresh_at = Instant::now();
+        cache.map.insert(
+            "repository:a:pull".to_string(),
+            CachedToken {
+                token: "tok".to_string(),
+                refresh_at,
+            },
+        );
         assert!(cache.get("repository:a:pull").is_none());
+    }
+
+    #[test]
+    fn zero_expires_in_means_the_default_lifetime() {
+        let mut cache = TokenCache::new();
+        cache.insert("repository:a:pull", "tok", Some(0));
+        assert_eq!(cache.get("repository:a:pull"), Some("tok"));
+        let now = Instant::now();
+        let jitter = Duration::from_secs(5);
+        assert_eq!(
+            compute_refresh_at(now, Some(0), jitter),
+            compute_refresh_at(now, None, jitter)
+        );
     }
 
     #[test]

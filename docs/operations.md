@@ -133,6 +133,13 @@ Caveat: the TCP endpoint emits the process and snapshot-operation metrics plus
 tracked inside the sysctl controller and are unreachable from the TCP handler, so they render as
 `0`/absent there. Scrape the UDS `/metrics` if you need the GC counters.
 
+`snapshotter_auto_accel_sidecar_records` and `snapshotter_auto_accel_sidecar_records_pinned` count
+the auto-accel sidecar image records, and those carrying CRI's pin label, as of the reconciler's
+last sidecar sweep. Both appear once a sweep has run. Sidecars are pinned so kubelet's image GC
+skips them, and the snapshotter removes one itself when its subject image goes; the sweep pins any
+record without the label and logs how many it pinned. A drop in the total that no
+`removed auto-accel sidecar record` log line explains means something else deleted them.
+
 ## Stage retention
 
 With `[snapshotter.cache] retention = true`, the node view and caches of a released fanotify image

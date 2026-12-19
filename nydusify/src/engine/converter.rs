@@ -47,8 +47,8 @@ use crate::engine::manifest::{
     synthesize_image_config,
 };
 use crate::engine::oci::{
-    all_platform_selectors, blob_hex, client_options, is_index, parse_platform_list,
-    select_platform,
+    all_platform_selectors, blob_hex, client_options, is_convertible_entry, is_index,
+    parse_platform_list, select_platform,
 };
 use crate::engine::oci_archive::{self, ArchiveBlob};
 use crate::engine::retry::RetryPolicy;
@@ -931,23 +931,14 @@ async fn current_tag_entries(
     Ok(Some(index.manifests))
 }
 
-/// The index entries that carry a real image.
+/// The index entries that carry a convertible image ([`is_convertible_entry`]).
 ///
-/// Two kinds do not: buildkit's SBOM/provenance attestations (tagged
-/// `unknown/unknown`, layers are in-toto JSON, and attached by default since
-/// buildx v0.11 — so even a single-arch `docker buildx build --push` produces a
-/// two-entry index), and the nydus half of a dual-manifest index. Counting
-/// either as a platform makes a single-platform image look multi-platform.
+/// buildkit attaches attestations by default since buildx v0.11, so even a
+/// single-arch `docker buildx build --push` produces a two-entry index; the nydus
+/// half of a dual-manifest index repeats its sibling's platform. Counting either
+/// as a platform makes a single-platform image look multi-platform.
 fn real_image_entries(entries: &[Descriptor]) -> Vec<&Descriptor> {
-    entries
-        .iter()
-        .filter(|d| !registry_client::is_nydus_entry(d))
-        .filter(|d| {
-            d.platform
-                .as_ref()
-                .is_none_or(|p| !(p.os == "unknown" && p.architecture == "unknown"))
-        })
-        .collect()
+    entries.iter().filter(|d| is_convertible_entry(d)).collect()
 }
 
 /// The platform an image config declares for itself.
@@ -1484,8 +1475,8 @@ async fn attach_oci_manifest_and_push_index(
             if dropped > 0 {
                 info!(
                     dropped,
-                    "not copying the source index's non-image entries (buildkit attestations) \
-                     into another repository"
+                    "not copying the source index's other entries (attestations, artifacts, \
+                     non-Linux images) into another repository"
                 );
             }
             vec![converted_entry]
@@ -2090,6 +2081,160 @@ mod tests {
         let real = real_image_entries(&entries);
         assert_eq!(real.len(), 1, "only the image itself is a platform");
         assert_eq!(real[0].digest, image.digest);
+    }
+
+    #[test]
+    fn windows_artifacts_and_attestations_are_not_platforms() {
+        let index = crate::engine::oci::tests::mixed_index();
+        let real: Vec<&str> = real_image_entries(&index.manifests)
+            .iter()
+            .map(|d| d.digest.as_str())
+            .collect();
+        assert_eq!(real, ["sha256:amd", "sha256:arm"]);
+    }
+
+    /// A source manifest that lists one layer digest twice converts in both
+    /// modes, and the merged bootstrap's blob table names that blob once.
+    #[test]
+    #[ignore = "needs a nydus-image binary in NYDUS_IMAGE"]
+    fn a_repeated_source_layer_converts_to_one_blob() {
+        use crate::engine::oci_archive::{self, ArchiveBlob};
+        use registry_client::types::{
+            MEDIA_TYPE_OCI_CONFIG, MEDIA_TYPE_OCI_LAYER_TAR_GZIP, MEDIA_TYPE_OCI_MANIFEST,
+            sha256_digest,
+        };
+
+        let nydus_image = std::env::var("NYDUS_IMAGE").expect("NYDUS_IMAGE unset");
+        let dir = tempfile::tempdir().unwrap();
+        let blob = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            ArchiveBlob {
+                digest: sha256_digest(bytes),
+                size: bytes.len() as u64,
+                path,
+            }
+        };
+
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(6);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "hello.txt", &b"hello\n"[..])
+            .unwrap();
+        let tar = tar.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, &tar).unwrap();
+        let layer = blob("layer", &gz.finish().unwrap());
+        let diff_id = sha256_digest(&tar);
+        let config = blob(
+            "config",
+            &serde_json::to_vec(&serde_json::json!({
+                "architecture": "amd64",
+                "os": "linux",
+                "config": {},
+                "rootfs": { "type": "layers", "diff_ids": [diff_id, diff_id] },
+            }))
+            .unwrap(),
+        );
+        let layer_desc = serde_json::json!({
+            "mediaType": MEDIA_TYPE_OCI_LAYER_TAR_GZIP,
+            "digest": layer.digest,
+            "size": layer.size,
+        });
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": MEDIA_TYPE_OCI_MANIFEST,
+            "config": {
+                "mediaType": MEDIA_TYPE_OCI_CONFIG,
+                "digest": config.digest,
+                "size": config.size,
+            },
+            "layers": [layer_desc, layer_desc],
+        }))
+        .unwrap();
+        let source = dir.path().join("source.tar");
+        oci_archive::export(
+            &source,
+            &manifest,
+            MEDIA_TYPE_OCI_MANIFEST,
+            "localhost/app:latest",
+            &[config, layer],
+        )
+        .unwrap();
+
+        for oci_ref in [false, true] {
+            let target = dir.path().join(format!("target-{oci_ref}.tar"));
+            let mut argv = vec![
+                "nydusify".to_string(),
+                "convert".to_string(),
+                "--source=localhost/app:latest".to_string(),
+                "--target=localhost/app:nydus".to_string(),
+                format!("--source-archive={}", source.display()),
+                format!("--target-archive={}", target.display()),
+                format!("--nydus-image={nydus_image}"),
+            ];
+            if oci_ref {
+                argv.push("--oci-ref".to_string());
+            }
+            let crate::cli::Commands::Convert(args) =
+                <crate::cli::Cli as clap::Parser>::parse_from(argv).command
+            else {
+                panic!("expected convert command");
+            };
+            // The pipeline from the archive import on: `run_conversion` resolves the
+            // platform plan against the source registry first.
+            let plan = crate::commands::convert::plan(&args).unwrap();
+            let request = ConvertRequest::from_convert_args(&args, &plan, String::new()).unwrap();
+            let workspace = dir.path().join(format!("work-{oci_ref}"));
+            let pulled =
+                pull_source_from_archive(&request, &source, "linux/amd64", &workspace).unwrap();
+            let inputs: Vec<BuildInput> = pulled
+                .layers
+                .iter()
+                .cloned()
+                .map(BuildInput::Layer)
+                .collect();
+            let output = build_artifact(&request, &inputs, &workspace).unwrap();
+            export_artifact(
+                &request,
+                &target,
+                &pulled,
+                &output,
+                "localhost/app:nydus",
+                &workspace,
+            )
+            .unwrap();
+
+            let out = dir.path().join(format!("out-{oci_ref}"));
+            let imported = oci_archive::import(&target, &out, "linux/amd64").unwrap();
+            let boot_layer = crate::engine::manifest::find_bootstrap_layer(&imported.manifest)
+                .expect("bootstrap layer");
+            let bootstrap = out.join("image.boot");
+            crate::engine::bootstrap_layer::extract(
+                &imported.blob_path(boot_layer).unwrap(),
+                &bootstrap,
+            )
+            .unwrap();
+            let report = out.join("check.json");
+            let status = std::process::Command::new(&nydus_image)
+                .arg("check")
+                .arg("--bootstrap")
+                .arg(&bootstrap)
+                .arg("--output-json")
+                .arg(&report)
+                .status()
+                .unwrap();
+            assert!(status.success(), "nydus-image check (oci_ref={oci_ref})");
+            let report: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+            assert_eq!(
+                report["blobs"].as_array().unwrap().len(),
+                1,
+                "one blob for the repeated layer (oci_ref={oci_ref}): {report}"
+            );
+        }
     }
 
     #[test]
