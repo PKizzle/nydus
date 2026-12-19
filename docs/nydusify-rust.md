@@ -344,7 +344,10 @@ layer that passes it comes back, in manifest order: that includes a layer the bl
 name because it holds no file data (only directories, symlinks or empty files). Reuse is the
 only way back for a zran image: `nydus-image unpack` cannot decode zran chunks, so an `--oci-ref`
 image whose originals cannot all be reused (a zstd original, say) fails at the unpack step rather
-than producing a broken layer.
+than producing a broken layer. An `--oci-ref` image from the Go nydusify is refused up front: its
+manifest carries zran metadata in place of each layer, naming the original only in a
+`containerd.io/snapshot/nydus-ref` annotation, so there is no layer to reuse. Its source image is
+the OCI image.
 
 Flags behave as in a forward conversion where they apply: `--platform`, `--all-platforms`, the
 `--source-*`/`--target-*` registry flags, `--source-archive`/`--target-archive`, `--work-dir`,

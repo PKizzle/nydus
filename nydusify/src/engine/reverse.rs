@@ -55,6 +55,10 @@ use crate::engine::retry::RetryPolicy;
 /// RAFS metadata (`nydus_storage::meta::toc::TOC_ENTRY_BLOB_TOC`).
 const BLOB_TOC_ENTRY: &[u8] = b"rafs.blob.toc";
 
+/// Set by the Go nydusify's `--oci-ref` on a data layer that holds only zran
+/// metadata: the original OCI layer it stands for, by digest.
+const ANNOTATION_NYDUS_REF: &str = "containerd.io/snapshot/nydus-ref";
+
 /// `created_by` of the history entry a flattened image gets for its one layer.
 const FLATTENED_HISTORY_CREATED_BY: &str = "nydusify convert --reverse";
 
@@ -353,6 +357,7 @@ async fn convert_manifest(
     workspace: &Path,
 ) -> Result<(Vec<u8>, String, Vec<ArchiveBlob>)> {
     let bootstrap_desc = validate_nydus_manifest(manifest)?.clone();
+    check_layers_present(&manifest.layers)?;
     let blob_dir = workspace.join("blobs");
     let out_dir = workspace.join("layers");
     for dir in [&blob_dir, &out_dir] {
@@ -466,6 +471,24 @@ async fn convert_manifest(
         path: config_file,
     });
     Ok((bytes, media_type, blobs))
+}
+
+/// Refuse an image whose file data lives outside its manifest, before anything
+/// is downloaded. The Go nydusify's `--oci-ref` publishes zran metadata in place
+/// of each layer and leaves the original in the source repository, so there is
+/// nothing here to reuse, and `nydus-image unpack` cannot read zran chunks.
+fn check_layers_present(layers: &[Descriptor]) -> Result<()> {
+    let referenced = layers
+        .iter()
+        .find_map(|l| l.annotations.as_ref()?.get(ANNOTATION_NYDUS_REF));
+    if let Some(original) = referenced {
+        bail!(
+            "the nydus image references its original layers instead of carrying them \
+             (a Go nydusify --oci-ref image; {ANNOTATION_NYDUS_REF} = {original}), which \
+             --reverse cannot rebuild; use the source OCI image those layers come from"
+        );
+    }
+    Ok(())
 }
 
 /// The blob ids (hex) in the bootstrap's blob table, in table order.
@@ -773,6 +796,7 @@ mod tests {
     use clap::Parser;
 
     use crate::cli::{Cli, Commands};
+    use crate::engine::manifest::ANNOTATION_NYDUS_DATA;
 
     fn convert_args(extra: &[&str]) -> ConvertArgs {
         let mut argv = vec![
@@ -927,6 +951,28 @@ mod tests {
 
         std::fs::write(&layer, b"\x28\xb5\x2f\xfd not a zstd tar").unwrap();
         assert_eq!(oci_layer_diff_id(&layer).unwrap(), None);
+    }
+
+    #[test]
+    fn a_layer_that_only_references_its_original_is_refused() {
+        let blob = |annotations: &[(&str, &str)]| Descriptor {
+            annotations: Some(
+                annotations
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ),
+            ..Descriptor::for_bytes("application/vnd.oci.image.layer.nydus.blob.v1", b"meta")
+        };
+        let original = registry_client::types::sha256_digest(b"original layer");
+        assert!(check_layers_present(&[blob(&[(ANNOTATION_NYDUS_DATA, "true")])]).is_ok());
+        // The Go nydusify's `--oci-ref` layout: zran metadata standing in for the layer.
+        let err = check_layers_present(&[blob(&[
+            (ANNOTATION_NYDUS_DATA, "true"),
+            (ANNOTATION_NYDUS_REF, &original),
+        ])])
+        .unwrap_err();
+        assert!(format!("{err:#}").contains(&original), "{err:#}");
     }
 
     #[test]
