@@ -164,6 +164,12 @@ const BLOB_CCT_V2_RESERVED_SIZE: u64 = BLOB_CCT_HEADER_SIZE - 64;
 
 /// File suffix for blob meta file.
 const BLOB_CCT_FILE_SUFFIX: &str = "blob.meta";
+
+/// Path of the cached blob meta file of the blob cached at `blob_path`.
+pub(crate) fn blob_meta_file_path(blob_path: &str) -> String {
+    format!("{}.{}", blob_path, BLOB_CCT_FILE_SUFFIX)
+}
+
 /// File suffix for blob chunk digests.
 const BLOB_DIGEST_FILE_SUFFIX: &str = "blob.digest";
 /// File suffix for blob ToC.
@@ -529,7 +535,7 @@ impl BlobCompressionContextInfo {
         }
 
         let uncompressed_size = blob_info.meta_ci_uncompressed_size() as usize;
-        let meta_path = format!("{}.{}", blob_path, BLOB_CCT_FILE_SUFFIX);
+        let meta_path = blob_meta_file_path(blob_path);
         trace!(
             "try to open blob meta file: path {:?} uncompressed_size {} chunk_count {}",
             meta_path, uncompressed_size, chunk_count

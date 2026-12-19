@@ -352,9 +352,15 @@ it deletes a sidecar record once its subject image is gone or its content is inc
 kubelet's image GC honours the pin. A sidecar whose record lost a blob it roots is repaired by the next `Prepare` of its image: `AutoAccelDiscovery::resolve`
 deletes the record (only while it still points at the broken manifest) and resolves the sidecar
 again, which pulls it from a peer or, without one, falls back to overlay and a fresh conversion.
-A daemon that cannot be rebuilt at startup because its staged blobs are gone is still detached
-(`rebuild_from_records`): containerd is not reachable before the snapshotter is READY, so the
-sidecar cannot be pulled again in time, and a marked mount without a daemon would serve zeros.
+A daemon that has served needs none of the sidecar's own blobs to restart: the staged bootstrap is
+a copy, and a zran index is only the source of the blob meta file the cache keeps next to its
+layer's data file (`<blob_id>.blob.meta`). A cache entry whose meta blob the backend cannot open
+serves from that file, loaded at once and checked against the bootstrap's blob table, so a
+restart after containerd collected a sidecar's blobs takes over or rebuilds the daemons on the
+same mounts. A daemon whose cache holds no blob meta, or whose gzip layer is gone too, cannot be
+rebuilt at startup and is detached (`rebuild_from_records`): containerd is not reachable before
+the snapshotter is READY, so the sidecar cannot be pulled again in time, and a marked mount
+without a daemon would serve zeros.
 
 The two-stage split means the fragile wiring point is the `AccessTracer` ↔ `AutoZranManager` link:
 `AutoZranManager`'s `ConversionDeps` borrow the tracer, so the tracer is constructed first with an
