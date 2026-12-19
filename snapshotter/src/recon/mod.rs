@@ -414,41 +414,30 @@ impl Reconciler {
             return Ok(());
         }
 
-        // Resolve every non-sidecar image to the platform-manifest digest that
-        // auto-accel uses as the sidecar subject (`manifest_info` performs the
-        // same tag → index → platform-manifest resolution the producer did).
-        let mut live_subjects = std::collections::HashSet::new();
-        for img in images
-            .iter()
-            .filter(|i| !i.name.starts_with(SIDECAR_PREFIX))
-        {
-            match deps
-                .lookup
-                .manifest_info(&img.name, &deps.content_root)
-                .await
-            {
-                Ok(info) => {
-                    live_subjects.insert(info.manifest_digest);
-                }
-                Err(e) => {
-                    // Unresolvable image ⇒ unknown subject ⇒ deleting anything
-                    // now could sweep a live sidecar. Try again next tick.
-                    debug!(
-                        image = %img.name,
-                        error = %e,
-                        "recon: image unresolvable; aborting sidecar sweep for this pass"
-                    );
-                    return Ok(());
-                }
-            }
-        }
+        // The manifests every non-sidecar image names, resolved once per target this pass.
+        let mut targets = HashMap::new();
+        let subjects = Subjects::of(&deps.content_store, &images, &mut targets).await;
 
         let mut removed = 0usize;
         let mut kept = HashSet::new();
         for sidecar in sidecars {
             let subject_hex = &sidecar.name[SIDECAR_PREFIX.len()..];
             let subject = format!("sha256:{subject_hex}");
-            let reason = if !live_subjects.contains(&subject) {
+            let reason = if !subjects.may_own(sidecar, &subject) {
+                // Listed again right before the delete: an image pulled since keeps its sidecar.
+                let images = match deps.content_store.images_list().await {
+                    Ok(images) => images,
+                    Err(e) => {
+                        debug!(error = %e, "recon: images list failed; stopping sidecar sweep");
+                        break;
+                    }
+                };
+                if Subjects::of(&deps.content_store, &images, &mut targets)
+                    .await
+                    .may_own(sidecar, &subject)
+                {
+                    continue;
+                }
                 "subject image gone"
             } else {
                 // A record whose manifest or blobs are gone can never be served, and
@@ -1241,6 +1230,75 @@ fn dead_mount_transitions<'a>(
     (newly_dead, recovered)
 }
 
+/// What the non-sidecar image records say about sidecar subjects.
+struct Subjects {
+    /// Every manifest digest an image names (see [`crate::containerd_lookup::manifest_digests`]).
+    present: HashSet<String>,
+    /// Names of the images whose manifests could not be read.
+    unresolved: Vec<String>,
+}
+
+impl Subjects {
+    /// Resolve `images`, reusing and filling `targets` (target digest to its manifests, `None`
+    /// when they could not be read).
+    async fn of(
+        cs: &crate::content_store::ContentStoreClient,
+        images: &[crate::containerd_lookup::ImageRecord],
+        targets: &mut HashMap<String, Option<Vec<String>>>,
+    ) -> Self {
+        let mut subjects = Subjects {
+            present: HashSet::new(),
+            unresolved: Vec::new(),
+        };
+        for img in images
+            .iter()
+            .filter(|i| !i.name.starts_with(SIDECAR_PREFIX))
+        {
+            if !targets.contains_key(&img.target_digest) {
+                let resolved = crate::containerd_lookup::manifest_digests(
+                    cs,
+                    &img.target_digest,
+                    &img.target_media_type,
+                )
+                .await
+                .inspect_err(|e| {
+                    debug!(
+                        image = %img.name,
+                        error = %format_args!("{e:#}"),
+                        "recon: image unresolvable; keeping the sidecars it may own"
+                    )
+                })
+                .ok();
+                targets.insert(img.target_digest.clone(), resolved);
+            }
+            match &targets[&img.target_digest] {
+                Some(manifests) => subjects.present.extend(manifests.iter().cloned()),
+                None => subjects.unresolved.push(img.name.clone()),
+            }
+        }
+        subjects
+    }
+
+    /// Whether an image may still have `subject`, the subject of `sidecar`: one names it, or
+    /// one that could not be resolved is the sidecar's subject image. A sidecar that does not
+    /// name its subject image (a peer pull) may belong to any of them.
+    fn may_own(&self, sidecar: &crate::containerd_lookup::ImageRecord, subject: &str) -> bool {
+        if self.present.contains(subject) {
+            return true;
+        }
+        match sidecar.labels.get(SUBJECT_IMAGE_LABEL) {
+            None => !self.unresolved.is_empty(),
+            Some(image) => self.unresolved.iter().any(|name| {
+                crate::containerd_lookup::record_matches_ref(name, image)
+                    || crate::containerd_lookup::record_matches_ref(image, name)
+            }),
+        }
+    }
+}
+
+/// The label a locally converted sidecar record names its subject image by.
+const SUBJECT_IMAGE_LABEL: &str = "containerd.io/snapshot/nydus.auto-accel.subject-image";
+
 /// Name prefix of the auto-accel sidecar Image records.
 const SIDECAR_PREFIX: &str = "nydus.auto-accel.local/sidecar:";
 
@@ -1793,25 +1851,38 @@ proc /proc proc rw,nosuid 0 0
         subjects: &[&str],
         on_delete: Option<crate::test_containerd::DeleteHook>,
     ) -> SweepFixture {
-        use crate::content_store::ContentStoreClient;
-        use crate::test_containerd::{FakeContainerd, config, image, serve};
-
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("containerd.sock");
-        let fake = FakeContainerd {
-            images: subjects
-                .iter()
-                .map(|s| {
-                    image(
-                        &sidecar_name(s),
-                        "application/vnd.oci.image.manifest.v1+json",
-                        "sha256:t",
-                    )
-                })
-                .collect(),
+        let fake = crate::test_containerd::FakeContainerd {
+            images: subjects.iter().map(|s| sidecar(s, None)).collect(),
             on_delete,
             ..Default::default()
         };
+        sweep_fixture_with(fake)
+    }
+
+    /// The sidecar record of `subject`, naming its subject image if `image` is given.
+    fn sidecar(
+        subject: &str,
+        image: Option<&str>,
+    ) -> crate::containerd_api::services::images::v1::Image {
+        let mut record =
+            crate::test_containerd::image(&sidecar_name(subject), MANIFEST_TYPE, "sha256:t");
+        if let Some(image) = image {
+            record
+                .labels
+                .insert(SUBJECT_IMAGE_LABEL.to_string(), image.to_string());
+        }
+        record
+    }
+
+    const MANIFEST_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+    const INDEX_TYPE: &str = "application/vnd.oci.image.index.v1+json";
+
+    fn sweep_fixture_with(fake: crate::test_containerd::FakeContainerd) -> SweepFixture {
+        use crate::content_store::ContentStoreClient;
+        use crate::test_containerd::{config, serve};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("containerd.sock");
         let images = serve(&socket, fake);
         let client = ContentStoreClient::new(&config(&socket, dir.path())).unwrap();
         let root = dir.path().join("root");
@@ -1965,6 +2036,134 @@ proc /proc proc rw,nosuid 0 0
             .map(|i| i.name.clone())
             .collect();
         assert_eq!(names, [sidecar_name(&second)]);
+    }
+
+    fn sidecar_names(f: &SweepFixture) -> Vec<String> {
+        let mut names: Vec<_> = f
+            .images
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn sweep(f: &SweepFixture) {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+    }
+
+    /// An image the sweep cannot resolve (its index is not in the content store) and an image
+    /// auto-accel cannot serve (its manifest is not there either) do not stop the sweep: the
+    /// sidecar of another image goes.
+    #[test]
+    fn orphan_sweep_is_not_stopped_by_an_image_it_cannot_resolve() {
+        use crate::test_containerd::{FakeContainerd, image};
+        let gone = format!("sha256:{:064x}", 7);
+        let fake = FakeContainerd {
+            images: vec![
+                image("reg/other:1", INDEX_TYPE, "sha256:missing-index"),
+                image("reg/nydus:1", MANIFEST_TYPE, "sha256:missing-manifest"),
+                sidecar(&gone, Some("reg/app:1")),
+            ],
+            ..Default::default()
+        };
+        let f = sweep_fixture_with(fake);
+        sweep(&f);
+        assert_eq!(sidecar_names(&f), ["reg/nydus:1", "reg/other:1"]);
+    }
+
+    /// An image that cannot be resolved keeps the sidecars it may own: those naming it as their
+    /// subject image and those naming none.
+    #[test]
+    fn an_unresolvable_image_keeps_the_sidecars_it_may_own() {
+        use crate::test_containerd::{FakeContainerd, image};
+        let subject = |n: u32| format!("sha256:{n:064x}");
+        let fake = FakeContainerd {
+            images: vec![
+                image("reg/app:1", INDEX_TYPE, "sha256:missing-index"),
+                sidecar(&subject(1), Some("reg/app:1")),
+                sidecar(&subject(2), None),
+                sidecar(&subject(3), Some("reg/other:2")),
+            ],
+            ..Default::default()
+        };
+        let f = sweep_fixture_with(fake);
+        sweep(&f);
+        let mut want = vec![
+            "reg/app:1".to_string(),
+            sidecar_name(&subject(1)),
+            sidecar_name(&subject(2)),
+        ];
+        want.sort();
+        assert_eq!(sidecar_names(&f), want);
+    }
+
+    /// A subject listed by an image's index keeps its sidecar, whatever the platform; the
+    /// sidecar of a manifest no index lists goes.
+    #[test]
+    fn a_subject_an_index_lists_keeps_its_sidecar() {
+        use crate::test_containerd::{FakeContainerd, image};
+        let (listed, unlisted) = (format!("sha256:{:064x}", 1), format!("sha256:{:064x}", 2));
+        let index = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": INDEX_TYPE,
+            "manifests": [{
+                "mediaType": MANIFEST_TYPE,
+                "digest": listed,
+                "size": 1,
+                "platform": {"architecture": "s390x", "os": "linux"},
+            }],
+        });
+        let fake = FakeContainerd {
+            images: vec![
+                image("reg/app:1", INDEX_TYPE, "sha256:index"),
+                sidecar(&listed, Some("reg/app:1")),
+                sidecar(&unlisted, Some("reg/app:0")),
+            ],
+            blobs: HashMap::from([(
+                "sha256:index".to_string(),
+                Ok(index.to_string().into_bytes()),
+            )]),
+            ..Default::default()
+        };
+        let f = sweep_fixture_with(fake);
+        sweep(&f);
+        let mut want = vec!["reg/app:1".to_string(), sidecar_name(&listed)];
+        want.sort();
+        assert_eq!(sidecar_names(&f), want);
+    }
+
+    /// The images are listed again right before each delete: an image pulled during the sweep
+    /// keeps its sidecar.
+    #[test]
+    fn orphan_sweep_lists_images_again_before_a_delete() {
+        use crate::test_containerd::{FakeContainerd, image};
+        let (first, second) = (format!("sha256:{:064x}", 7), format!("sha256:{:064x}", 8));
+        let served = Arc::new(std::sync::OnceLock::<crate::test_containerd::Images>::new());
+        let hook_served = served.clone();
+        let pulled = second.clone();
+        let fake = FakeContainerd {
+            images: vec![sidecar(&first, None), sidecar(&second, None)],
+            on_delete: Some(Arc::new(move |_| {
+                hook_served.get().unwrap().lock().unwrap().push(image(
+                    "reg/late:1",
+                    MANIFEST_TYPE,
+                    &pulled,
+                ));
+            })),
+            ..Default::default()
+        };
+        let f = sweep_fixture_with(fake);
+        served.set(f.images.clone()).unwrap();
+        sweep(&f);
+        let mut want = vec!["reg/late:1".to_string(), sidecar_name(&second)];
+        want.sort();
+        assert_eq!(sidecar_names(&f), want);
     }
 
     /// A sidecar whose work dir a Prepare holds, staging it or starting its daemon, is kept

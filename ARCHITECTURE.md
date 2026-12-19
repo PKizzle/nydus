@@ -333,8 +333,13 @@ containerd's GC collects the zran indexes and bootstrap it roots. Every sidecar 
 carries CRI's pin label `io.cri-containerd.pinned=pinned`, which kubelet's image GC skips: the
 auto-zran upsert and the peer pull write it, and the reconciler's sidecar sweep
 (`check_orphan_sidecars`) adds it to any record without it. That sweep owns the record's lifecycle:
-it deletes a sidecar record once its subject image is gone or its content is incomplete. Only
-kubelet's image GC honours the pin. The record roots the blobs a live mount's daemon rebuild
+it deletes a sidecar record once its subject image is gone or its content is incomplete. The
+subject is gone when no image record names it: neither as its target nor as a manifest of its
+index, nested indexes followed and no platform matched (`containerd_lookup::manifest_digests`).
+An image whose index cannot be read keeps the sidecars it may own, those whose
+`nydus.auto-accel.subject-image` label names it and those without the label (peer pulls), and
+the sweep goes on with the rest. The images are listed again right before each such delete, so
+an image pulled during the sweep keeps its sidecar. Only kubelet's image GC honours the pin. The record roots the blobs a live mount's daemon rebuild
 (restart, takeover, heal, `recover()`) reopens by their `auto-accel/<slug>/backend/` links, so
 neither the sweep nor `resolve` deletes it while a mount serves or starts on that work dir. A
 mount serves it when a live daemon record or in-memory instance has the bootstrap

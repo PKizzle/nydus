@@ -784,7 +784,7 @@ fn group_records_by_target(records: &[ImageRecord]) -> Vec<RecordGroup> {
 
 /// Does an image-record name refer to `image_ref`? Exact match, or the
 /// record's name part (before `@digest` / `:tag`) equals a name-only ref.
-fn record_matches_ref(record_name: &str, image_ref: &str) -> bool {
+pub(crate) fn record_matches_ref(record_name: &str, image_ref: &str) -> bool {
     if record_name == image_ref {
         return true;
     }
@@ -1060,6 +1060,34 @@ async fn resolve_accel_layers_via_grpc(
         layers: accel_layers_from_manifest(&manifest, digest, content_root, &diff_ids)?,
         chain_id: top_chain_of(&diff_ids, digest)?,
     })
+}
+
+/// The manifest digests an image target names: the target itself unless it is an index, else
+/// every manifest its index lists, nested indexes followed. Unlike [`ContainerdLookup::manifest_info`]
+/// it reads index documents only and matches no platform, so it answers for any image whose
+/// index content is there.
+pub(crate) async fn manifest_digests(
+    cs: &ContentStoreClient,
+    digest: &str,
+    media_type: &str,
+) -> Result<Vec<String>> {
+    if !media_type.is_empty() && !is_index_type(media_type) {
+        return Ok(vec![digest.to_string()]);
+    }
+    let bytes = cs
+        .fetch_bytes(digest)
+        .await
+        .with_context(|| format!("fetch index {digest}"))?;
+    match read_document(&bytes, media_type).with_context(|| format!("parse index {digest}"))? {
+        Document::Manifest(_) => Ok(vec![digest.to_string()]),
+        Document::Index(index) => {
+            let mut out = Vec::new();
+            for child in index.manifests {
+                out.extend(Box::pin(manifest_digests(cs, &child.digest, &child.media_type)).await?);
+            }
+            Ok(out)
+        }
+    }
 }
 
 /// Pick the index child matching the host architecture/OS. Pure so tests
