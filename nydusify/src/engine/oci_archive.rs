@@ -266,14 +266,21 @@ pub fn export(
     ref_name: &str,
     blobs: &[ArchiveBlob],
 ) -> Result<()> {
-    if let Some(parent) = out.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create archive directory {}", parent.display()))?;
-    }
-    let file =
-        std::fs::File::create(out).with_context(|| format!("create archive {}", out.display()))?;
+    let parent = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create archive directory {}", parent.display()))?;
+    // Written beside `out` and renamed over it once complete, so a failed or
+    // interrupted export leaves no partial archive and keeps a previous one.
+    // A temporary file is private (0600); an archive is not.
+    let permissions = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+    let file = tempfile::Builder::new()
+        .prefix(".archive")
+        .permissions(permissions)
+        .tempfile_in(parent)
+        .with_context(|| format!("create a temporary archive in {}", parent.display()))?;
     let mut builder = tar::Builder::new(file);
 
     let layout = format!("{{\"imageLayoutVersion\":\"{OCI_LAYOUT_VERSION}\"}}");
@@ -325,7 +332,10 @@ pub fn export(
             .with_context(|| format!("append blob {} to the archive", blob.digest))?;
     }
 
-    builder.into_inner().context("finish archive")?.flush()?;
+    let mut file = builder.into_inner().context("finish archive")?;
+    file.flush()?;
+    file.persist(out)
+        .with_context(|| format!("move the archive into place at {}", out.display()))?;
     Ok(())
 }
 
@@ -404,6 +414,33 @@ mod tests {
             entry["platform"] = serde_json::json!({"os": "linux", "architecture": arch});
         }
         entry
+    }
+
+    #[test]
+    fn a_failed_export_keeps_the_previous_archive_and_leaves_nothing_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.tar");
+        std::fs::write(&out, b"the previous archive").unwrap();
+        let missing = ArchiveBlob {
+            digest: sha256_digest(b"layer"),
+            size: 5,
+            path: dir.path().join("no-such-blob"),
+        };
+        let manifest = br#"{"schemaVersion":2}"#;
+        let mt = registry_client::types::MEDIA_TYPE_OCI_MANIFEST;
+        assert!(export(&out, manifest, mt, "localhost/app:v1", &[missing]).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), b"the previous archive");
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["out.tar"], "a partial archive was left behind");
+
+        export(&out, manifest, mt, "localhost/app:v1", &[]).unwrap();
+        let md = std::fs::metadata(&out).unwrap();
+        assert_eq!(md.permissions().mode() & 0o777, 0o644);
+        assert!(md.len() > 1024);
     }
 
     #[test]

@@ -181,7 +181,8 @@ jobs:
             want=$(layer_digests $I latest)
             got=$(layer_digests $I reverse-oci-ref)
             echo "source layers $want, reversed $got"
-            test -n "$want" && test "$want" = "$got"
+            test -n "$want"
+            test "$want" = "$got"
           done
       - name: Save Nydusify Metric
         uses: actions/upload-artifact@v6
@@ -270,7 +271,9 @@ jobs:
             layer=$(jq -r '.layers[0].digest' reverse.json)
             config=$(jq -r '.config.digest' reverse.json)
             diff_id=$(curl -sf localhost:5000/v2/$I/blobs/$config | head -c 1M | jq -r '.rootfs.diff_ids[0]')
-            test "sha256:$(curl -sf localhost:5000/v2/$I/blobs/$layer | gzip -dc | sha256sum | cut -d' ' -f1)" = "$diff_id"
+            test -n "$diff_id"
+            got=$(curl -sf localhost:5000/v2/$I/blobs/$layer | gzip -dc | sha256sum | cut -d' ' -f1)
+            test "sha256:$got" = "$diff_id"
           done
       - name: Save Nydusify Metric
         uses: actions/upload-artifact@v6

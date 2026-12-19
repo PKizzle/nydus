@@ -376,14 +376,22 @@ does not read as a tar stream is an error. When the Go tool wrote the nydus imag
 repository than its source, the originals are not there, and the conversion fails naming the
 missing layer; an `--source-archive` of such an image fails the same way. Reused gzip and plain
 layers keep the media type family of the manifest: Docker types in a Docker manifest (unless
-`--oci`), OCI types otherwise. A zstd layer is always `application/vnd.oci.image.layer.v1.tar+zstd`.
+`--oci`), OCI types otherwise. A zstd layer is `application/vnd.oci.image.layer.v1.tar+zstd`, a
+type Docker schema 2 does not have, so an image that reuses one is published with OCI types
+throughout (manifest, config and its other layers), with a log line saying so.
 
-In per-layer mode, the image config's history decides which data blobs are layers: when it names
-`n` non-empty layers (the bootstrap's entry left out), the first `n` data blobs are unpacked and
-any after them are read only for chunks (the Go nydusify's `--chunk-dict` appends the dictionary's
-blobs to the manifest). An image whose layer blobs are partly with and partly without a blob TOC
-is refused rather than flattened. In every mode except flattening, the conversion fails if the
-rebuilt layers and the history's non-empty entries do not line up one to one.
+In per-layer mode, each data blob's own bootstrap decides what it is. A blob that another data
+blob's bootstrap reads chunks from belongs to a chunk dictionary (the Go nydusify's `--chunk-dict`
+appends the dictionary's blobs to the manifest) and is read only for chunks; every other data blob
+is a layer, unpacked in manifest order. The layers found are checked against the image config's
+history (its non-empty entries, the bootstrap's left out): fewer layers than the history names
+means a layer blob is missing, and the merged bootstrap is flattened instead, with a warning;
+more means blobs that are neither, and the image is refused. So is an image whose data blobs are
+partly with and partly without a blob TOC. In every mode except flattening, the conversion fails
+if the rebuilt layers and the history's non-empty entries do not line up one to one.
+
+A `--target-archive` is written to a temporary file beside it and moved into place only when
+complete, so a failed or interrupted conversion leaves any previous archive as it was.
 
 Flags behave as in a forward conversion where they apply: `--platform`, `--all-platforms`, the
 `--source-*`/`--target-*` registry flags, `--source-archive`/`--target-archive`, `--work-dir`,
