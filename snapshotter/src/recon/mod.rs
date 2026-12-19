@@ -421,6 +421,7 @@ impl Reconciler {
         let pinned = pin_sidecar_records(&deps.content_store, &images).await;
         deps.metrics.set_sidecar_records(sidecars.len(), pinned);
         if sidecars.is_empty() {
+            self.sweep_accel_dirs(deps, &HashSet::new()).await;
             return Ok(());
         }
 
@@ -428,9 +429,9 @@ impl Reconciler {
         let mut targets = HashMap::new();
         let subjects = Subjects::of(&deps.content_store, &images, &mut targets).await;
 
-        let mut removed = 0usize;
+        let mut removed = HashSet::new();
         let mut kept = HashSet::new();
-        for sidecar in sidecars {
+        for sidecar in &sidecars {
             let subject_hex = &sidecar.name[SIDECAR_PREFIX.len()..];
             let subject = format!("sha256:{subject_hex}");
             let reason = if !subjects.may_own(sidecar, &subject) {
@@ -505,7 +506,7 @@ impl Reconciler {
                 .await
             {
                 Ok(()) => {
-                    removed += 1;
+                    removed.insert(sidecar.name.as_str());
                     info!(
                         sidecar = %sidecar.name,
                         subject = %subject,
@@ -521,10 +522,64 @@ impl Reconciler {
             }
         }
         *self.kept_live_sidecars.lock().unwrap() = kept;
-        if removed > 0 {
-            info!(removed, "recon: orphan sidecar sweep completed");
+        if !removed.is_empty() {
+            info!(
+                removed = removed.len(),
+                "recon: orphan sidecar sweep completed"
+            );
         }
+        let records: HashSet<String> = sidecars
+            .iter()
+            .filter(|s| !removed.contains(s.name.as_str()))
+            .map(|s| crate::auto_accel_sidecar::slug_for_digest(&s.name[SIDECAR_PREFIX.len()..]))
+            .collect();
+        self.sweep_accel_dirs(deps, &records).await;
         Ok(())
+    }
+
+    /// Remove the `auto-accel/<slug>` stage dirs whose sidecar record is gone (`records` holds
+    /// the slugs of the records that remain) and that no live or starting mount uses. A dir is
+    /// only a staging of its sidecar: a later `Prepare` stages it again. The live set is read
+    /// again right before each removal, under the same rules as the sidecar deletes, and nothing
+    /// is removed while a daemon record cannot be read or decoded.
+    async fn sweep_accel_dirs(&self, deps: &SidecarGcDeps, records: &HashSet<String>) {
+        let Some(root) = self
+            .supervisor
+            .daemons_root()
+            .parent()
+            .map(|r| r.join("auto-accel"))
+        else {
+            return;
+        };
+        let records = records.clone();
+        let candidates = blocking::unblock(move || accel_dir_candidates(&root, &records)).await;
+        let mut removed = 0usize;
+        for (slug, dir) in candidates {
+            let Some(live) = self.supervisor.live_accel_slugs(true).await else {
+                warn!("recon: daemon records not fully readable; keeping auto-accel stage dirs");
+                return;
+            };
+            if live.contains(&slug) {
+                continue;
+            }
+            match blocking::unblock(move || remove_measured(&dir).map_err(|e| (dir, e))).await {
+                Ok(bytes) => {
+                    removed += 1;
+                    deps.metrics.record_accel_dir_removed(bytes);
+                }
+                Err((dir, e)) => warn!(
+                    dir = %dir.display(),
+                    error = %e,
+                    "recon: failed to remove an auto-accel stage dir"
+                ),
+            }
+        }
+        if removed > 0 {
+            info!(
+                removed,
+                "recon: removed auto-accel stage dirs of gone sidecars"
+            );
+        }
     }
 
     /// Set `snapshotter_auto_accel_live_blobs_missing` to the (mount, blob) pairs of live accel
@@ -1370,6 +1425,49 @@ fn unresolved_links<'a>(backend: &Path, ids: impl Iterator<Item = &'a str>) -> V
     ids.filter(|id| !is_bare_digest_hex(id) || !backend.join(id).exists())
         .map(str::to_string)
         .collect()
+}
+
+/// The `(slug, dir)` of each `auto-accel/<slug>` dir under `root` whose slug is not in `records`.
+/// Entries that are no slug-named dir are left alone.
+fn accel_dir_candidates(root: &Path, records: &HashSet<String>) -> Vec<(String, PathBuf)> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            warn!(dir = %root.display(), error = %e, "recon: failed to list auto-accel stage dirs");
+            return Vec::new();
+        }
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let slug = e.file_name().into_string().ok()?;
+            (crate::layout::is_accel_slug(&slug) && !records.contains(&slug))
+                .then(|| (slug, e.path()))
+        })
+        .collect()
+}
+
+/// Remove `dir` and return the bytes its files allocated (symlinks are not followed).
+fn remove_measured(dir: &Path) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    fn allocated(path: &Path) -> u64 {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return 0;
+        };
+        let own = meta.blocks() * 512;
+        if !meta.is_dir() {
+            return own;
+        }
+        let children = std::fs::read_dir(path)
+            .map(|entries| entries.flatten().map(|e| allocated(&e.path())).sum())
+            .unwrap_or(0);
+        own + children
+    }
+    let bytes = allocated(dir);
+    std::fs::remove_dir_all(dir)?;
+    Ok(bytes)
 }
 
 /// What the non-sidecar image records say about sidecar subjects.
@@ -2446,6 +2544,68 @@ proc /proc proc rw,nosuid 0 0
             unresolved_links(&backend, ids.into_iter()),
             [dangling.as_str(), &absent, escape]
         );
+    }
+
+    /// The stage dir of a sidecar whose record the sweep deletes goes with it, counted with its
+    /// bytes; a dir that is not slug-named is left alone, and so is the dir of a sidecar that
+    /// stays.
+    #[test]
+    fn orphan_sweep_removes_the_stage_dir_of_a_gone_sidecar() {
+        use crate::test_containerd::{FakeContainerd, image};
+        // Distinct in their first 16 hex digits, the stage dir slug.
+        let (gone, kept) = (
+            format!("sha256:{}", "a".repeat(64)),
+            format!("sha256:{}", "b".repeat(64)),
+        );
+        let fake = FakeContainerd {
+            images: vec![
+                image("reg/app:1", MANIFEST_TYPE, &kept),
+                sidecar(&gone, None),
+                sidecar(&kept, None),
+            ],
+            ..Default::default()
+        };
+        let f = sweep_fixture_with(fake);
+        let gone_dir = accel_work_dir_with(&f.root, &gone, &[0u8; 8192], true);
+        let kept_dir = accel_work_dir_with(&f.root, &kept, b"", true);
+        let other = f.root.join("auto-accel/not-a-slug");
+        std::fs::create_dir_all(&other).unwrap();
+        sweep(&f);
+        assert!(
+            !gone_dir.exists(),
+            "the stage dir of a gone sidecar was kept"
+        );
+        assert!(kept_dir.exists() && other.exists());
+        let body = render(&f.metrics);
+        assert!(
+            body.contains("snapshotter_auto_accel_stage_dirs_removed_total 1\n"),
+            "{body}"
+        );
+        assert!(!body.contains("snapshotter_auto_accel_stage_dir_bytes_removed_total 0\n"));
+    }
+
+    /// A stage dir without a sidecar record stays while a live mount serves it or a Prepare
+    /// holds it, and goes on the first pass after.
+    #[test]
+    fn stage_dirs_are_kept_while_live_or_starting() {
+        let subject = format!("sha256:{:064x}", 7);
+        let f = sweep_fixture(&[], None);
+        let work_dir = accel_work_dir_with(&f.root, &subject, b"", true);
+        let record = write_live_record(&f.root, "app", &work_dir);
+        sweep(&f);
+        assert!(work_dir.exists(), "removed under a live mount");
+
+        std::fs::remove_file(&record).unwrap();
+        let hold = f
+            .reconciler
+            .supervisor
+            .hold_accel_work_dir(&crate::auto_accel_sidecar::slug_for_digest(&subject));
+        sweep(&f);
+        assert!(work_dir.exists(), "removed under a starting mount");
+
+        drop(hold);
+        sweep(&f);
+        assert!(!work_dir.exists(), "an unused stage dir was kept");
     }
 
     /// A sidecar whose work dir a Prepare holds, staging it or starting its daemon, is kept

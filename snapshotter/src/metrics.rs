@@ -46,6 +46,9 @@ pub struct SnapshotterMetrics {
     /// bootstrap could not be read, as of the reconciler's last slow pass.
     /// `None` until one counted.
     live_accel_blobs: Mutex<Option<(usize, usize)>>,
+    /// `auto-accel/<slug>` stage dirs the reconciler removed, and their allocated bytes.
+    accel_dirs_removed_total: AtomicU64,
+    accel_dir_bytes_removed_total: AtomicU64,
     /// Snapshot removals where the owning daemon could not be resolved due to
     /// an error (store stat / meta-chain walk failed): each one is a refcount
     /// release that never happened. The reconciler's clamp pass repairs the
@@ -110,6 +113,8 @@ impl SnapshotterMetrics {
             peer_mirror_selfcheck_ok: Mutex::new(None),
             sidecar_records: Mutex::new(None),
             live_accel_blobs: Mutex::new(None),
+            accel_dirs_removed_total: AtomicU64::new(0),
+            accel_dir_bytes_removed_total: AtomicU64::new(0),
             daemon_release_missing_total: AtomicU64::new(0),
             ambiguous_chain_total: AtomicU64::new(0),
             unapplied_chain_refused_total: AtomicU64::new(0),
@@ -171,6 +176,14 @@ impl SnapshotterMetrics {
         if let Ok(mut slot) = self.live_accel_blobs.lock() {
             *slot = Some((missing, unchecked));
         }
+    }
+
+    /// Count one removed `auto-accel/<slug>` stage dir of `bytes` allocated bytes.
+    pub fn record_accel_dir_removed(&self, bytes: u64) {
+        self.accel_dirs_removed_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.accel_dir_bytes_removed_total
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub fn start_snapshot_operation(
@@ -258,6 +271,7 @@ impl SnapshotterMetrics {
         self.render_peer_mirror_selfcheck(&mut out);
         self.render_sidecar_records(&mut out);
         self.render_live_accel_blobs(&mut out);
+        self.render_accel_dirs_removed(&mut out);
         self.render_release_missing(&mut out);
         self.render_ambiguous_chain(&mut out);
         self.render_auto_zran(&mut out);
@@ -411,6 +425,23 @@ impl SnapshotterMetrics {
             out,
             "snapshotter_auto_accel_live_mounts_unchecked",
             unchecked as u64,
+        );
+    }
+
+    fn render_accel_dirs_removed(&self, out: &mut String) {
+        out.push_str("# HELP snapshotter_auto_accel_stage_dirs_removed_total auto-accel stage dirs the reconciler removed after their sidecar record went.\n");
+        out.push_str("# TYPE snapshotter_auto_accel_stage_dirs_removed_total counter\n");
+        push_metric(
+            out,
+            "snapshotter_auto_accel_stage_dirs_removed_total",
+            self.accel_dirs_removed_total.load(Ordering::Relaxed),
+        );
+        out.push_str("# HELP snapshotter_auto_accel_stage_dir_bytes_removed_total Allocated bytes of the auto-accel stage dirs the reconciler removed.\n");
+        out.push_str("# TYPE snapshotter_auto_accel_stage_dir_bytes_removed_total counter\n");
+        push_metric(
+            out,
+            "snapshotter_auto_accel_stage_dir_bytes_removed_total",
+            self.accel_dir_bytes_removed_total.load(Ordering::Relaxed),
         );
     }
 

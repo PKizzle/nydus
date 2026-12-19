@@ -172,7 +172,12 @@ record without the label and logs how many it pinned. A drop in the total that n
 sweep keeps a sidecar record while a mount serves or starts on its `auto-accel/<slug>` work dir,
 even after its subject image is removed, logs `keeping auto-accel sidecar record a live mount
 uses` once, and deletes it on the first slow pass after the mount is gone. It deletes nothing in a
-pass where a daemon record cannot be read or decoded (see the record gauges above).
+pass where a daemon record cannot be read or decoded (see the record gauges above). After the record
+deletes it removes the `auto-accel/<slug>` stage dir (a bootstrap copy and a backend symlink farm)
+of every sidecar whose record is gone and that no live or starting mount uses.
+`snapshotter_auto_accel_stage_dirs_removed_total` and
+`snapshotter_auto_accel_stage_dir_bytes_removed_total` count the dirs it removed and the bytes
+they allocated.
 
 A node whose sidecar blobs were collected anyway (before the pin, or by hand) keeps its
 accelerated mounts across a snapshotter restart: each daemon serves from the blob meta its cache

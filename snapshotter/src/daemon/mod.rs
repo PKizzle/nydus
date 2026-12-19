@@ -1790,16 +1790,14 @@ impl DaemonSupervisor {
         Ok(backend)
     }
 
-    /// The auto-accel backend dir for `bootstrap`, when the bootstrap is an
-    /// auto-accel stage bootstrap (`auto-accel/<id>/stage/bootstrap` with the
-    /// localfs backend dir beside it). `None` means a registry-shaped
-    /// bootstrap.
+    /// The auto-accel backend dir for `bootstrap`, when the bootstrap is a
+    /// stage bootstrap (`<id>/stage/bootstrap`) with the localfs backend dir
+    /// beside it. `None` means a registry-shaped bootstrap. Any `<id>` is
+    /// taken, not only `auto-accel/<id>`: the root-only fanotify tests lay a
+    /// sidecar out elsewhere and rely on this routing.
     fn accel_backend_for(bootstrap: &Path) -> Option<PathBuf> {
-        bootstrap
-            .parent()
-            .filter(|p| p.file_name().is_some_and(|n| n == "stage"))
-            .and_then(|p| p.parent())
-            .map(|p| p.join("backend"))
+        crate::layout::stage_work_dir(bootstrap)
+            .map(|work_dir| work_dir.join("backend"))
             .filter(|b| b.is_dir())
     }
 

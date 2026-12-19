@@ -70,7 +70,8 @@ pub struct StagedSidecar {
     /// optional prefetch blob.
     pub backend_dir: PathBuf,
     /// Root of the per-image scratch (parent of `bootstrap` and
-    /// `backend_dir`). Removed by the supervisor on instance teardown.
+    /// `backend_dir`). Removed by the reconciler's sidecar sweep once the
+    /// sidecar record is gone and no live or starting mount uses it.
     pub work_dir: PathBuf,
 }
 

@@ -6,20 +6,31 @@
 
 use std::path::Path;
 
-/// The `<root>/auto-accel/<slug>` work dir of an auto-accel stage bootstrap
-/// (`<root>/auto-accel/<slug>/stage/bootstrap`), decided from the path alone.
-pub fn accel_work_dir(bootstrap: &Path) -> Option<&Path> {
+/// The work dir of a staged bootstrap (`<work dir>/stage/bootstrap`), decided from the path alone.
+pub fn stage_work_dir(bootstrap: &Path) -> Option<&Path> {
     if bootstrap.file_name()? != "bootstrap" {
         return None;
     }
-    let stage = bootstrap
+    bootstrap
         .parent()
-        .filter(|p| p.file_name() == Some("stage".as_ref()))?;
-    let work_dir = stage.parent()?;
-    work_dir
+        .filter(|p| p.file_name() == Some("stage".as_ref()))?
         .parent()
-        .filter(|p| p.file_name() == Some("auto-accel".as_ref()))?;
-    Some(work_dir)
+}
+
+/// The `<root>/auto-accel/<slug>` work dir of an auto-accel stage bootstrap
+/// (`<root>/auto-accel/<slug>/stage/bootstrap`), decided from the path alone.
+pub fn accel_work_dir(bootstrap: &Path) -> Option<&Path> {
+    stage_work_dir(bootstrap).filter(|work_dir| {
+        work_dir
+            .parent()
+            .is_some_and(|p| p.file_name() == Some("auto-accel".as_ref()))
+    })
+}
+
+/// Whether `name` has the shape of an `auto-accel/<slug>` dir name: the first 16 hex digits of
+/// the subject manifest digest (`auto_accel_sidecar::slug_for_digest`).
+pub fn is_accel_slug(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The slug (`auto-accel/<slug>` dir name) of the work dir [`accel_work_dir`] finds.
@@ -56,5 +67,13 @@ mod tests {
             accel_slug(Path::new("/r/auto-accel/0123/stage/bootstrap")),
             Some("0123")
         );
+        assert_eq!(
+            stage_work_dir(Path::new("/r/daemons/0123/stage/bootstrap")),
+            Some(Path::new("/r/daemons/0123"))
+        );
+        assert_eq!(stage_work_dir(Path::new("/r/stage/bootstrap.tmp")), None);
+        assert!(is_accel_slug("0123456789abcdef"));
+        assert!(!is_accel_slug("0123456789abcde"));
+        assert!(!is_accel_slug("0123456789ABCDEF"));
     }
 }

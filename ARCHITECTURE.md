@@ -355,7 +355,10 @@ peer or, without one, falls back to overlay and a fresh conversion. The same slo
 `snapshotter_auto_accel_live_blobs_missing`: each data blob in the bootstrap's blob table, and each
 zran index (separate meta blob) whose blob meta in `daemons/<slug>/stage/` does not load through
 the meta loader (`BlobCompressionContextInfo::new`, read-only). A mount whose bootstrap cannot be
-read counts in `snapshotter_auto_accel_live_mounts_unchecked` instead.
+read counts in `snapshotter_auto_accel_live_mounts_unchecked` instead. After the record deletes, the sweep removes
+each `auto-accel/<slug>` stage dir whose sidecar record is gone, under the same live and starting
+checks, read again before each removal (`sweep_accel_dirs`). A stage dir is only a staging of its
+sidecar, so a later `Prepare` stages it again; dirs whose name is not a 16-hex slug are left alone.
 A daemon that has served needs none of the sidecar's own blobs to restart: the staged bootstrap is
 a copy, and a zran index is only the source of the blob meta file the cache keeps next to its
 layer's data file (`<blob_id>.blob.meta`). A cache entry whose meta blob the backend cannot open
