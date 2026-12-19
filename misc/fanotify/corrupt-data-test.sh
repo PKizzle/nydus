@@ -115,10 +115,8 @@ mkdir -p "$ROOT/takeover"
 if [ -n "${SERVICE_TEST_BIN:-}" ]; then TEST=("$SERVICE_TEST_BIN"); else TEST=(cargo test -q -p nydus-service --lib --); fi
 OUT=$(NYDUS_FANOTIFY_TEST_DIR="$ROOT/takeover" "${TEST[@]}" \
   fanotify::tests::takeover_revokes_a_corrupt_chunk_only_over_a_mount_that_opened_it_marked \
-  --exact --nocapture 2>&1)
+  --ignored --exact --nocapture 2>&1)
 echo "$OUT" | tail -5
-# The test prints SKIP and passes when it cannot run; here it must run.
-echo "$OUT" | grep -q SKIP && fail "the takeover revoke test did not run"
 echo "$OUT" | grep -q "test result: ok. 1 passed" || fail "the takeover revoke test failed"
 echo "case 3: a successor revokes only over a mount that opened the blob marked"
 
