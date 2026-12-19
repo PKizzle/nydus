@@ -319,7 +319,11 @@ Turns a nydus image back into a plain OCI image that any runtime can pull. Like 
 
 Per platform, the nydus manifest, its bootstrap and its data blobs are pulled, `nydus-image
 unpack` writes the filesystem out as a tar, and the tar is gzip'd in one streaming pass that also
-hashes both sides (diff id and layer digest), so no layer is ever held in memory. The image config
+hashes both sides (diff id and layer digest), so no layer is ever held in memory. Each unpack is
+capped at the free space of `--work-dir` (`nydus-image unpack --max-output-size`), so a bootstrap
+declaring more is refused before anything is written. A termination signal stops the sync stages
+within a fraction of a second: the `nydus-image` child is killed, the gzip pass stops, and the
+temporary work directory is removed. The image config
 keeps everything the runtime reads (env, entrypoint, platform); only `rootfs.diff_ids` is replaced
 and the history entry the forward conversion added for the bootstrap is dropped.
 

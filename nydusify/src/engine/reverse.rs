@@ -424,43 +424,47 @@ async fn convert_manifest(
         MEDIA_TYPE_OCI_LAYER_TAR_GZIP
     };
     let nydus_image = request.driver.builder.as_path();
+    let cancel: Cancel = crate::signal::cancelled;
 
-    let blob_ids = bootstrap_blob_ids(nydus_image, &bootstrap, workspace)?;
-    let (layers, flattened) = if let Some(originals) = original_layers(&data, &blob_ids, docker)? {
-        info!(
-            layers = originals.len(),
-            "nydus image references its original OCI layers; reusing them"
-        );
-        (originals, false)
-    } else if !data.is_empty() && all_carry_a_toc(&data)? {
-        info!(
-            layers = data.len(),
-            "every data blob carries its layer bootstrap; unpacking per layer"
-        );
-        let mut layers = Vec::with_capacity(data.len());
-        for (i, (_, blob)) in data.iter().enumerate() {
-            let tar = out_dir.join(format!("l{i}.tar"));
-            unpack(nydus_image, blob, &blob_dir, &tar)?;
-            layers.push(gzip_layer(
-                &tar,
-                &out_dir.join(format!("l{i}.tar.gz")),
-                layer_media_type,
-            )?);
-        }
-        (layers, false)
-    } else {
-        info!("unpacking the merged bootstrap into one flattened layer");
-        let tar = out_dir.join("rootfs.tar");
-        unpack(nydus_image, &bootstrap, &blob_dir, &tar)?;
-        (
-            vec![gzip_layer(
-                &tar,
-                &out_dir.join("rootfs.tar.gz"),
-                layer_media_type,
-            )?],
-            true,
-        )
-    };
+    let blob_ids = bootstrap_blob_ids(nydus_image, &bootstrap, workspace, cancel)?;
+    let (layers, flattened) =
+        if let Some(originals) = original_layers(&data, &blob_ids, docker, cancel)? {
+            info!(
+                layers = originals.len(),
+                "nydus image references its original OCI layers; reusing them"
+            );
+            (originals, false)
+        } else if !data.is_empty() && all_carry_a_toc(&data)? {
+            info!(
+                layers = data.len(),
+                "every data blob carries its layer bootstrap; unpacking per layer"
+            );
+            let mut layers = Vec::with_capacity(data.len());
+            for (i, (_, blob)) in data.iter().enumerate() {
+                let tar = out_dir.join(format!("l{i}.tar"));
+                unpack(nydus_image, blob, &blob_dir, &tar, cancel)?;
+                layers.push(gzip_layer(
+                    &tar,
+                    &out_dir.join(format!("l{i}.tar.gz")),
+                    layer_media_type,
+                    cancel,
+                )?);
+            }
+            (layers, false)
+        } else {
+            info!("unpacking the merged bootstrap into one flattened layer");
+            let tar = out_dir.join("rootfs.tar");
+            unpack(nydus_image, &bootstrap, &blob_dir, &tar, cancel)?;
+            (
+                vec![gzip_layer(
+                    &tar,
+                    &out_dir.join("rootfs.tar.gz"),
+                    layer_media_type,
+                    cancel,
+                )?],
+                true,
+            )
+        };
 
     let diff_ids: Vec<String> = layers.iter().map(|l| l.diff_id.clone()).collect();
     let config = reverse_image_config(&config_bytes, &diff_ids, flattened)?;
@@ -526,6 +530,7 @@ fn bootstrap_blob_ids(
     nydus_image: &Path,
     bootstrap: &Path,
     workspace: &Path,
+    cancel: Cancel,
 ) -> Result<Vec<String>> {
     #[derive(serde::Deserialize)]
     struct CheckOutput {
@@ -542,6 +547,7 @@ fn bootstrap_blob_ids(
             json.as_os_str(),
         ],
         "check",
+        cancel,
     )?;
     let out: CheckOutput =
         serde_json::from_slice(&std::fs::read(&json).context("read nydus-image check output")?)
@@ -565,10 +571,16 @@ fn original_layers(
     data: &[(Descriptor, PathBuf)],
     blob_ids: &[String],
     docker: bool,
+    cancel: Cancel,
 ) -> Result<Option<Vec<OciLayer>>> {
     let mut layers = Vec::with_capacity(data.len());
     for (desc, path) in data {
-        let Some(diff_id) = oci_layer_diff_id(path)? else {
+        let diff_id = oci_layer_diff_id(path, cancel)?;
+        // A cancelled read looks like a stream that is no tar.
+        if cancel() {
+            bail!(INTERRUPTED);
+        }
+        let Some(diff_id) = diff_id else {
             continue;
         };
         let media_type = match sniff(path)? {
@@ -619,7 +631,7 @@ fn sniff(path: &Path) -> Result<Codec> {
 /// sha256 of the decompressed layer, or `None` unless the whole stream is one
 /// tar archive followed by nothing but zero padding. An uncompressed archive
 /// must not be empty: all zeros would pass.
-fn oci_layer_diff_id(path: &Path) -> Result<Option<String>> {
+fn oci_layer_diff_id(path: &Path, cancel: Cancel) -> Result<Option<String>> {
     let file = File::open(path)?;
     let codec = sniff(path)?;
     let reader: Box<dyn Read> = match codec {
@@ -631,6 +643,7 @@ fn oci_layer_diff_id(path: &Path) -> Result<Option<String>> {
     let mut hashing = HashingReader {
         inner: reader,
         hasher: Sha256::new(),
+        cancel,
     };
     let mut count = 0usize;
     match tar::Archive::new(&mut hashing).entries() {
@@ -668,13 +681,23 @@ fn digest_string(hasher: Sha256) -> String {
     format!("sha256:{hex}")
 }
 
+/// What the synchronous stages poll to stop early: [`crate::signal::cancelled`]
+/// in a command, a stand-in in tests.
+type Cancel = fn() -> bool;
+
+const INTERRUPTED: &str = "interrupted by a termination signal";
+
 struct HashingReader<R> {
     inner: R,
     hasher: Sha256,
+    cancel: Cancel,
 }
 
 impl<R: Read> Read for HashingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if (self.cancel)() {
+            return Err(std::io::Error::other(INTERRUPTED));
+        }
         let n = self.inner.read(buf)?;
         self.hasher.update(&buf[..n]);
         Ok(n)
@@ -702,39 +725,98 @@ fn has_blob_toc(blob: &Path) -> Result<bool> {
     Ok(tar::Header::from_byte_slice(&block).path_bytes().as_ref() == BLOB_TOC_ENTRY)
 }
 
-fn unpack(nydus_image: &Path, bootstrap: &Path, blob_dir: &Path, tar: &Path) -> Result<()> {
-    run_nydus_image(
-        nydus_image,
-        &[
-            "unpack".as_ref(),
-            "--blob-dir".as_ref(),
-            blob_dir.as_os_str(),
-            "--output".as_ref(),
-            tar.as_os_str(),
-            bootstrap.as_os_str(),
-        ],
-        "unpack",
-    )
+fn unpack(
+    nydus_image: &Path,
+    bootstrap: &Path,
+    blob_dir: &Path,
+    tar: &Path,
+    cancel: Cancel,
+) -> Result<()> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "unpack".into(),
+        "--blob-dir".into(),
+        blob_dir.into(),
+        "--output".into(),
+        tar.into(),
+    ];
+    if let Some(free) = tar.parent().and_then(free_bytes) {
+        args.extend(["--max-output-size".into(), free.to_string().into()]);
+    }
+    args.push(bootstrap.into());
+    let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+    run_nydus_image(nydus_image, &args, "unpack", cancel)
 }
 
-fn run_nydus_image(nydus_image: &Path, args: &[&std::ffi::OsStr], what: &str) -> Result<()> {
-    let output = std::process::Command::new(nydus_image)
+/// Run `nydus-image`, killing it once `cancel` says so.
+fn run_nydus_image(
+    nydus_image: &Path,
+    args: &[&std::ffi::OsStr],
+    what: &str,
+    cancel: Cancel,
+) -> Result<()> {
+    // A file, not a pipe: nothing reads stderr while the child runs.
+    let mut stderr = tempfile::tempfile().context("create a file for nydus-image stderr")?;
+    let mut child = std::process::Command::new(nydus_image)
         .args(args)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr.try_clone().context("share nydus-image stderr")?)
+        .spawn()
         .with_context(|| format!("spawn `{}` for {what}", nydus_image.display()))?;
-    if !output.status.success() {
+    let status = loop {
+        if let Some(status) = child.try_wait().context("wait for nydus-image")? {
+            break status;
+        }
+        if cancel() {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("nydus-image {what}: {INTERRUPTED}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    if !status.success() {
+        // The end of the log says why; bound what is read of a chatty child.
+        let len = stderr.seek(SeekFrom::End(0))?;
+        stderr.seek(SeekFrom::Start(len.saturating_sub(64 * 1024)))?;
+        let mut tail = Vec::new();
+        stderr.read_to_end(&mut tail)?;
         bail!(
-            "nydus-image {what} failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
+            "nydus-image {what} failed ({status}): {}",
+            String::from_utf8_lossy(&tail)
         );
     }
     Ok(())
 }
 
+/// Free bytes on the filesystem holding `dir`: the most an unpacked layer can
+/// take, passed on as `--max-output-size` so a bootstrap declaring more is
+/// refused before anything is written.
+fn free_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `path` is NUL-terminated and `stat` is a valid out pointer.
+        if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: statvfs succeeded, so it filled `stat`.
+        let stat = unsafe { stat.assume_init() };
+        // The field widths differ between platforms (u32 on macOS).
+        #[allow(clippy::unnecessary_cast)]
+        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 /// Gzip `tar` into `out` in one streaming pass, hashing both sides; the tar is
 /// removed afterwards.
-fn gzip_layer(tar: &Path, out: &Path, media_type: &str) -> Result<OciLayer> {
+fn gzip_layer(tar: &Path, out: &Path, media_type: &str, cancel: Cancel) -> Result<OciLayer> {
     struct HashingWriter<W> {
         inner: W,
         hasher: Sha256,
@@ -755,6 +837,7 @@ fn gzip_layer(tar: &Path, out: &Path, media_type: &str) -> Result<OciLayer> {
     let mut src = HashingReader {
         inner: File::open(tar).with_context(|| format!("open {}", tar.display()))?,
         hasher: Sha256::new(),
+        cancel,
     };
     let sink = HashingWriter {
         inner: BufWriter::new(
@@ -830,6 +913,44 @@ mod tests {
     use crate::cli::{Cli, Commands};
     use crate::engine::manifest::ANNOTATION_NYDUS_DATA;
     use registry_client::types::MEDIA_TYPE_NYDUS_BLOB;
+
+    fn never() -> bool {
+        false
+    }
+
+    fn always() -> bool {
+        true
+    }
+
+    #[test]
+    fn a_cancelled_nydus_image_child_is_killed_at_once() {
+        let started = std::time::Instant::now();
+        let err =
+            run_nydus_image(Path::new("sleep"), &["30".as_ref()], "unpack", always).unwrap_err();
+        assert!(err.to_string().contains(INTERRUPTED), "{err:#}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_cancelled_gzip_stops_and_a_failed_child_reports_its_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let tar = dir.path().join("l.tar");
+        std::fs::write(&tar, tar_of(&[("a", b"1")])).unwrap();
+        let out = dir.path().join("l.tar.gz");
+        let err = gzip_layer(&tar, &out, MEDIA_TYPE_OCI_LAYER_TAR_GZIP, always)
+            .err()
+            .expect("cancelled");
+        assert!(format!("{err:#}").contains(INTERRUPTED), "{err:#}");
+
+        let err = run_nydus_image(
+            Path::new("sh"),
+            &["-c".as_ref(), "echo broken bootstrap >&2; exit 3".as_ref()],
+            "unpack",
+            never,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("broken bootstrap"), "{err:#}");
+    }
 
     fn convert_args(extra: &[&str]) -> ConvertArgs {
         let mut argv = vec![
@@ -969,21 +1090,21 @@ mod tests {
         let layer = dir.path().join("layer");
         std::fs::write(&layer, gzip(&tar)).unwrap();
         let want = registry_client::types::sha256_digest(&tar);
-        assert_eq!(oci_layer_diff_id(&layer).unwrap(), Some(want));
+        assert_eq!(oci_layer_diff_id(&layer, never).unwrap(), Some(want));
 
         // A RAFS blob that happens to begin with a tar -- an image whose first file is a
         // tarball, stored uncompressed -- goes on with chunk data after the archive ends.
         let mut blob = tar.clone();
         blob.extend_from_slice(b"chunk data of the next file");
         std::fs::write(&layer, &blob).unwrap();
-        assert_eq!(oci_layer_diff_id(&layer).unwrap(), None);
+        assert_eq!(oci_layer_diff_id(&layer, never).unwrap(), None);
 
         // All zeros parses as an empty archive and must not be mistaken for one.
         std::fs::write(&layer, vec![0u8; 4096]).unwrap();
-        assert_eq!(oci_layer_diff_id(&layer).unwrap(), None);
+        assert_eq!(oci_layer_diff_id(&layer, never).unwrap(), None);
 
         std::fs::write(&layer, b"\x28\xb5\x2f\xfd not a zstd tar").unwrap();
-        assert_eq!(oci_layer_diff_id(&layer).unwrap(), None);
+        assert_eq!(oci_layer_diff_id(&layer, never).unwrap(), None);
     }
 
     #[test]
@@ -1025,7 +1146,7 @@ mod tests {
             .map(|(d, _)| blob_hex(&d.digest).to_string())
             .collect();
         let types = |docker| -> Vec<String> {
-            original_layers(&data, &ids, docker)
+            original_layers(&data, &ids, docker, never)
                 .unwrap()
                 .unwrap()
                 .into_iter()
@@ -1071,7 +1192,7 @@ mod tests {
         // The blob table lists blobs in its own order, not the manifest's.
         let ids = [&data[1].0, &data[0].0].map(|d| blob_hex(&d.digest).to_string());
 
-        let layers = original_layers(&data, &ids, false)
+        let layers = original_layers(&data, &ids, false, never)
             .unwrap()
             .expect("an --oci-ref image");
         let digests: Vec<_> = layers.iter().map(|l| &l.descriptor.digest).collect();
@@ -1080,7 +1201,11 @@ mod tests {
 
         // A blob the bootstrap reads that is no tar stream: not an --oci-ref image.
         let ids = [&data[0].0, &data[4].0].map(|d| blob_hex(&d.digest).to_string());
-        assert!(original_layers(&data, &ids, false).unwrap().is_none());
+        assert!(
+            original_layers(&data, &ids, false, never)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1090,7 +1215,7 @@ mod tests {
         let tar_path = dir.path().join("l.tar");
         std::fs::write(&tar_path, &tar).unwrap();
         let out = dir.path().join("l.tar.gz");
-        let layer = gzip_layer(&tar_path, &out, MEDIA_TYPE_OCI_LAYER_TAR_GZIP).unwrap();
+        let layer = gzip_layer(&tar_path, &out, MEDIA_TYPE_OCI_LAYER_TAR_GZIP, never).unwrap();
         let gz = std::fs::read(&out).unwrap();
         assert_eq!(layer.diff_id, registry_client::types::sha256_digest(&tar));
         assert_eq!(
@@ -1441,7 +1566,7 @@ mod tests {
                 tar.into(),
             ];
             let refs: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
-            run_nydus_image(Path::new(&nydus_image), &refs, "create").unwrap();
+            run_nydus_image(Path::new(&nydus_image), &refs, "create", never).unwrap();
             let blob = std::fs::read_dir(&out)
                 .unwrap()
                 .next()
@@ -1459,6 +1584,7 @@ mod tests {
                 &blob,
                 &out,
                 &dir.path().join("scratch.tar"),
+                never,
             )
             .unwrap();
             let boot = dir.path().join(format!("{}.boot", blob_hex(&digest)));
@@ -1475,7 +1601,7 @@ mod tests {
         let mut args: Vec<&std::ffi::OsStr> =
             vec!["merge".as_ref(), "-B".as_ref(), merged.as_os_str()];
         args.extend(boots.iter().map(|b| b.as_os_str()));
-        run_nydus_image(Path::new(&nydus_image), &args, "merge").unwrap();
+        run_nydus_image(Path::new(&nydus_image), &args, "merge", never).unwrap();
 
         let boot_layer = bootstrap_layer::pack(&merged, &[]).unwrap();
         let boot_path = dir.path().join("boot.tar.gz");

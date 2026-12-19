@@ -6,6 +6,7 @@
 //! atomic flag that the foreground `mount` polls and [`interruptible`] races
 //! every other command against.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -14,6 +15,11 @@ use anyhow::{Result, bail};
 use futures::future::{Either, select};
 
 static TERMINATED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Set while [`interruptible`] runs a command on this thread.
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+}
 
 #[cfg(unix)]
 extern "C" fn handle(_sig: libc::c_int) {
@@ -38,16 +44,31 @@ pub fn terminated() -> bool {
     TERMINATED.load(Ordering::SeqCst)
 }
 
+/// Whether a termination signal asks the command [`interruptible`] runs on this
+/// thread to stop. Synchronous stages poll it: `work` is dropped only at an
+/// await point, and a long unpack or gzip has none.
+pub fn cancelled() -> bool {
+    ARMED.with(Cell::get) && terminated()
+}
+
 /// Run `work` until it completes or a termination signal arrives.
 ///
 /// The default action of these signals ends the process without running any
 /// destructor, which leaves every `TempDir` a command created under
 /// `--work-dir` behind. Here the signal only sets a flag; `work` is then
 /// dropped at its next await point, which removes the temporary directories it
-/// owns, and the command fails with an error. A `nydus-image` child running
-/// synchronously finishes (or dies of the terminal's SIGINT) first.
+/// owns, and the command fails with an error. Synchronous stages in between
+/// poll [`cancelled`] and fail early, killing a `nydus-image` child they wait on.
 pub async fn interruptible<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    struct Disarm;
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            ARMED.with(|armed| armed.set(false));
+        }
+    }
     install();
+    ARMED.with(|armed| armed.set(true));
+    let _disarm = Disarm;
     let watch = std::pin::pin!(async {
         while !terminated() {
             compio::time::sleep(Duration::from_millis(200)).await;
@@ -71,6 +92,22 @@ mod tests {
         // SAFETY: raise(2) only delivers the signal to this process.
         assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
         assert!(terminated());
+    }
+
+    /// Only a command running under `interruptible` is cancelled: the flag is
+    /// process-wide, and other work on other threads must not see it.
+    #[compio::test]
+    #[cfg_attr(miri, ignore = "Miri does not support signal(2)")]
+    async fn only_the_interruptible_command_is_cancelled() {
+        let seen = interruptible(async {
+            // SAFETY: raise(2) only delivers the signal to this process.
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            Ok(cancelled())
+        })
+        .await;
+        assert!(matches!(seen, Ok(true)), "{seen:?}");
+        assert!(!cancelled(), "disarmed once the command returns");
+        assert!(!std::thread::spawn(cancelled).join().unwrap());
     }
 
     /// The temporary directory a command owns is gone once the signal ends it;
