@@ -1009,6 +1009,15 @@ fn prepare_cmd_args(bti_string: &'static str) -> App {
                     .help("Path for output tar file")
                     .required(true),
             )
+            .arg(
+                Arg::new("max-output-size")
+                    .long("max-output-size")
+                    .help(
+                        "Refuse to write more than this many bytes of tar; by default the \
+                         output is bounded by the file sizes and metadata the bootstrap declares",
+                    )
+                    .value_parser(clap::value_parser!(u64)),
+            )
             .group(
                 clap::ArgGroup::new("backend")
                     .args(["backend-type", "blob", "blob-dir"])
@@ -1880,7 +1889,8 @@ impl Command {
                 }
             };
 
-        OCIUnpacker::new(bootstrap, Some(backend), output)
+        let max_output = matches.get_one::<u64>("max-output-size").copied();
+        OCIUnpacker::new(bootstrap, Some(backend), output, max_output)
             .with_context(|| "fail to create unpacker")?
             .unpack(config)
             .with_context(|| "fail to unpack")
@@ -2695,6 +2705,16 @@ mod tests {
         extra: &[&str],
         corrupt: impl FnOnce(&std::path::Path),
     ) -> anyhow::Result<std::collections::BTreeMap<String, Vec<u8>>> {
+        unpack_round_trip_with(extra, |_| {}, corrupt, &[])
+    }
+
+    /// `prepare` may add to the source tree; `unpack_extra` goes to `unpack`.
+    fn unpack_round_trip_with(
+        extra: &[&str],
+        prepare: impl FnOnce(&std::path::Path),
+        corrupt: impl FnOnce(&std::path::Path),
+        unpack_extra: &[&str],
+    ) -> anyhow::Result<std::collections::BTreeMap<String, Vec<u8>>> {
         let dir = tempfile::TempDir::new().unwrap();
         let source = dir.path().join("source");
         for (name, data) in unpack_source_files() {
@@ -2702,6 +2722,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, data).unwrap();
         }
+        prepare(&source);
         let blob_dir = dir.path().join("blobs");
         std::fs::create_dir(&blob_dir).unwrap();
         let blob_dir = blob_dir.display().to_string();
@@ -2729,17 +2750,28 @@ mod tests {
         corrupt(std::path::Path::new(&blob_dir));
 
         let output = dir.path().join("unpacked.tar").display().to_string();
-        let args = [
+        let mut args = vec![
             "nydus-image",
             "unpack",
             "--blob-dir",
             &blob_dir,
             "--output",
             &output,
-            &bootstrap,
         ];
+        args.extend_from_slice(unpack_extra);
+        args.push(&bootstrap);
         let cmd = super::prepare_cmd_args(super::BTI_STRING.as_str()).get_matches_from(args);
-        Command::unpack(cmd.subcommand_matches("unpack").unwrap())?;
+        let unpacked = Command::unpack(cmd.subcommand_matches("unpack").unwrap());
+        // Nothing past the cap is ever written, refused or not.
+        if let Some(i) = unpack_extra.iter().position(|a| *a == "--max-output-size") {
+            let cap: u64 = unpack_extra[i + 1].parse().unwrap();
+            let written = std::fs::metadata(&output).map_or(0, |m| m.len());
+            assert!(
+                written <= cap,
+                "{written} bytes written over a cap of {cap}"
+            );
+        }
+        unpacked?;
 
         let mut files = std::collections::BTreeMap::new();
         let mut archive = tar::Archive::new(std::fs::File::open(&output).unwrap());
@@ -2823,6 +2855,37 @@ mod tests {
             panic!("unpacked an image whose blob is truncated");
         };
         assert!(format!("{err:#}").contains("short read"), "{err:#}");
+    }
+
+    /// A sparse file costs the image one chunk but declares its whole size.
+    fn add_sparse_file(source: &std::path::Path) {
+        let file = std::fs::File::create(source.join("sparse")).unwrap();
+        file.set_len(32 << 20).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support getegid")]
+    fn test_unpack_refuses_output_over_max_output_size() {
+        let compressor = ["--compressor", "zstd"];
+        let err = unpack_round_trip_with(
+            &compressor,
+            add_sparse_file,
+            |_| {},
+            &["--max-output-size", "1048576"],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--max-output-size"), "{err:#}");
+
+        // Under a cap that holds the declared sizes, the sparse file comes back whole.
+        let files = unpack_round_trip_with(
+            &compressor,
+            add_sparse_file,
+            |_| {},
+            &["--max-output-size", "67108864"],
+        )
+        .unwrap();
+        assert_eq!(files["sparse"].len(), 32 << 20);
+        assert!(files["sparse"].iter().all(|&b| b == 0));
     }
 
     #[test]

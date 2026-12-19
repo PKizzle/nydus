@@ -4,8 +4,10 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::collections::HashMap;
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::rc::Rc;
@@ -13,7 +15,7 @@ use std::str;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use nydus_api::{ConfigV2, MetadataSource};
 use nydus_rafs::{
     RafsIterator,
@@ -42,6 +44,8 @@ pub struct OCIUnpacker {
     bootstrap: PathBuf,
     blob_backend: Option<Arc<dyn BlobBackend + Send + Sync>>,
     output: PathBuf,
+    /// `--max-output-size`: a ceiling on top of what the bootstrap declares.
+    max_output: Option<u64>,
 
     builder_factory: OCITarBuilderFactory,
 }
@@ -51,6 +55,7 @@ impl OCIUnpacker {
         bootstrap: &Path,
         blob_backend: Option<Arc<dyn BlobBackend + Send + Sync>>,
         output: &str,
+        max_output: Option<u64>,
     ) -> Result<Self> {
         let bootstrap = bootstrap.to_path_buf();
         let output = PathBuf::from(output);
@@ -62,6 +67,7 @@ impl OCIUnpacker {
             bootstrap,
             blob_backend,
             output,
+            max_output,
         })
     }
 
@@ -80,15 +86,93 @@ impl Unpacker for OCIUnpacker {
 
         let rafs = self.load_rafs(config)?;
 
-        let mut builder = self
-            .builder_factory
-            .create(&rafs, &self.blob_backend, &self.output)?;
+        // The bootstrap is untrusted, and a few chunks can stand for any file size, so the
+        // output is bounded by what it declares and refused up front past the caller's ceiling.
+        let bound = output_bound(&rafs)?;
+        if let Some(max) = self.max_output
+            && bound > max
+        {
+            bail!(
+                "the bootstrap declares up to {bound} bytes of tar output, \
+                 more than --max-output-size {max}"
+            );
+        }
+
+        let mut builder =
+            self.builder_factory
+                .create(&rafs, &self.blob_backend, &self.output, bound)?;
 
         for (node, path) in RafsIterator::new(&rafs) {
             builder.append(node, &path)?;
         }
 
         Ok(())
+    }
+}
+
+/// Tar entry header plus the header of a PAX extension.
+const ENTRY_HEADERS: u64 = 1024;
+
+fn tar_blocks(len: u64) -> u64 {
+    len.div_ceil(512).saturating_mul(512)
+}
+
+/// The most bytes a tar of `rafs` can take: every regular file at its declared
+/// size, headers and PAX records (paths, symlink targets, xattrs) for every
+/// entry, and the two end-of-archive blocks.
+fn output_bound(rafs: &RafsSuper) -> Result<u64> {
+    let mut total = ENTRY_HEADERS;
+    let mut entries = 0u64;
+    let mut longest_path = 0u64;
+    for (node, path) in RafsIterator::new(rafs) {
+        let path_len = path.as_os_str().len() as u64;
+        entries += 1;
+        longest_path = longest_path.max(path_len);
+        // Record framing ("<len> path=...\n") is covered by a block of slack.
+        let mut pax = path_len + 512;
+        if node.is_symlink() {
+            pax += node.get_symlink_size() as u64;
+        }
+        if node.has_xattr() {
+            for name in node.get_xattrs()? {
+                let value = node.get_xattr(OsStr::from_bytes(&name))?;
+                pax += (name.len() + value.map_or(0, |v| v.len()) + 64) as u64;
+            }
+        }
+        total = total
+            .saturating_add(ENTRY_HEADERS + tar_blocks(pax))
+            .saturating_add(if node.is_reg() {
+                tar_blocks(node.size())
+            } else {
+                0
+            });
+    }
+    // A hard link's PAX linkpath is another entry's path.
+    Ok(total.saturating_add(entries.saturating_mul(tar_blocks(longest_path))))
+}
+
+/// A file that refuses writes past `limit` bytes.
+struct LimitedWriter {
+    inner: File,
+    written: u64,
+    limit: u64,
+}
+
+impl Write for LimitedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.written.saturating_add(buf.len() as u64) > self.limit {
+            return Err(io::Error::other(format!(
+                "tar output exceeds the {} bytes the bootstrap declares",
+                self.limit
+            )));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -118,8 +202,9 @@ impl OCITarBuilderFactory {
         meta: &RafsSuper,
         blob_backend: &Option<Arc<dyn BlobBackend + Send + Sync>>,
         output_path: &Path,
+        limit: u64,
     ) -> Result<Box<dyn TarBuilder>> {
-        let writer = self.create_writer(output_path)?;
+        let writer = self.create_writer(output_path, limit)?;
 
         let builders = self.create_builders(meta, blob_backend)?;
 
@@ -128,16 +213,18 @@ impl OCITarBuilderFactory {
         Ok(Box::new(builder) as Box<dyn TarBuilder>)
     }
 
-    fn create_writer(&self, output_path: &Path) -> Result<Builder<File>> {
-        let builder = Builder::new(
-            OpenOptions::new()
+    fn create_writer(&self, output_path: &Path, limit: u64) -> Result<Builder<LimitedWriter>> {
+        let builder = Builder::new(LimitedWriter {
+            inner: OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .read(false)
                 .open(output_path)
                 .with_context(|| format!("fail to open output file {:?}", output_path))?,
-        );
+            written: 0,
+            limit,
+        });
 
         Ok(builder)
     }
@@ -253,12 +340,12 @@ impl OCITarBuilderFactory {
 }
 
 struct OCITarBuilder {
-    writer: Builder<File>,
+    writer: Builder<LimitedWriter>,
     builders: Vec<Box<dyn SectionBuilder>>,
 }
 
 impl OCITarBuilder {
-    fn new(builders: Vec<Box<dyn SectionBuilder>>, writer: Builder<File>) -> Self {
+    fn new(builders: Vec<Box<dyn SectionBuilder>>, writer: Builder<LimitedWriter>) -> Self {
         Self { builders, writer }
     }
 }
