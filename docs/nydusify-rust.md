@@ -23,7 +23,7 @@ containerd's `ctr` to inspect the container it is snapshotting.
 Two modes, selected by `--oci-ref`:
 
 ```shell
-# oci-ref / zran mode: data blobs are the ORIGINAL gzip layers (mounted from the
+# oci-ref / zran mode: data blobs are the ORIGINAL gzip/zstd layers (mounted from the
 # source repo when source == target, else re-pushed) plus tiny zran index blobs.
 # This is the artifact shape the snapshotter's referrer path (B4b) consumes.
 nydusify convert \
@@ -36,6 +36,21 @@ nydusify convert \
   --source myregistry/repo:tag \
   --target myregistry/repo:tag-nydus
 ```
+
+### Source layer formats
+
+Source layers may be gzip'd tar (`…tar+gzip`, docker `…tar.gzip`), zstd'd tar (`…tar+zstd`,
+including `zstd:chunked`), or plain tar. Foreign/non-distributable layers and non-tar media types
+are refused before anything is downloaded.
+
+- **`--oci-ref`**: a zstd layer is handed to `nydus-image create --type targz-ref` as-is, like a
+  gzip one. Its contexts start at zstd frame boundaries and the layer's blob records
+  `compressor = zstd`, so readers decode it as zstd; the original zstd layer is the data blob.
+  A single-frame layer is served by a forward decoding cursor rather than random access, so
+  multi-frame zstd layers (or gzip) serve random reads better.
+- **standard mode**: `targz-rafs` reads gzip and plain tar only, so a layer whose first bytes
+  are a zstd frame (or skippable frame) is stream-decoded to a plain tar in the workspace first,
+  built, and the decoded copy is deleted. The workspace briefly holds one uncompressed layer.
 
 ### Stacking several sources into one image
 
