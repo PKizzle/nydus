@@ -84,9 +84,13 @@ pub struct Reconciler {
     /// Allocated bytes of each retained stage, with the `updated_at` of the record it was
     /// measured under: a retained stage has no writer, so it is measured once per retention.
     retained_sizes: std::sync::Mutex<HashMap<String, (i64, u64)>>,
-    /// (slug, blob id) of the live accel data blobs the last pass found missing, so each one is
+    /// (slug, blob id) of the live accel blobs the last pass found missing, so each one is
     /// logged once when it goes missing rather than on every pass.
     missing_live_blobs: std::sync::Mutex<HashSet<(String, String)>>,
+    /// Slugs of the live accel mounts whose bootstrap the last pass could not read, logged once.
+    unchecked_live_mounts: std::sync::Mutex<HashSet<String>>,
+    /// Sidecar records the last sweep kept for a live mount, so each is logged once.
+    kept_live_sidecars: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Reconciler {
@@ -111,6 +115,8 @@ impl Reconciler {
             dead_mounts: std::sync::Mutex::new(HashSet::new()),
             retained_sizes: std::sync::Mutex::new(HashMap::new()),
             missing_live_blobs: std::sync::Mutex::new(HashSet::new()),
+            unchecked_live_mounts: std::sync::Mutex::new(HashSet::new()),
+            kept_live_sidecars: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -261,7 +267,7 @@ impl Reconciler {
             // 7. Sweep sidecar Image records whose subject image is gone.
             note("orphan sidecars", self.check_orphan_sidecars().await);
 
-            // 7a. Count live accel data blobs a daemon rebuild could no longer open.
+            // 7a. Count live accel blobs a daemon rebuild could no longer open.
             self.check_live_accel_blobs().await;
 
             // 7b. Sweep short links whose snapshot directory is gone.
@@ -447,16 +453,8 @@ impl Reconciler {
             }
         }
 
-        // A live mount's daemon rebuild reopens the sidecar's layer and index blobs by path, so
-        // its record stays until the mount is gone, whatever the reason to delete it.
-        let in_use: HashSet<String> = self
-            .live_accel_work_dirs()
-            .await
-            .into_iter()
-            .filter_map(|(_, work_dir)| Some(work_dir.file_name()?.to_str()?.to_string()))
-            .collect();
-
         let mut removed = 0usize;
+        let mut kept = HashSet::new();
         for sidecar in sidecars {
             let subject_hex = &sidecar.name[SIDECAR_PREFIX.len()..];
             let subject = format!("sha256:{subject_hex}");
@@ -484,12 +482,34 @@ impl Reconciler {
                     }
                 }
             };
-            if in_use.contains(&crate::auto_accel_sidecar::slug_for_digest(&subject)) {
-                debug!(
-                    sidecar = %sidecar.name,
-                    reason,
-                    "recon: keeping auto-accel sidecar record a live mount serves"
+            // A live mount's daemon rebuild reopens the sidecar's layer and index blobs by path,
+            // and the record is what roots them, so it stays until the mount is gone, whatever
+            // the reason to delete it. Read right before the delete, so a daemon started during
+            // the sweep is seen.
+            let Some(live) = self.live_accel_work_dirs().await else {
+                warn!(
+                    "recon: daemon records not fully readable; skipping sidecar deletions this pass"
                 );
+                return Ok(());
+            };
+            let slug = crate::auto_accel_sidecar::slug_for_digest(&subject);
+            if live
+                .iter()
+                .any(|(_, work_dir)| work_dir.file_name() == Some(slug.as_ref()))
+            {
+                if !self
+                    .kept_live_sidecars
+                    .lock()
+                    .unwrap()
+                    .contains(&sidecar.name)
+                {
+                    info!(
+                        sidecar = %sidecar.name,
+                        reason,
+                        "recon: keeping auto-accel sidecar record a live mount serves"
+                    );
+                }
+                kept.insert(sidecar.name.clone());
                 continue;
             }
             // Conditional on the listed target, so a record a conversion repointed
@@ -515,6 +535,7 @@ impl Reconciler {
                 ),
             }
         }
+        *self.kept_live_sidecars.lock().unwrap() = kept;
         if removed > 0 {
             info!(removed, "recon: orphan sidecar sweep completed");
         }
@@ -522,53 +543,85 @@ impl Reconciler {
     }
 
     /// (slug, `auto-accel/<id>` work dir) of every live daemon record serving a staged
-    /// auto-accel bootstrap.
-    async fn live_accel_work_dirs(&self) -> Vec<(String, PathBuf)> {
-        self.supervisor
-            .daemon_records()
-            .await
-            .into_iter()
-            .filter(|record| record.live)
-            .filter_map(|record| {
-                let backend = DaemonSupervisor::accel_backend_for(&record.bootstrap)?;
-                Some((record.slug, backend.parent()?.to_path_buf()))
-            })
-            .collect()
+    /// auto-accel bootstrap, decided from the bootstrap path alone; `None` when the daemon
+    /// records cannot be read completely.
+    async fn live_accel_work_dirs(&self) -> Option<Vec<(String, PathBuf)>> {
+        let records = self.supervisor.complete_daemon_records().await?;
+        Some(
+            records
+                .into_iter()
+                .filter(|record| record.live)
+                .filter_map(|record| {
+                    let work_dir = accel_work_dir(&record.bootstrap)?.to_path_buf();
+                    Some((record.slug, work_dir))
+                })
+                .collect(),
+        )
     }
 
-    /// Set `snapshotter_auto_accel_live_blobs_missing` to the data blobs of live accel mounts
-    /// whose backend link no longer resolves, warning once per blob when it goes missing. A
-    /// running daemon keeps reading through its open descriptor, but a rebuild (restart,
-    /// takeover, heal, recovery) reopens each blob by its link and fails.
+    /// Set `snapshotter_auto_accel_live_blobs_missing` to the (mount, blob) pairs of live accel
+    /// mounts whose blob a daemon rebuild could not open, and
+    /// `snapshotter_auto_accel_live_mounts_unchecked` to the mounts whose bootstrap could not be
+    /// read, warning once per blob and per mount. A running daemon keeps reading through its
+    /// open descriptors, but a rebuild (restart, takeover, heal, recovery) reopens each blob by
+    /// its link and fails. Not updated when the daemon records cannot be read completely.
     async fn check_live_accel_blobs(&self) {
         let Some(deps) = &self.sidecar_gc else {
             return;
         };
-        let live = self.live_accel_work_dirs().await;
-        let missing = blocking::unblock(move || {
+        let Some(live) = self.live_accel_work_dirs().await else {
+            warn!("recon: daemon records not fully readable; live accel blob gauges not updated");
+            return;
+        };
+        let daemons_root = self.supervisor.daemons_root();
+        let (missing, unchecked) = blocking::unblock(move || {
             let mut missing = HashSet::new();
+            let mut unchecked = HashMap::new();
             for (slug, work_dir) in live {
-                let bootstrap = work_dir.join("stage/bootstrap");
-                match missing_data_blobs(&bootstrap, &work_dir.join("backend")) {
+                match unopenable_blobs(
+                    &work_dir.join("stage/bootstrap"),
+                    &work_dir.join("backend"),
+                    &daemons_root.join(&slug).join("stage"),
+                ) {
                     Ok(blobs) => missing.extend(blobs.into_iter().map(|b| (slug.clone(), b))),
-                    Err(e) => debug!(
-                        slug = %slug,
-                        error = %format_args!("{e:#}"),
-                        "recon: cannot read the blob table of a live accel mount"
-                    ),
+                    Err(e) => {
+                        unchecked.insert(slug, format!("{e:#}"));
+                    }
                 }
             }
-            missing
+            (missing, unchecked)
         })
         .await;
-        deps.metrics.set_live_accel_blobs_missing(missing.len());
+        deps.metrics
+            .set_live_accel_blobs(missing.len(), unchecked.len());
+        {
+            let mut seen = self.unchecked_live_mounts.lock().unwrap();
+            for (slug, error) in &unchecked {
+                if !seen.contains(slug) {
+                    warn!(
+                        slug = %slug,
+                        error = %error,
+                        "cannot read the blob table of a live auto-accel mount; its blobs are unchecked"
+                    );
+                }
+            }
+            *seen = unchecked.into_keys().collect();
+        }
         let mut seen = self.missing_live_blobs.lock().unwrap();
         for (slug, blob) in missing.difference(&seen) {
-            warn!(
-                slug = %slug,
-                blob = %blob,
-                "live auto-accel mount lost a layer blob; a daemon rebuild cannot serve it"
-            );
+            if is_bare_digest_hex(blob) {
+                warn!(
+                    slug = %slug,
+                    blob = %blob,
+                    "live auto-accel mount lost a blob; a daemon rebuild cannot serve it"
+                );
+            } else {
+                warn!(
+                    slug = %slug,
+                    blob = %blob,
+                    "live auto-accel mount names a blob id that is no plain digest; counted as missing"
+                );
+            }
         }
         *seen = missing;
     }
@@ -1274,25 +1327,78 @@ fn dead_mount_transitions<'a>(
     (newly_dead, recovered)
 }
 
-/// Ids of the data blobs in `bootstrap`'s blob table whose link in `backend` does not resolve.
-/// zran index and prefetch links that the blob table does not name are not counted.
-fn missing_data_blobs(bootstrap: &Path, backend: &Path) -> Result<Vec<String>> {
+/// The `auto-accel/<id>` work dir of an auto-accel stage bootstrap
+/// (`auto-accel/<id>/stage/bootstrap`), from the path alone: whether its `backend/` still
+/// exists is what the caller checks.
+fn accel_work_dir(bootstrap: &Path) -> Option<&Path> {
+    if bootstrap.file_name()? != "bootstrap" {
+        return None;
+    }
+    let stage = bootstrap
+        .parent()
+        .filter(|p| p.file_name() == Some("stage".as_ref()))?;
+    let work_dir = stage.parent()?;
+    work_dir
+        .parent()
+        .filter(|p| p.file_name() == Some("auto-accel".as_ref()))?;
+    Some(work_dir)
+}
+
+/// Ids of the blobs in `bootstrap`'s blob table that a daemon rebuild opens from `backend` and
+/// could not (see [`unopenable_links`]). A prefetch blob counts as the data blob the blob table
+/// names it as; anything the blob table does not name is not opened.
+fn unopenable_blobs(bootstrap: &Path, backend: &Path, cache_dir: &Path) -> Result<Vec<String>> {
+    use nydus_storage::device::BlobFeatures;
     let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(
         bootstrap,
         Arc::new(nydus_api::ConfigV2::default()),
         false,
     )
     .with_context(|| format!("load bootstrap {}", bootstrap.display()))?;
-    let ids = rs.superblock.get_blob_infos();
-    Ok(unresolved_links(
-        backend,
-        ids.iter().map(|blob| blob.raw_blob_id()),
-    ))
+    let blobs: Vec<_> = rs
+        .superblock
+        .get_blob_infos()
+        .iter()
+        .map(|blob| {
+            // As `source::trust::check_blob_binding` names the separate meta blob.
+            let meta = (blob.has_feature(BlobFeatures::SEPARATE)
+                && !blob.has_feature(BlobFeatures::INLINED_FS_META))
+            .then(|| hex::encode(blob.blob_meta_digest()));
+            (blob.raw_blob_id().to_string(), meta)
+        })
+        .collect();
+    Ok(unopenable_links(&blobs, backend, cache_dir))
 }
 
-/// The `ids` whose link in `backend` is absent or dangling.
+/// The links in `backend` a rebuild would fail to open for `blobs` (data blob id, separate meta
+/// blob id): every data blob, and the meta blob (zran index) of each blob whose blob meta is not
+/// cached in `cache_dir`, the fanotify work dir, since a cached blob meta serves without it.
+fn unopenable_links(
+    blobs: &[(String, Option<String>)],
+    backend: &Path,
+    cache_dir: &Path,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (id, meta) in blobs {
+        ids.push(id.as_str());
+        if let Some(meta) = meta
+            && !(is_bare_digest_hex(id) && cache_dir.join(format!("{id}.blob.meta")).is_file())
+        {
+            ids.push(meta);
+        }
+    }
+    unresolved_links(backend, ids.into_iter())
+}
+
+/// Whether `id` is a bare sha256 hex digest, the only blob id a backend link is looked up for.
+fn is_bare_digest_hex(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The `ids` whose link in `backend` is absent or dangling. An id that is no bare hex digest
+/// counts as missing without a lookup, so nothing outside `backend` is ever stat-ed.
 fn unresolved_links<'a>(backend: &Path, ids: impl Iterator<Item = &'a str>) -> Vec<String> {
-    ids.filter(|id| !backend.join(id).exists())
+    ids.filter(|id| !is_bare_digest_hex(id) || !backend.join(id).exists())
         .map(str::to_string)
         .collect()
 }
@@ -1809,52 +1915,49 @@ proc /proc proc rw,nosuid 0 0
         assert_eq!((gauges.retained_stages, gauges.retained_bytes), (0, 0));
     }
 
-    /// The orphan sweep keeps a sidecar whose subject image is gone while a live daemon record
-    /// serves its staged bootstrap, and deletes it on the first pass after the record goes.
-    #[test]
-    fn orphan_sweep_keeps_a_sidecar_a_live_mount_serves() {
+    /// A reconciler over a fake containerd holding one orphan sidecar record per subject, with
+    /// the root it keeps its state under.
+    struct SweepFixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        images: crate::test_containerd::Images,
+        metrics: Arc<crate::metrics::SnapshotterMetrics>,
+        reconciler: Reconciler,
+    }
+
+    fn sidecar_name(subject: &str) -> String {
+        format!("{SIDECAR_PREFIX}{}", &subject["sha256:".len()..])
+    }
+
+    fn sweep_fixture(
+        subjects: &[&str],
+        on_delete: Option<crate::test_containerd::DeleteHook>,
+    ) -> SweepFixture {
         use crate::content_store::ContentStoreClient;
         use crate::test_containerd::{FakeContainerd, config, image, serve};
 
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("containerd.sock");
-        let subject = format!("sha256:{:064x}", 7);
-        let sidecar = format!("{SIDECAR_PREFIX}{}", &subject["sha256:".len()..]);
         let fake = FakeContainerd {
-            images: vec![image(
-                &sidecar,
-                "application/vnd.oci.image.manifest.v1+json",
-                "sha256:t",
-            )],
+            images: subjects
+                .iter()
+                .map(|s| {
+                    image(
+                        &sidecar_name(s),
+                        "application/vnd.oci.image.manifest.v1+json",
+                        "sha256:t",
+                    )
+                })
+                .collect(),
+            on_delete,
             ..Default::default()
         };
         let images = serve(&socket, fake);
         let client = ContentStoreClient::new(&config(&socket, dir.path())).unwrap();
-
         let root = dir.path().join("root");
-        let work_dir = root
-            .join("auto-accel")
-            .join(crate::auto_accel_sidecar::slug_for_digest(&subject));
-        std::fs::create_dir_all(work_dir.join("backend")).unwrap();
-        std::fs::create_dir_all(work_dir.join("stage")).unwrap();
-        std::fs::write(work_dir.join("stage/bootstrap"), b"").unwrap();
-        let records = root.join("daemons/records");
-        std::fs::create_dir_all(&records).unwrap();
-        let record = records.join("app.json");
-        let json = serde_json::json!({
-            "image_ref": "registry.example/app:1",
-            "slug": "app",
-            "mountpoint": root.join("daemons/app/mnt"),
-            "bootstrap": work_dir.join("stage/bootstrap"),
-            "refcount": 1,
-            "state": "RUNNING",
-            "live": true,
-            "updated_at": unix_now(),
-        });
-        std::fs::write(&record, json.to_string()).unwrap();
-
         let mut snapshotter: crate::config::SnapshotterConfig = toml::from_str("").unwrap();
         snapshotter.snapshotter.root = root.clone();
+        let metrics = Arc::new(crate::metrics::SnapshotterMetrics::new());
         let reconciler = Reconciler::new(
             Arc::new(DaemonSupervisor::new(snapshotter)),
             Arc::new(SnapshotStore::open(&root.join("metadata.fjall")).unwrap()),
@@ -1864,27 +1967,248 @@ proc /proc proc rw,nosuid 0 0
             content_store: client.clone(),
             lookup: Arc::new(crate::containerd_lookup::ContainerdLookup::new(client)),
             content_root: dir.path().to_path_buf(),
-            metrics: Arc::new(crate::metrics::SnapshotterMetrics::new()),
+            metrics: metrics.clone(),
         });
+        SweepFixture {
+            _dir: dir,
+            root,
+            images,
+            metrics,
+            reconciler,
+        }
+    }
+
+    /// The `auto-accel/<id>` work dir of `subject`'s sidecar under `root`, with its stage dir
+    /// (holding `bootstrap`) and, if `backend`, its backend dir.
+    fn accel_work_dir_with(root: &Path, subject: &str, bootstrap: &[u8], backend: bool) -> PathBuf {
+        let work_dir = root
+            .join("auto-accel")
+            .join(crate::auto_accel_sidecar::slug_for_digest(subject));
+        std::fs::create_dir_all(work_dir.join("stage")).unwrap();
+        if backend {
+            std::fs::create_dir_all(work_dir.join("backend")).unwrap();
+        }
+        std::fs::write(work_dir.join("stage/bootstrap"), bootstrap).unwrap();
+        work_dir
+    }
+
+    /// Persist a live daemon record `slug` serving `work_dir`'s staged bootstrap.
+    fn write_live_record(root: &Path, slug: &str, work_dir: &Path) -> PathBuf {
+        let records = root.join("daemons/records");
+        std::fs::create_dir_all(&records).unwrap();
+        let record = records.join(format!("{slug}.json"));
+        let json = serde_json::json!({
+            "image_ref": format!("registry.example/{slug}:1"),
+            "slug": slug,
+            "mountpoint": root.join("daemons").join(slug).join("mnt"),
+            "bootstrap": work_dir.join("stage/bootstrap"),
+            "refcount": 1,
+            "state": "RUNNING",
+            "live": true,
+            "updated_at": unix_now(),
+        });
+        std::fs::write(&record, json.to_string()).unwrap();
+        record
+    }
+
+    fn render(metrics: &crate::metrics::SnapshotterMetrics) -> String {
+        metrics.render_prometheus(crate::metrics::CacheMetricSnapshot::default())
+    }
+
+    fn fixture_bootstrap() -> Vec<u8> {
+        std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/texture/bootstrap/rafs-v6-2.2.boot"),
+        )
+        .unwrap()
+    }
+
+    /// The one blob `rafs-v6-2.2.boot`'s blob table names.
+    const FIXTURE_BLOB: &str = "be7d77eeb719f70884758d1aa800ed0fb09d701aaec469964e9d54325f0d5fef";
+
+    /// The orphan sweep keeps a sidecar whose subject image is gone while a live daemon record
+    /// serves its staged bootstrap, and deletes it on the next slow-pass sweep after the mount
+    /// is gone.
+    #[test]
+    fn orphan_sweep_keeps_a_sidecar_a_live_mount_serves() {
+        let subject = format!("sha256:{:064x}", 7);
+        let f = sweep_fixture(&[&subject], None);
+        let work_dir = accel_work_dir_with(&f.root, &subject, b"", true);
+        let record = write_live_record(&f.root, "app", &work_dir);
         let runtime = compio::runtime::Runtime::new().unwrap();
 
         runtime
-            .block_on(reconciler.check_orphan_sidecars())
+            .block_on(f.reconciler.check_orphan_sidecars())
             .unwrap();
         assert_eq!(
-            images.lock().unwrap().len(),
+            f.images.lock().unwrap().len(),
             1,
             "a served sidecar was deleted"
         );
 
         std::fs::remove_file(&record).unwrap();
         runtime
-            .block_on(reconciler.check_orphan_sidecars())
+            .block_on(f.reconciler.check_orphan_sidecars())
             .unwrap();
-        assert!(images.lock().unwrap().is_empty(), "the orphan was kept");
+        assert!(f.images.lock().unwrap().is_empty(), "the orphan was kept");
     }
 
-    /// Only absent and dangling links count as missing; a link to an existing blob does not.
+    /// A live mount whose `backend/` is gone still keeps its sidecar record: whether it is an
+    /// accel mount is decided from the bootstrap path.
+    #[test]
+    fn orphan_sweep_keeps_a_sidecar_whose_backend_dir_is_gone() {
+        let subject = format!("sha256:{:064x}", 7);
+        let f = sweep_fixture(&[&subject], None);
+        let work_dir = accel_work_dir_with(&f.root, &subject, b"", false);
+        write_live_record(&f.root, "app", &work_dir);
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+        assert_eq!(
+            f.images.lock().unwrap().len(),
+            1,
+            "a served sidecar was deleted"
+        );
+    }
+
+    /// A daemon record the sweep cannot decode might be a live mount of the sidecar, so the
+    /// sweep deletes nothing that pass.
+    #[test]
+    fn orphan_sweep_deletes_nothing_while_a_record_is_undecodable() {
+        let subject = format!("sha256:{:064x}", 7);
+        let f = sweep_fixture(&[&subject], None);
+        let records = f.root.join("daemons/records");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::write(records.join("app.json"), b"{ not a record").unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+
+        runtime
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+        assert_eq!(f.images.lock().unwrap().len(), 1, "deleted while blind");
+
+        std::fs::remove_file(records.join("app.json")).unwrap();
+        runtime
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+        assert!(f.images.lock().unwrap().is_empty(), "the orphan was kept");
+    }
+
+    /// The live mounts are read again before each delete: a mount that comes up while the
+    /// sweep runs keeps its sidecar.
+    #[test]
+    fn orphan_sweep_sees_a_mount_started_during_the_sweep() {
+        let (first, second) = (format!("sha256:{:064x}", 7), format!("sha256:{:064x}", 8));
+        let root = Arc::new(std::sync::OnceLock::<PathBuf>::new());
+        let hook_root = root.clone();
+        let hook_second = second.clone();
+        let on_delete: crate::test_containerd::DeleteHook = Arc::new(move |_| {
+            let root = hook_root.get().unwrap();
+            let work_dir = accel_work_dir_with(root, &hook_second, b"", true);
+            write_live_record(root, "late", &work_dir);
+        });
+        let f = sweep_fixture(&[&first, &second], Some(on_delete));
+        root.set(f.root.clone()).unwrap();
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+        let names: Vec<_> = f
+            .images
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        assert_eq!(names, [sidecar_name(&second)]);
+    }
+
+    /// Every blob of a live mount whose `backend/` is gone counts as missing, once per
+    /// (mount, blob).
+    #[test]
+    fn live_accel_gauge_counts_every_blob_of_a_mount_without_backend() {
+        let subject = format!("sha256:{:064x}", 7);
+        let f = sweep_fixture(&[], None);
+        let work_dir = accel_work_dir_with(&f.root, &subject, &fixture_bootstrap(), false);
+        write_live_record(&f.root, "app", &work_dir);
+        write_live_record(&f.root, "app2", &work_dir);
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(f.reconciler.check_live_accel_blobs());
+        let body = render(&f.metrics);
+        assert!(
+            body.contains("snapshotter_auto_accel_live_blobs_missing 2\n"),
+            "{body}"
+        );
+        assert!(body.contains("snapshotter_auto_accel_live_mounts_unchecked 0\n"));
+    }
+
+    /// A live mount whose bootstrap cannot be read is counted as unchecked, not as fine.
+    #[test]
+    fn live_accel_gauge_counts_an_unreadable_bootstrap_as_unchecked() {
+        let subject = format!("sha256:{:064x}", 7);
+        let f = sweep_fixture(&[], None);
+        let work_dir = accel_work_dir_with(&f.root, &subject, b"not a bootstrap", true);
+        write_live_record(&f.root, "app", &work_dir);
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(f.reconciler.check_live_accel_blobs());
+        let body = render(&f.metrics);
+        assert!(
+            body.contains("snapshotter_auto_accel_live_blobs_missing 0\n"),
+            "{body}"
+        );
+        assert!(body.contains("snapshotter_auto_accel_live_mounts_unchecked 1\n"));
+    }
+
+    /// The blob table of a real bootstrap: an empty backend misses its blob, a link to an
+    /// existing file serves it, and a bootstrap that is not there is an error.
+    #[cfg(unix)]
+    #[test]
+    fn unopenable_blobs_reads_the_blob_table_of_a_bootstrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let bootstrap = dir.path().join("bootstrap");
+        std::fs::write(&bootstrap, fixture_bootstrap()).unwrap();
+        let (backend, cache) = (dir.path().join("backend"), dir.path().join("cache"));
+        std::fs::create_dir(&backend).unwrap();
+
+        assert_eq!(
+            unopenable_blobs(&bootstrap, &backend, &cache).unwrap(),
+            [FIXTURE_BLOB]
+        );
+        let blob = dir.path().join("blob");
+        std::fs::write(&blob, b"x").unwrap();
+        std::os::unix::fs::symlink(&blob, backend.join(FIXTURE_BLOB)).unwrap();
+        assert!(
+            unopenable_blobs(&bootstrap, &backend, &cache)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(unopenable_blobs(&dir.path().join("gone"), &backend, &cache).is_err());
+    }
+
+    /// A separate meta blob (zran index) counts as missing unless the blob meta it is the
+    /// source of is cached in the work dir; its data blob counts either way.
+    #[test]
+    fn unopenable_links_skips_a_meta_blob_whose_blob_meta_is_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, cache) = (dir.path().join("backend"), dir.path().join("cache"));
+        std::fs::create_dir(&backend).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        let (data, index) = ("a".repeat(64), "b".repeat(64));
+        let blobs = [(data.clone(), Some(index.clone()))];
+
+        assert_eq!(
+            unopenable_links(&blobs, &backend, &cache),
+            [data.clone(), index]
+        );
+        std::fs::write(cache.join(format!("{data}.blob.meta")), b"meta").unwrap();
+        assert_eq!(unopenable_links(&blobs, &backend, &cache), [data]);
+    }
+
+    /// Only absent and dangling links count as missing; a link to an existing blob does not, and
+    /// an id that is no bare hex digest counts as missing without a lookup.
     #[cfg(unix)]
     #[test]
     fn unresolved_links_counts_absent_and_dangling_links() {
@@ -1893,13 +2217,16 @@ proc /proc proc rw,nosuid 0 0
         std::fs::write(&blob, b"x").unwrap();
         let backend = dir.path().join("backend");
         std::fs::create_dir(&backend).unwrap();
-        std::os::unix::fs::symlink(&blob, backend.join("present")).unwrap();
-        std::os::unix::fs::symlink(dir.path().join("gone"), backend.join("dangling")).unwrap();
+        let (present, dangling, absent) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        std::os::unix::fs::symlink(&blob, backend.join(&present)).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), backend.join(&dangling)).unwrap();
+        // Resolves from `backend/`, but is no blob id.
+        let escape = "../blob";
 
-        let ids = ["present", "dangling", "absent"];
+        let ids = [present.as_str(), &dangling, &absent, escape];
         assert_eq!(
             unresolved_links(&backend, ids.into_iter()),
-            vec!["dangling".to_string(), "absent".to_string()]
+            [dangling.as_str(), &absent, escape]
         );
     }
 

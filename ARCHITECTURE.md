@@ -330,16 +330,26 @@ hashing pass, never held in memory whole.
 = the original platform manifest, whose `gc.ref.content.l.<n>` labels root the gzip layers. Each
 zran index blob also carries `containerd.io/gc.ref.content.layer` = its own gzip layer, written by
 the auto-zran upload and by the peer pull, so a sidecar roots its layers even when the subject
-manifest has no layer labels (CRI's `discard_unpacked_layers = true`). containerd's GC ignores an
-edge to content it does not have, and Spegel walks manifests, not labels. Sidecars created before
-3.6.3 get the edge only when they are converted or pulled again. A running daemon reads its layers
-through the descriptors it opened, so a lost layer hurts only a daemon rebuild (restart, takeover,
-in-place heal, `recover()`), which reopens each blob by its `auto-accel/<id>/backend/` link. The
-sidecar sweep therefore keeps a record, whatever the reason to delete it, while a live daemon
-record serves its `auto-accel/<id>/stage/bootstrap`, and deletes it on the first pass after that
-record goes. The slow recon pass counts the data blobs (the bootstrap's blob table) of live accel
-mounts whose link no longer resolves as `snapshotter_auto_accel_live_blobs_missing`, warning once
-per blob when it goes missing.
+manifest has no layer labels (CRI's `discard_unpacked_layers = true`). The peer pull takes that
+layer from the verified sidecar config (`zran_indexes[].layer_digest`, the layer `stage()` links),
+never from the manifest's layer annotation, and a non-canonical digest gets no edge. containerd's
+GC ignores an edge to content it does not have. Spegel does not follow gc.ref labels, so the edge
+does not change what it advertises. Sidecars created before 3.6.3 keep their old labels until their
+record is deleted and the image is converted or pulled from a peer again. A running daemon reads
+its blobs through the descriptors it opened, so a lost blob hurts only a daemon rebuild (restart,
+takeover, in-place heal, `recover()`), which reopens each blob by its `auto-accel/<id>/backend/`
+link. The sidecar record is what roots the sidecar's blobs and, through their edges, its layers, so
+the sidecar sweep keeps a record, whatever the reason to delete it, while a live daemon record
+serves its `auto-accel/<id>/stage/bootstrap` (decided from that path alone, whether or not
+`backend/` still exists). It reads the daemon records again before each delete, so a daemon started
+during the sweep keeps its sidecar, and deletes nothing in a pass where any daemon record cannot be
+read or decoded. The record goes on the next slow-pass sweep after the mount is gone. The same slow
+pass counts, per (mount, blob), the links a rebuild of a live accel mount would fail to open as
+`snapshotter_auto_accel_live_blobs_missing`: each data blob in the bootstrap's blob table, and each
+zran index (separate meta blob) whose blob meta is not cached in `daemons/<slug>/stage/`, since a
+cached blob meta serves without its index. A mount whose bootstrap cannot be read counts in
+`snapshotter_auto_accel_live_mounts_unchecked` instead. Each missing blob and each unchecked mount
+is logged once.
 
 **Sidecar record lifecycle.** A sidecar Image record lives in the configured containerd namespace
 (Spegel advertises only image records there), so CRI lists it as an image. No container ever uses

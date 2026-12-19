@@ -133,17 +133,30 @@ Caveat: the TCP endpoint emits the process and snapshot-operation metrics plus
 tracked inside the sysctl controller and are unreachable from the TCP handler, so they render as
 `0`/absent there. Scrape the UDS `/metrics` if you need the GC counters.
 
-`snapshotter_auto_accel_live_blobs_missing` counts the data blobs of live auto-accel mounts whose
-link in `auto-accel/<id>/backend` no longer resolves, as of the reconciler's last slow pass, and
-appears once a pass has run. Links the bootstrap's blob table does not name, such as zran index
-links, are not counted. The first pass that finds a blob missing logs `live auto-accel mount lost a
-layer blob` with the daemon slug and the blob id. Such a mount keeps serving, since its daemon holds
-the layer open, but its next daemon rebuild fails: a snapshotter restart, a takeover, an in-place
-heal or a recovery. When the gauge is non-zero, do not restart the snapshotter on that node until
-the blob is back or the mount is gone. Fetch the original image's content again (`ctr -n k8s.io
-content fetch <image>`; a plain pull skips layers whose snapshot exists), or restart the pods that
-use the image so the mount is released. The sidecar sweep keeps the sidecar record of a live mount
-even after its subject image is removed, and deletes it on the first pass after the mount is gone.
+`snapshotter_auto_accel_live_blobs_missing` counts, per (mount, blob), the blobs a daemon rebuild
+of a live auto-accel mount would fail to open from `auto-accel/<id>/backend`: each data blob the
+bootstrap's blob table names, and each zran index blob whose blob meta is not cached in
+`daemons/<slug>/stage/` (a cached blob meta serves without its index). Links the rebuild does not
+open are not counted. `snapshotter_auto_accel_live_mounts_unchecked` counts the live auto-accel
+mounts whose bootstrap could not be read, so their blobs are not in the first gauge. Both are set on
+the reconciler's slow passes, and only when the reconciler reaches containerd; they appear once a
+pass has counted and hold the values of the last slow reconciler pass. A pass in which a daemon
+record cannot be read or decoded leaves them unchanged. The first pass that finds a blob missing logs
+`live auto-accel mount lost a blob` with the daemon slug and the blob id; the first that cannot read
+a mount's bootstrap logs `cannot read the blob table of a live auto-accel mount`. Such a mount keeps
+serving, since its daemon holds the blob open, but its next daemon rebuild fails: a snapshotter
+restart, a takeover, an in-place heal or a recovery all fail the same way. When either gauge is
+non-zero, do not restart the snapshotter on that node until the blob is back or the mount is gone.
+Fetch the original image's content again by digest, in the snapshotter's containerd namespace (`ctr
+-n <namespace> content fetch <repo>@<manifest digest>`, `k8s.io` by default; on k3s `k3s ctr`; add
+`--user` or `--hosts-dir` as the registry needs). Do not fetch by tag: if the tag has moved, the
+fetch repoints the image record and brings the wrong layers. A plain pull skips layers whose
+snapshot exists. Or restart the pods that use the image so the mount is released. A lost zran index
+blob cannot be fetched back: restart the pods, after which the sweep deletes the incomplete sidecar
+and the image is converted again. The sidecar
+sweep, which also runs on slow passes, keeps the sidecar record of a live mount even after its
+subject image is removed, and deletes it on the next slow-pass sweep after the mount is gone. It
+deletes nothing in a pass where a daemon record cannot be read or decoded, and logs a warning.
 
 Auto-accel assumes CRI's default `discard_unpacked_layers = false`. With it set to true, the subject
 manifest carries no layer labels, and a sidecar keeps its gzip layers only through the

@@ -1712,7 +1712,7 @@ impl DaemonSupervisor {
     /// auto-accel stage bootstrap (`auto-accel/<id>/stage/bootstrap` with the
     /// localfs backend dir beside it). `None` means a registry-shaped
     /// bootstrap.
-    pub(crate) fn accel_backend_for(bootstrap: &Path) -> Option<PathBuf> {
+    fn accel_backend_for(bootstrap: &Path) -> Option<PathBuf> {
         bootstrap
             .parent()
             .filter(|p| p.file_name().is_some_and(|n| n == "stage"))
@@ -2050,7 +2050,26 @@ impl DaemonSupervisor {
     /// Return live and persisted daemon records. Live records take precedence
     /// over older persisted records with the same slug.
     pub async fn daemon_records(&self) -> Vec<DaemonStatusRecord> {
-        let mut records = self.read_persisted_records();
+        self.with_live_records(self.read_persisted_records()).await
+    }
+
+    /// [`Self::daemon_records`], or `None` when the persisted records cannot be read completely
+    /// (an unreadable records dir, a listing error or an undecodable record).
+    pub(crate) async fn complete_daemon_records(&self) -> Option<Vec<DaemonStatusRecord>> {
+        match self.try_read_persisted_records_checked() {
+            Ok((records, true)) => Some(self.with_live_records(records).await),
+            Ok((_, false)) => None,
+            Err(e) => {
+                warn!(error = %e, "failed to read daemon records directory");
+                None
+            }
+        }
+    }
+
+    async fn with_live_records(
+        &self,
+        mut records: Vec<DaemonStatusRecord>,
+    ) -> Vec<DaemonStatusRecord> {
         let instances = self.instances.read().await;
         for inst in instances.values() {
             let live = self.record_for_instance(inst, true);
@@ -3585,26 +3604,49 @@ impl DaemonSupervisor {
     /// The persisted daemon records; an unreadable records dir is an error, a missing one empty.
     /// An undecodable record is skipped with a warning.
     pub(crate) fn try_read_persisted_records(&self) -> io::Result<Vec<DaemonStatusRecord>> {
+        self.try_read_persisted_records_checked()
+            .map(|(records, _)| records)
+    }
+
+    /// [`Self::try_read_persisted_records`], and whether every record was read: false when a
+    /// listing entry failed or a record could not be read or decoded.
+    fn try_read_persisted_records_checked(&self) -> io::Result<(Vec<DaemonStatusRecord>, bool)> {
         let entries = match fs::read_dir(self.record_dir()) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), true)),
             Err(e) => return Err(e),
         };
         let mut out = Vec::new();
-        for entry in entries.flatten() {
+        let mut complete = true;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    warn!(error = %e, "failed to list a daemon record");
+                    complete = false;
+                    continue;
+                }
+            };
             // Skip tmp files left behind by a crash inside `atomic_write`.
             if entry.path().extension().is_some_and(|e| e == "tmp") {
                 continue;
             }
-            match fs::read(entry.path())
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<DaemonStatusRecord>(&bytes).ok())
-            {
-                Some(record) => out.push(record),
-                None => warn!(path = %entry.path().display(), "failed to decode daemon record"),
+            match fs::read(entry.path()) {
+                // Removed since the listing.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                bytes => match bytes
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<DaemonStatusRecord>(&bytes).ok())
+                {
+                    Some(record) => out.push(record),
+                    None => {
+                        warn!(path = %entry.path().display(), "failed to decode daemon record");
+                        complete = false;
+                    }
+                },
             }
         }
-        Ok(out)
+        Ok((out, complete))
     }
 }
 

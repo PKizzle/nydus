@@ -1510,6 +1510,7 @@ async fn upload_artifact(
         .context("upload bootstrap")?;
 
     let mut zran_descriptors = Vec::with_capacity(artifact.zran_index_blob_ids.len());
+    let mut skipped_edges = Vec::new();
     for (i, blob_id) in artifact.zran_index_blob_ids.iter().enumerate() {
         // Data-less layers (directory/whiteout-only tars) have no zran index; the
         // sidecar manifest simply carries no descriptor for them.
@@ -1529,6 +1530,9 @@ async fn upload_artifact(
         let size = std::fs::metadata(&path)
             .with_context(|| format!("stat zran index {}", path.display()))?
             .len();
+        if !crate::source::trust::is_canonical_digest(&layer_digest) {
+            skipped_edges.push(layer_digest.clone());
+        }
         let digest = upload
             .write_blob(&path, index_blob_labels(subject, &layer_digest))
             .await
@@ -1538,6 +1542,13 @@ async fn upload_artifact(
             digest,
             size,
         });
+    }
+    if !skipped_edges.is_empty() {
+        info!(
+            subject,
+            layers = ?skipped_edges,
+            "non-canonical layer digests; their index blobs get no GC edge"
+        );
     }
 
     let prefetch_descriptor = if let Some(prefetch_id) = &artifact.prefetch_blob_id {
@@ -1772,7 +1783,8 @@ pub async fn completeness_check(
     Ok(true)
 }
 
-/// Labels every sidecar blob a local conversion uploads carries.
+/// Labels carried by every sidecar blob a local conversion uploads (bootstrap, index, prefetch,
+/// config, manifest).
 fn sidecar_blob_labels(subject: &str, role: &str) -> HashMap<String, String> {
     let mut m = HashMap::new();
     m.insert(
@@ -2892,11 +2904,6 @@ mod tests {
         assert!(!state.enqueue_suppressed("registry.local/other:1", failed_at));
     }
 
-    /// Fix 2 (GC pinning across promotion): the manifest GC labels reference
-    /// config + every data blob, and — only when a base record existed —
-    /// carry `gc.ref.content.base` pointing at the pre-promotion base
-    /// manifest so its tree stays GC-rooted while the optimized sidecar
-    /// lives.
     /// A locally converted index blob roots its layer directly, beside the subject edge, so the
     /// sidecar keeps the layer when the subject manifest has no layer edges.
     #[test]
@@ -2922,12 +2929,16 @@ mod tests {
                 .map(String::as_str),
             Some("index")
         );
-        // A layer without a digest gets no edge.
+        // A non-canonical layer digest gets no edge.
         assert!(
             !index_blob_labels(&subject, "").contains_key("containerd.io/gc.ref.content.layer")
         );
     }
 
+    /// The manifest GC labels reference config + every data blob, and — only
+    /// when a base record existed — carry `gc.ref.content.base` pointing at
+    /// the pre-promotion base manifest so its tree stays GC-rooted while the
+    /// optimized sidecar lives.
     #[test]
     fn manifest_gc_labels_pin_blobs_and_optionally_the_base_manifest() {
         let zran = vec![AutoAccelLayerDescriptor {

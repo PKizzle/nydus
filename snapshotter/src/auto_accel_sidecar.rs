@@ -27,8 +27,7 @@ use anyhow::{Context, Result, anyhow};
 use tracing::{debug, info, warn};
 
 use crate::auto_accel_oci::{
-    AUTO_ACCEL_BOOTSTRAP_MEDIATYPE, AUTO_ACCEL_CONFIG_MEDIATYPE,
-    AUTO_ACCEL_LAYER_DIGEST_ANNOTATION, AUTO_ACCEL_PREFETCH_MEDIATYPE,
+    AUTO_ACCEL_BOOTSTRAP_MEDIATYPE, AUTO_ACCEL_CONFIG_MEDIATYPE, AUTO_ACCEL_PREFETCH_MEDIATYPE,
     AUTO_ACCEL_SUBJECT_ANNOTATION, OCI_MANIFEST_MEDIATYPE, OciImageManifest,
 };
 // `AUTO_ACCEL_INDEX_MEDIATYPE` is the producer's per-layer media type, used
@@ -59,6 +58,7 @@ pub(crate) fn insert_layer_labels(labels: &mut HashMap<String, String>, layer_di
         labels.insert(LABEL_LAYER_GC_REF.to_string(), layer_digest.to_string());
     }
 }
+
 /// Set only by this node's auto-zran worker on a bootstrap `local_accel` built here; a peer pull
 /// writes its own labels (`labels_for_role`) and never this one. Provenance only: nothing
 /// served depends on it, page cache sharing fingerprints come from the node view.
@@ -439,6 +439,19 @@ impl SidecarLocator {
             }
         };
 
+        let skipped_edges: Vec<&str> = sidecar
+            .blobs
+            .iter()
+            .filter_map(|b| b.layer_digest.as_deref())
+            .filter(|d| !crate::source::trust::is_canonical_digest(d))
+            .collect();
+        if !skipped_edges.is_empty() {
+            warn!(
+                subject = manifest_digest,
+                layers = ?skipped_edges,
+                "peer sidecar names non-canonical layer digests; their index blobs get no GC edge"
+            );
+        }
         for blob in &sidecar.blobs {
             let labels = labels_for_role(
                 manifest_digest,
@@ -564,18 +577,13 @@ async fn fetch_peer_sidecar(
         )));
     }
 
-    let config = (&oci.config, AUTO_ACCEL_CONFIG_MEDIATYPE, None);
-    let layers = oci.layers.iter().map(|l| {
-        (
-            l,
-            role_for_media_type(&l.media_type),
-            l.annotations
-                .get(AUTO_ACCEL_LAYER_DIGEST_ANNOTATION)
-                .cloned(),
-        )
-    });
+    let config = (&oci.config, AUTO_ACCEL_CONFIG_MEDIATYPE);
+    let layers = oci
+        .layers
+        .iter()
+        .map(|l| (l, role_for_media_type(&l.media_type)));
     let mut blobs = Vec::with_capacity(oci.layers.len() + 1);
-    for (desc, role, layer_digest) in std::iter::once(config).chain(layers) {
+    for (desc, role) in std::iter::once(config).chain(layers) {
         // Only the manifest lookup tells whether a peer advertises the sidecar.
         let bytes = fetch(format!("/v2/{repo}/blobs/{}", desc.digest), None, desc.size)
             .await
@@ -591,7 +599,7 @@ async fn fetch_peer_sidecar(
         blobs.push(PeerBlob {
             digest: desc.digest.clone(),
             role,
-            layer_digest,
+            layer_digest: None,
             bytes,
         });
     }
@@ -603,6 +611,15 @@ async fn fetch_peer_sidecar(
             "peer mirror sidecar config has subject {}, expected {manifest_digest}",
             config.subject_manifest_digest
         )));
+    }
+    // The layer an index blob reads (and roots by its GC edge) is the one `stage()` links, taken
+    // from the verified config, never from the manifest's unchecked layer annotation.
+    for blob in &mut blobs[1..] {
+        blob.layer_digest = config
+            .zran_indexes
+            .iter()
+            .find(|z| z.digest == blob.digest)
+            .map(|z| z.layer_digest.clone());
     }
 
     Ok(PeerSidecar {
@@ -976,10 +993,6 @@ mod tests {
         }
     }
 
-    /// The GC-edge labels on the manifest blob are what keep the config
-    /// and layer blobs alive across containerd GC passes. A missing edge
-    /// here resurfaces as a peer-mirror 404 for a referenced blob on every
-    /// consumer node — pin the full shape.
     /// A peer-pulled bootstrap is labelled by `labels_for_role`, which never marks it as built
     /// here.
     #[test]
@@ -1007,6 +1020,10 @@ mod tests {
         assert!(!labels.contains_key(LABEL_LAYER_GC_REF));
     }
 
+    /// The GC-edge labels on the manifest blob are what keep the config
+    /// and layer blobs alive across containerd GC passes. A missing edge
+    /// here resurfaces as a peer-mirror 404 for a referenced blob on every
+    /// consumer node — pin the full shape.
     #[test]
     fn manifest_blob_labels_carry_gc_edges_for_all_references() {
         let oci = OciImageManifest {
@@ -1045,7 +1062,9 @@ mod tests {
 
     mod peer {
         use super::*;
-        use crate::auto_accel_oci::{OciManifestInputs, build_oci_manifest};
+        use crate::auto_accel_oci::{
+            AUTO_ACCEL_LAYER_DIGEST_ANNOTATION, OciManifestInputs, build_oci_manifest,
+        };
         use crate::auto_zran::{AutoAccelDescriptor, AutoAccelLayerDescriptor};
         use crate::peer_mirror::test_support::{self, Reply};
         use std::time::Duration;
@@ -1093,7 +1112,11 @@ mod tests {
                         "subject_manifest_digest": SUBJECT,
                         "image_ref": "example.com/app:1",
                         "bootstrap": {"digest": sha256(&bootstrap), "size": bootstrap.len()},
-                        "zran_indexes": [],
+                        "zran_indexes": [{
+                            "layer_digest": OTHER,
+                            "digest": sha256(&index),
+                            "size": index.len(),
+                        }],
                         "prefetch_blob": null,
                     }),
                     bootstrap,
@@ -1171,6 +1194,20 @@ mod tests {
             assert_eq!(roles, [AUTO_ACCEL_CONFIG_MEDIATYPE, "bootstrap", "index"]);
             assert_eq!(got.blobs[1].bytes, sidecar.bootstrap);
             assert_eq!(got.blobs[2].layer_digest.as_deref(), Some(OTHER));
+        }
+
+        /// An index blob's layer comes from the verified config: a manifest annotation naming
+        /// another layer does not decide its GC edge.
+        #[test]
+        fn index_layer_digest_comes_from_the_config_not_the_annotation() {
+            let mut sidecar = Sidecar::new();
+            let forged = format!("sha256:{}", "3".repeat(64));
+            sidecar.manifest.layers[1]
+                .annotations
+                .insert(AUTO_ACCEL_LAYER_DIGEST_ANNOTATION.to_string(), forged);
+            let got = fetch(&sidecar.serve(|_| {}), Duration::from_secs(5)).unwrap();
+            assert_eq!(got.blobs[2].layer_digest.as_deref(), Some(OTHER));
+            assert_eq!(got.blobs[1].layer_digest, None, "bootstrap");
         }
 
         #[test]
