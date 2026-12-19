@@ -133,6 +133,13 @@ Caveat: the TCP endpoint emits the process and snapshot-operation metrics plus
 tracked inside the sysctl controller and are unreachable from the TCP handler, so they render as
 `0`/absent there. Scrape the UDS `/metrics` if you need the GC counters.
 
+`nydus_snapshotter_daemon_records_unreadable` and `nydus_snapshotter_daemon_records_undecodable`
+count the files under `daemons/records/` that the last read could not read (`failed to read daemon
+record`, logged with the errno) and could not decode (`failed to decode daemon record`). Each such
+record may be a live mount, so while either is non-zero, cache GC and the stale daemon dir sweep
+do nothing and log why. Move the named file out of `daemons/records/` (or fix its permissions) to
+let them run again; a live mount whose record is moved away is no longer rebuilt after a restart.
+
 `snapshotter_auto_accel_sidecar_records` and `snapshotter_auto_accel_sidecar_records_pinned` count
 the auto-accel sidecar image records, and those carrying CRI's pin label, as of the reconciler's
 last sidecar sweep. Both appear once a sweep has run. Sidecars are pinned so kubelet's image GC

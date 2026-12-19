@@ -661,8 +661,16 @@ impl Reconciler {
         let supervisor = self.supervisor.clone();
         let root = daemons_root.to_path_buf();
         blocking::unblock(move || {
-            Ok(supervisor
-                .try_read_persisted_records()?
+            let read = supervisor.try_read_persisted_records()?;
+            if !read.complete() {
+                // A dir whose record did not decode would look recordless.
+                return Err(std::io::Error::other(format!(
+                    "{} daemon records cannot be read and {} cannot be decoded",
+                    read.unreadable, read.undecodable
+                )));
+            }
+            Ok(read
+                .records
                 .into_iter()
                 .map(|record| {
                     let dir = root.join(&record.slug);
@@ -837,7 +845,11 @@ impl Reconciler {
         let Some((manager, policy)) = &self.cache_gc else {
             return Ok(());
         };
-        let protected = self.supervisor.protected_cache_slugs().await;
+        let protected = self
+            .supervisor
+            .protected_cache_slugs()
+            .await
+            .context("not running cache GC")?;
         manager
             .garbage_collect(policy, &protected)
             .with_context(|| format!("cache GC failed for {}", manager.root().display()))?;
@@ -1663,6 +1675,29 @@ proc /proc proc rw,nosuid 0 0
 
         let err = reconciler.run_once().await.unwrap_err();
         assert!(format!("{err:#}").contains("daemon records"), "{err:#}");
+        assert!(stage.join("stage/bootstrap").exists());
+    }
+
+    /// A record that does not decode leaves its stage looking recordless, so the pass sweeps
+    /// nothing until it decodes again.
+    #[compio::test]
+    async fn an_undecodable_record_sweeps_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config: crate::config::SnapshotterConfig =
+            toml::from_str("[snapshotter.cache]\nretention = true\n").unwrap();
+        config.snapshotter.root = tmp.path().to_path_buf();
+        let stage = retained_stage(tmp.path(), "retained", unix_now() - 60);
+        let slug = stage.file_name().unwrap().to_str().unwrap();
+        let record = tmp.path().join(format!("daemons/records/{slug}.json"));
+        std::fs::write(&record, b"{ not a record").unwrap();
+        let reconciler = Reconciler::new(
+            Arc::new(DaemonSupervisor::new(config)),
+            Arc::new(SnapshotStore::open(&tmp.path().join("metadata.fjall")).unwrap()),
+            Duration::from_secs(3600),
+        );
+
+        let err = reconciler.run_once().await.unwrap_err();
+        assert!(format!("{err:#}").contains("cannot be decoded"), "{err:#}");
         assert!(stage.join("stage/bootstrap").exists());
     }
 

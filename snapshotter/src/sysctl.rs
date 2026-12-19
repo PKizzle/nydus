@@ -299,7 +299,7 @@ impl SystemController {
 
     /// Trigger cache GC using the controller's configured policy.
     pub async fn cache_gc(&self) -> Result<CacheGcReport> {
-        let protected = self.supervisor.protected_cache_slugs().await;
+        let protected = self.supervisor.protected_cache_slugs().await?;
         let report = self.cache.garbage_collect(&self.cache_policy, &protected)?;
         self.metrics
             .record_cache_gc(&report, self.cache_policy.dry_run);
@@ -310,7 +310,7 @@ impl SystemController {
     /// policy of `POST /api/v1/cache/gc`) without mutating the configured
     /// policy.
     pub async fn cache_gc_with_policy(&self, policy: &CacheGcPolicy) -> Result<CacheGcReport> {
-        let protected = self.supervisor.protected_cache_slugs().await;
+        let protected = self.supervisor.protected_cache_slugs().await?;
         let report = self.cache.garbage_collect(policy, &protected)?;
         self.metrics.record_cache_gc(&report, policy.dry_run);
         Ok(report)
@@ -975,6 +975,24 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
         controller.supervisor.parked_fd_count(),
     );
 
+    // As of the records read for `daemons` above. Non-zero holds back cache GC, the stale daemon
+    // dir sweep and the sidecar sweep until the record is fixed or removed.
+    let (unreadable, undecodable) = controller.supervisor.bad_record_counts();
+    body.push_str("# HELP nydus_snapshotter_daemon_records_unreadable Daemon records the last read could not read.\n");
+    body.push_str("# TYPE nydus_snapshotter_daemon_records_unreadable gauge\n");
+    push_metric(
+        &mut body,
+        "nydus_snapshotter_daemon_records_unreadable",
+        unreadable,
+    );
+    body.push_str("# HELP nydus_snapshotter_daemon_records_undecodable Daemon records the last read could not decode.\n");
+    body.push_str("# TYPE nydus_snapshotter_daemon_records_undecodable gauge\n");
+    push_metric(
+        &mut body,
+        "nydus_snapshotter_daemon_records_undecodable",
+        undecodable,
+    );
+
     if let Some(health) = controller.supervisor.last_mount_health() {
         body.push_str(
             "# HELP nydus_snapshotter_dead_mounts Live daemon mounts that failed the last health probe.\n",
@@ -1262,8 +1280,13 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
     );
 
     // "In use" means backing a live daemon (instance or live record), not
-    // merely present on disk — the same protection set cache GC honors.
-    let protected = controller.supervisor.protected_cache_slugs().await;
+    // merely present on disk — the same protection set cache GC honors. Without
+    // it (a record cannot be read) the count is 0 for that scrape.
+    let protected = controller
+        .supervisor
+        .protected_cache_slugs()
+        .await
+        .unwrap_or_default();
     let blobs_in_use = cache
         .entries
         .iter()
