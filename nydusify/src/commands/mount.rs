@@ -20,6 +20,7 @@ use tracing::{info, warn};
 use crate::cli::{BackendType, MountArgs};
 use crate::engine::manifest::validate_nydus_manifest;
 use crate::engine::oci::{client_options, fetch_platform_manifest};
+use crate::signal;
 
 use super::common::resolve_backend_config;
 
@@ -316,34 +317,6 @@ fn ensure_dir(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path).with_context(|| format!("create directory {}", path.display()))
 }
 
-/// SIGINT/SIGTERM/SIGHUP handling for the foreground mount. A tiny async-signal-safe
-/// handler flips an atomic flag that [`supervise`] polls.
-#[cfg(unix)]
-mod signal {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    static TERMINATED: AtomicBool = AtomicBool::new(false);
-
-    extern "C" fn handle(_sig: libc::c_int) {
-        TERMINATED.store(true, Ordering::SeqCst);
-    }
-
-    pub fn install() {
-        let handler = handle as *const () as libc::sighandler_t;
-        // SAFETY: `handler` is a valid `extern "C"` function pointer, and `handle` only performs
-        // an atomic store, which is async-signal-safe.
-        unsafe {
-            libc::signal(libc::SIGINT, handler);
-            libc::signal(libc::SIGTERM, handler);
-            libc::signal(libc::SIGHUP, handler);
-        }
-    }
-
-    pub fn terminated() -> bool {
-        TERMINATED.load(Ordering::SeqCst)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -425,16 +398,5 @@ mod tests {
     fn nydusd_config_omits_auth_when_no_credentials() {
         let config = build_nydusd_config("r.io", "a/b", Path::new("/c"), false, false, None);
         assert!(config["device"]["backend"]["config"].get("auth").is_none());
-    }
-
-    /// A dropped ssh session sends SIGHUP; nydusd runs in its own session and would outlive us.
-    #[cfg(unix)]
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support signal(2)")]
-    fn hangup_requests_teardown() {
-        signal::install();
-        // SAFETY: raise(2) only delivers the signal to this process.
-        assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
-        assert!(signal::terminated());
     }
 }
