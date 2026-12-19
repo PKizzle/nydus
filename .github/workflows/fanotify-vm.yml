@@ -11,13 +11,19 @@ on:
     branches: [master, production, "stable/**"]
     paths: &paths
       - 'service/src/fanotify*'
+      - 'service/src/singleton.rs'
+      - 'service/src/blob_cache.rs'
       - 'service/src/erofs_folio.rs'
       - 'service/examples/erofs_folio_probe.rs'
       - 'storage/**'
       - 'rafs/**'
       - 'builder/**'
       - 'utils/**'
+      - 'api/**'
       - 'snapshotter/src/daemon/**'
+      - 'snapshotter/src/grpc/**'
+      - 'snapshotter/src/auto_zran.rs'
+      - 'snapshotter/src/source/**'
       - 'snapshotter/src/recon/**'
       - 'snapshotter/src/cache.rs'
       - 'snapshotter/src/retention.rs'
@@ -25,9 +31,16 @@ on:
       - 'snapshotter/src/auto_accel_sidecar.rs'
       - 'misc/fanotify/**'
       - 'misc/erofs-folio/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'third_party/**'
       - '.github/workflows/fanotify-vm.yml'
   pull_request:
     paths: *paths
+  # Kernel-independent drift (a dependency, a runner image, a path the filter misses) shows up
+  # within a day.
+  schedule:
+    - cron: "30 4 * * *"
   workflow_dispatch:
 
 env:
@@ -47,35 +60,38 @@ jobs:
       cancel-in-progress: true
     strategy:
       fail-fast: false
-      # Ubuntu mainline builds: 6.18.y is the supported floor, 7.3.y the newest release, 7.4-rc the
-      # first with the EROFS partial-folio fix (52dceb88082b), which 7.3.1 lacks. `erofs_folio` is
-      # the self-test verdict on 4K pages, where 512-byte-block images trigger the bug.
+      # Ubuntu mainline builds: 6.18.y is the supported floor, 7.3.y the LTS, 7.4-rc the newest.
+      # 6.18.66 and 7.3.7 are the first with the fanotify range-record and concurrent-mark fixes.
+      # The EROFS partial-folio fix (52dceb88082b) reached 7.3.y in 7.3.5, so no amd64 kernel here
+      # is affected; the arm64 job keeps an affected one. `erofs_folio` is the self-test verdict on
+      # 4K pages, where 512-byte-block images trigger the bug. 4K pages also bound the EROFS block
+      # size at 4096 (the kernel rejects larger ones), so the 16K-block runs are in the arm64 job.
       # Per entry, bump all five together (sha256 from the release's CHECKSUMS file). `asan` marks
       # the one kernel that also runs the nydus-service tests under AddressSanitizer.
       matrix:
         include:
-        - kernel: 6.18.55
+        - kernel: 6.18.68
           erofs_folio: unaffected
-          image_deb: linux-image-unsigned-6.18.55-061855-generic_6.18.55-061855.202610031245_amd64.deb
-          modules_deb: linux-modules-6.18.55-061855-generic_6.18.55-061855.202610031245_amd64.deb
+          image_deb: linux-image-unsigned-6.18.68-061868-generic_6.18.68-061868.202612141042_amd64.deb
+          modules_deb: linux-modules-6.18.68-061868-generic_6.18.68-061868.202612141042_amd64.deb
           sha256: |
-            510c01027df618ed21f2ab7027f946e7e8d64e4c88702722577470dca03ee30f  linux-image-unsigned-6.18.55-061855-generic_6.18.55-061855.202610031245_amd64.deb
-            0f532598e00ba37515288eda4b53426ee7ce53abb99d949c911873c679d6aaf5  linux-modules-6.18.55-061855-generic_6.18.55-061855.202610031245_amd64.deb
-        - kernel: 7.3.1
-          erofs_folio: affected
+            857a4f6382d9b742e79701e2bcd2431ccb64486402e03ffde271ac8f8498be09  linux-image-unsigned-6.18.68-061868-generic_6.18.68-061868.202612141042_amd64.deb
+            d4e62f2849b5af0f16e03410510c99d6fd4e68c063adf8e8db6bf07da396b048  linux-modules-6.18.68-061868-generic_6.18.68-061868.202612141042_amd64.deb
+        - kernel: 7.3.9
+          erofs_folio: unaffected
           asan: true
-          image_deb: linux-image-unsigned-7.3.1-070301-generic_7.3.1-070301.202610301300_amd64.deb
-          modules_deb: linux-modules-7.3.1-070301-generic_7.3.1-070301.202610301300_amd64.deb
+          image_deb: linux-image-unsigned-7.3.9-070309-generic_7.3.9-070309.202612141034_amd64.deb
+          modules_deb: linux-modules-7.3.9-070309-generic_7.3.9-070309.202612141034_amd64.deb
           sha256: |
-            93c7c059e51cd81d7aa817f0cb0d2a7e94c5b04642a8e20de8b4ab4628b6a357  linux-image-unsigned-7.3.1-070301-generic_7.3.1-070301.202610301300_amd64.deb
-            7f9a44175036fd63b01ec317ccace29e184261a794d39046902439458fb18c2f  linux-modules-7.3.1-070301-generic_7.3.1-070301.202610301300_amd64.deb
-        - kernel: 7.4-rc1
+            ca48d14ac5e41e4f6d08c2821d54e7f5e0d1df1b201eee5918d12cb2dea8ee10  linux-image-unsigned-7.3.9-070309-generic_7.3.9-070309.202612141034_amd64.deb
+            c4be1e8f1e16f25963682ccbb2d2d39860ff984e4275a3ef4bdb1dab03d9636c  linux-modules-7.3.9-070309-generic_7.3.9-070309.202612141034_amd64.deb
+        - kernel: 7.4-rc7
           erofs_folio: unaffected
-          image_deb: linux-image-unsigned-7.4.0-070400rc1-generic_7.4.0-070400rc1.202611012313_amd64.deb
-          modules_deb: linux-modules-7.4.0-070400rc1-generic_7.4.0-070400rc1.202611012313_amd64.deb
+          image_deb: linux-image-unsigned-7.4.0-070400rc7-generic_7.4.0-070400rc7.202612132234_amd64.deb
+          modules_deb: linux-modules-7.4.0-070400rc7-generic_7.4.0-070400rc7.202612132234_amd64.deb
           sha256: |
-            5cba6ee87fbd2e326256fadadfd70048245d33cc244dca9daecd7e8b3e8ea29b  linux-image-unsigned-7.4.0-070400rc1-generic_7.4.0-070400rc1.202611012313_amd64.deb
-            8febb36deb72ced896b98c7991ddcff6046622f7575fed54370b95a1f9bf6dba  linux-modules-7.4.0-070400rc1-generic_7.4.0-070400rc1.202611012313_amd64.deb
+            c5029f712a840284c684f1ab5498e6c7ec5f7942df5e7ab353145e634c87c14a  linux-image-unsigned-7.4.0-070400rc7-generic_7.4.0-070400rc7.202612132234_amd64.deb
+            8b7360b53eddbd6f51d5c121e531fa48196aa6aa6042267343b2f423bfe4e629  linux-modules-7.4.0-070400rc7-generic_7.4.0-070400rc7.202612132234_amd64.deb
     env:
       KERNEL_URL: https://kernel.ubuntu.com/mainline/v${{ matrix.kernel }}/amd64
       KERNEL_IMAGE_DEB: ${{ matrix.image_deb }}
@@ -230,31 +246,46 @@ jobs:
   # misc/erofs-folio/qemu-test.sh boots Ubuntu's arm64 64K-page builds under QEMU TCG with a
   # busybox initrd and runs the probes and misc/fanotify scripts in it with static binaries.
   erofs-folio-arm64:
-    name: erofs-folio (arm64 64K pages, ${{ matrix.kernel }})
+    name: erofs-folio (arm64 64K pages, ${{ matrix.kernel }}, ${{ matrix.block_size }}-byte blocks)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     concurrency:
-      group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}-arm64-${{ matrix.kernel }}
+      group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}-arm64-${{ matrix.kernel }}-${{ matrix.block_size }}
       cancel-in-progress: true
     strategy:
       fail-fast: false
-      # Per entry, bump all five together (sha256 from the release's CHECKSUMS file).
+      # Per entry, bump all five together (sha256 from the release's CHECKSUMS file). 7.3.1 stays:
+      # it predates the partial-folio fix, so the page padding is tested against the real bug.
+      # `block_size` is the EROFS block size of the images the scripts that take BLOCK_SIZE build.
       matrix:
         include:
         - kernel: 7.3.1
           erofs_folio: affected
+          block_size: 4096
+          tests: dead-chunk-test runtime-test zran-multilayer-test reuse-test borrow-test
           image_deb: linux-image-unsigned-7.3.1-070301-generic-64k_7.3.1-070301.202610301300_arm64.deb
           modules_deb: linux-modules-7.3.1-070301-generic-64k_7.3.1-070301.202610301300_arm64.deb
           sha256: |
             be9788ec21f71180cd139860e5c96afc34ba0c157b7d6381c661683aba24e702  linux-image-unsigned-7.3.1-070301-generic-64k_7.3.1-070301.202610301300_arm64.deb
             0620b23fccb968d6276ef49ca276af2dd3c86a6278fdf603dab587763538647d  linux-modules-7.3.1-070301-generic-64k_7.3.1-070301.202610301300_arm64.deb
-        - kernel: 7.4-rc1
+        - kernel: 7.4-rc7
           erofs_folio: unaffected
-          image_deb: linux-image-unsigned-7.4.0-070400rc1-generic-64k_7.4.0-070400rc1.202611012313_arm64.deb
-          modules_deb: linux-modules-7.4.0-070400rc1-generic-64k_7.4.0-070400rc1.202611012313_arm64.deb
+          block_size: 4096
+          tests: dead-chunk-test runtime-test zran-multilayer-test reuse-test borrow-test
+          image_deb: linux-image-unsigned-7.4.0-070400rc7-generic-64k_7.4.0-070400rc7.202612132234_arm64.deb
+          modules_deb: linux-modules-7.4.0-070400rc7-generic-64k_7.4.0-070400rc7.202612132234_arm64.deb
           sha256: |
-            e5189da36f8c93ea7afab451095eb9d167a2b16b307867387a6d24ac0828946c  linux-image-unsigned-7.4.0-070400rc1-generic-64k_7.4.0-070400rc1.202611012313_arm64.deb
-            27846332665980ddaf169ead8671d259a8f2fe93a244139ba165236637788ea9  linux-modules-7.4.0-070400rc1-generic-64k_7.4.0-070400rc1.202611012313_arm64.deb
+            f15fe6a55032e00f61f7537c2dadfcdace36b3c7a070acd63f0a562819808058  linux-image-unsigned-7.4.0-070400rc7-generic-64k_7.4.0-070400rc7.202612132234_arm64.deb
+            d6cd34014da2b859e793ff70f7c48e96e59344b6da96af51d55e49b2e23e68c0  linux-modules-7.4.0-070400rc7-generic-64k_7.4.0-070400rc7.202612132234_arm64.deb
+        - kernel: 7.4-rc7
+          erofs_folio: unaffected
+          block_size: 16384
+          tests: runtime-test zran-multilayer-test
+          image_deb: linux-image-unsigned-7.4.0-070400rc7-generic-64k_7.4.0-070400rc7.202612132234_arm64.deb
+          modules_deb: linux-modules-7.4.0-070400rc7-generic-64k_7.4.0-070400rc7.202612132234_arm64.deb
+          sha256: |
+            f15fe6a55032e00f61f7537c2dadfcdace36b3c7a070acd63f0a562819808058  linux-image-unsigned-7.4.0-070400rc7-generic-64k_7.4.0-070400rc7.202612132234_arm64.deb
+            d6cd34014da2b859e793ff70f7c48e96e59344b6da96af51d55e49b2e23e68c0  linux-modules-7.4.0-070400rc7-generic-64k_7.4.0-070400rc7.202612132234_arm64.deb
     env:
       KERNEL_URL: https://kernel.ubuntu.com/mainline/v${{ matrix.kernel }}/arm64
       KERNEL_IMAGE_DEB: ${{ matrix.image_deb }}
@@ -313,6 +344,6 @@ jobs:
         KERNEL="$VMLINUZ" PROBE=$R/examples/erofs_folio_probe \
         MODULES_TAR="$RUNNER_TEMP/kernel/modules.tar" DEMO_IMAGE="$RUNNER_TEMP/demo.erofs" EXPECT="$EROFS_FOLIO" \
         EXPECT_PAGE_SIZE=64 QEMU_TIMEOUT=2400 \
-        FANOTIFY_TESTS="dead-chunk-test runtime-test zran-multilayer-test reuse-test borrow-test" \
+        FANOTIFY_TESTS="${{ matrix.tests }}" BLOCK_SIZE=${{ matrix.block_size }} \
         NYDUSD=$R/nydusd NYDUS_IMAGE=$R/nydus-image BASH_STATIC=/bin/bash-static MMAP_CAT="$RUNNER_TEMP/mmap-cat" \
           bash misc/erofs-folio/qemu-test.sh
