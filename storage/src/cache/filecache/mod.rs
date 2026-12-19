@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -227,15 +228,30 @@ impl FileCacheEntry {
         let reader = mgr.backend.get_reader(&blob_id).map_err(|e| {
             StorageError::InvalidData(format!("failed to get reader for blob {}, {}", blob_id, e))
         })?;
+        let blob_file_path = format!("{}/{}", mgr.work_dir, blob_id);
         let blob_meta_reader = if is_separate_meta {
-            mgr.backend.get_reader(&blob_meta_id).map_err(|e| {
-                StorageError::InvalidData(format!(
-                    "failed to get reader for blob.meta {}, {}",
-                    blob_id, e
-                ))
-            })?
+            match mgr.backend.get_reader(&blob_meta_id) {
+                Ok(reader) => Some(reader),
+                // The meta blob is only the source of the cached blob meta file, so a cached copy
+                // serves without it (an auto-accel zran index collected from containerd's content
+                // store, say). That copy is loaded and checked against the bootstrap below.
+                Err(e)
+                    if Path::new(&crate::meta::blob_meta_file_path(&blob_file_path)).is_file() =>
+                {
+                    warn!(
+                        "blob {blob_id}: meta blob {blob_meta_id} unavailable ({e}); serving its cached copy"
+                    );
+                    None
+                }
+                Err(e) => {
+                    return Err(StorageError::InvalidData(format!(
+                        "failed to get reader for blob.meta {}, {}",
+                        blob_id, e
+                    )));
+                }
+            }
         } else {
-            reader.clone()
+            Some(reader.clone())
         };
 
         // Turn off chunk deduplication in case of cache data encryption is enabled or is tarfs, and
@@ -258,7 +274,6 @@ impl FileCacheEntry {
         let blob_uncompressed_size = blob_info.uncompressed_size();
         let is_legacy_stargz = blob_info.is_legacy_stargz();
 
-        let blob_file_path = format!("{}/{}", mgr.work_dir, blob_id);
         let (
             file,
             meta,
@@ -382,11 +397,14 @@ impl FileCacheEntry {
             // A chunkdict-generated blob carries no valid chunk info, so building a
             // `FileCacheMeta` over it reads garbage; only `meta_ci_is_valid()` gates this.
             let meta = if blob_info.meta_ci_is_valid() {
+                // Without a reader the cached copy is all there is: load it now, so a bad copy
+                // fails the entry instead of every read.
+                let sync = blob_meta_reader.is_none();
                 let meta = FileCacheMeta::new(
                     blob_file_path,
                     blob_info.clone(),
-                    Some(blob_meta_reader),
-                    false,
+                    blob_meta_reader,
+                    sync,
                     load_chunk_digest,
                     mgr.metadata_source,
                 )?;
@@ -1097,6 +1115,92 @@ mod tests {
         // Once the last reference goes, it becomes collectable again.
         drop(cache);
         assert!(mgr.gc(None), "the manager should be collectable once idle");
+    }
+
+    /// A blob whose separate meta blob is gone from the backend opens from the blob meta file an
+    /// earlier opener cached, and without one fails as before.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
+    fn separate_meta_blob_opens_from_its_cached_meta_file_without_the_meta_blob() {
+        use crate::backend::{BackendError, BackendResult, BlobReader};
+        use crate::test::MockBackend;
+        use nydus_api::CacheConfigV2;
+        use nydus_utils::compress;
+        use nydus_utils::metrics::BackendMetrics;
+        use std::path::Path;
+        use tempfile::TempDir;
+
+        use crate::RAFS_DEFAULT_CHUNK_SIZE;
+
+        const DATA: &str = "233c72f2b6b698c07021c4da367cfe2dff4f049efbaa885ca0ff760ea297865a";
+        /// Holds the data blob only.
+        struct DataOnly(Arc<BackendMetrics>);
+        impl BlobBackend for DataOnly {
+            fn shutdown(&self) {}
+            fn metrics(&self) -> &BackendMetrics {
+                &self.0
+            }
+            fn get_reader(&self, blob_id: &str) -> BackendResult<Arc<dyn BlobReader>> {
+                if blob_id != DATA {
+                    return Err(BackendError::Unsupported(format!("no blob {blob_id}")));
+                }
+                Ok(Arc::new(MockBackend {
+                    metrics: self.0.clone(),
+                }))
+            }
+        }
+
+        let tmp_dir = TempDir::new().unwrap();
+        let config = CacheConfigV2 {
+            cache_type: "filecache".to_string(),
+            file_cache: Some(nydus_api::FileCacheConfig {
+                work_dir: tmp_dir.path().to_str().unwrap().to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let backend = Arc::new(DataOnly(BackendMetrics::new("meta-gone-test", "mock")));
+        let mgr = FileCacheMgr::new(
+            &config,
+            backend,
+            "meta-gone-test",
+            0,
+            MetadataSource::default(),
+        )
+        .unwrap();
+        mgr.init().unwrap();
+        let mut blob_info = BlobInfo::new(
+            0,
+            DATA.to_string(),
+            0x16c6000,
+            9839040,
+            RAFS_DEFAULT_CHUNK_SIZE as u32,
+            0xa3,
+            // As `nydus-image create --type targz-ref` writes a zran layer.
+            BlobFeatures::ALIGNED
+                | BlobFeatures::CHUNK_INFO_V2
+                | BlobFeatures::ZRAN
+                | BlobFeatures::SEPARATE
+                | BlobFeatures::CAP_TAR_TOC,
+        );
+        blob_info.set_blob_meta_info(0, 0xa1290, 0xa1290, compress::Algorithm::None as u32);
+        blob_info.set_blob_meta_digest([0x5a; 32]);
+        let blob_info = Arc::new(blob_info);
+
+        let err = mgr
+            .get_or_create_cache_entry(&blob_info)
+            .err()
+            .expect("nothing to read the blob meta from");
+        assert!(err.to_string().contains("blob.meta"), "{err}");
+
+        let root_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let fixture = Path::new(&root_dir).join(format!("../tests/texture/zran/{DATA}.blob.meta"));
+        std::fs::copy(fixture, tmp_dir.path().join(format!("{DATA}.blob.meta"))).unwrap();
+        let entry = mgr
+            .get_or_create_cache_entry(&blob_info)
+            .expect("the cached blob meta serves without the meta blob");
+        let meta = entry.meta.as_ref().unwrap().get_blob_meta().unwrap();
+        assert_eq!(meta.state.chunk_info_array.len(), 0xa3);
     }
 
     /// `pending_fill_timeout_secs` bounds a reader's wait on another reader's fill, in the chunk

@@ -55,9 +55,13 @@ cp "$BOOTSTRAP" "$ROOT/artifact/stage/bootstrap"
 # Once as is and once on a single CPU: with one CPU, libtest runs tests serially and its
 # output differs, and the daemon's threads compete for that CPU. A third run starts the
 # successor from a state without the blob list, as releases up to 3.3.0 saved it. A fourth
-# stops the predecessor gracefully: its events-answered token spares the group the sweep.
-for run in "" "taskset -c 0" "env NYDUS_TAKEOVER_STATE_WITHOUT_BLOB_LIST=1" "env NYDUS_TAKEOVER_GRACEFUL=1"; do
+# stops the predecessor gracefully: its events-answered token spares the group the sweep. A
+# fifth removes the zran index blob before the successor starts, as containerd's garbage
+# collector removes an auto-accel sidecar's blobs: the successor serves from the cached blob meta.
+for run in "" "taskset -c 0" "env NYDUS_TAKEOVER_STATE_WITHOUT_BLOB_LIST=1" "env NYDUS_TAKEOVER_GRACEFUL=1" \
+  "env NYDUS_TAKEOVER_REMOVE_BLOB=$META"; do
   rm -rf "$ROOT/snapshotter"
+  [ -f "$ROOT/artifact/backend/$META" ] || cp "$ROOT/out/$META" "$ROOT/artifact/backend/$META"
   NYDUS_E2E_ROOT="$ROOT" $run "$CARGO" test -p nydus-snapshotter --lib \
     daemon::tests::fanotify_takeover_serves_uncached_file_data -- --ignored --exact --nocapture
   rc=$?
