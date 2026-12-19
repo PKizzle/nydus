@@ -106,8 +106,8 @@ pub struct LocalAccelConfig {
     pub sched: SchedClass,
     /// `nice` level when `sched` is `Idle`.
     pub nice: i32,
-    /// Confine each `nydus-image` subprocess with `no_new_privs` and Landlock (Linux only; see
-    /// [`sandbox`]).
+    /// Run each `nydus-image` subprocess without capabilities, with `no_new_privs` and under
+    /// Landlock (Linux only; see [`sandbox`]).
     pub sandbox: bool,
 }
 
@@ -519,12 +519,18 @@ fn stage_blob(src: &Path, dst: &Path, what: &str) -> Result<()> {
 }
 
 /// Confinement for the converter subprocesses. They parse untrusted gzip, zstd and tar layers as
-/// root, so each one gets `no_new_privs` and a Landlock domain that allows reading its inputs and
-/// the system directories the `SchedClass` wrappers and the dynamic loader need, and writing only
-/// the per-image work dir. TCP bind/connect (ABI 4) and signals and abstract unix sockets leaving
-/// the domain (ABI 6) are denied too. Enforcement is best-effort by kernel ABI: rights the running
-/// kernel does not know are dropped, never an error. A Landlock call failing on a kernel that has
-/// Landlock is an error, and that conversion fails.
+/// root, so each one drops every capability and gets `no_new_privs` and a Landlock domain that
+/// allows reading its inputs and the system directories the `SchedClass` wrappers and the dynamic
+/// loader need, and writing only the per-image work dir. TCP bind/connect (ABI 4) and signals and
+/// abstract unix sockets leaving the domain (ABI 6) are denied too. Enforcement is best-effort by
+/// kernel ABI: rights the running kernel does not know are dropped, never an error. A Landlock
+/// call failing on a kernel that has Landlock is an error, and that conversion fails.
+///
+/// The subprocess keeps uid 0 because the snapshotter root is private to root (`0700`), but it
+/// needs no capability: everything it opens is owned by root and grants its owner access. There
+/// is no seccomp filter. Module loading, kexec, mount, swapon and reboot all need a capability,
+/// ptrace needs one against any process holding more than it does, and Landlock confines ptrace
+/// to its own domain.
 #[cfg(target_os = "linux")]
 mod sandbox {
     use std::io;
@@ -576,20 +582,85 @@ mod sandbox {
             let abi = kernel_abi();
             if abi == ABI::Unsupported {
                 tracing::info!(
-                    "nydus-image sandbox: Landlock unavailable on this kernel, enforcing no_new_privs only"
+                    "nydus-image sandbox: Landlock unavailable on this kernel, enforcing no capabilities and no_new_privs only"
                 );
             } else {
                 tracing::info!(
                     landlock_abi = ?abi,
                     tcp_denied = abi >= ABI::V4,
                     signals_and_abstract_sockets_scoped = abi >= ABI::V6,
-                    "nydus-image sandbox: no_new_privs + Landlock filesystem confinement"
+                    "nydus-image sandbox: no capabilities, no_new_privs + Landlock filesystem confinement"
                 );
             }
         });
     }
 
-    /// Make `cmd` confine itself before exec: read-only (plus execute) on `read` and
+    /// `struct __user_cap_header_struct` and `struct __user_cap_data_struct` of
+    /// `<linux/capability.h>`; the libc crate does not export them.
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: libc::c_int,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+    /// Drop every capability for good, in the forked child before exec. The bounding set goes
+    /// first, because dropping from it needs `CAP_SETPCAP` and an exec as uid 0 is granted the
+    /// whole bounding set; then the ambient set, then the effective, permitted and inheritable
+    /// sets. A caller that is not root and lacks `CAP_SETPCAP` keeps its bounding set: under
+    /// `no_new_privs` its exec gains nothing from it. Syscalls only, nothing allocates.
+    fn drop_capabilities() -> io::Result<()> {
+        // SAFETY: prctl and geteuid take and return integers only.
+        unsafe {
+            let mut cap = 0;
+            // PR_CAPBSET_READ fails with EINVAL past the last capability the kernel knows.
+            while libc::prctl(libc::PR_CAPBSET_READ, cap) >= 0 {
+                if libc::prctl(libc::PR_CAPBSET_DROP, cap) < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.raw_os_error() != Some(libc::EPERM) || libc::geteuid() == 0 {
+                        return Err(e);
+                    }
+                    break;
+                }
+                cap += 1;
+            }
+            if libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_CLEAR_ALL,
+                0,
+                0,
+                0,
+            ) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let mut header = CapHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let data = [CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        }; 2];
+        // SAFETY: version 3 takes a header and two data structs, both of which outlive the call.
+        if unsafe { libc::syscall(libc::SYS_capset, &mut header, data.as_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Make `cmd` drop every capability and confine itself before exec: read-only (plus execute) on `read` and
     /// [`SYSTEM_PATHS`], full access under `write_dir`, nothing else.
     ///
     /// The ruleset and its path fds are built here, in the parent; the child only calls
@@ -614,15 +685,19 @@ mod sandbox {
                     AccessFs::from_all(TARGET_ABI),
                 ))?,
         );
-        // SAFETY: `restrict_self` makes the prctl and landlock_restrict_self syscalls and closes
-        // the ruleset fd; neither it nor the errno recovery allocates.
+        // SAFETY: `drop_capabilities` makes syscalls only; `restrict_self` makes the prctl and
+        // landlock_restrict_self syscalls and closes the ruleset fd; neither it nor the errno
+        // recovery allocates.
         unsafe {
-            cmd.pre_exec(move || match ruleset.take() {
-                Some(r) => r.restrict_self().map(drop).map_err(|e| {
-                    nydus_utils::source_errno(&e)
-                        .map_or_else(io::Error::last_os_error, io::Error::from_raw_os_error)
-                }),
-                None => Ok(()),
+            cmd.pre_exec(move || {
+                drop_capabilities()?;
+                match ruleset.take() {
+                    Some(r) => r.restrict_self().map(drop).map_err(|e| {
+                        nydus_utils::source_errno(&e)
+                            .map_or_else(io::Error::last_os_error, io::Error::from_raw_os_error)
+                    }),
+                    None => Ok(()),
+                }
             });
         }
         Ok(())
@@ -826,6 +901,37 @@ mod tests {
         assert!(stderr.contains("Permission denied"), "stderr: {stderr}");
     }
 
+    /// A child under the sandbox holds no capability: none effective, permitted, inheritable or
+    /// ambient, and, when the test runs as root, an empty bounding set, so its exec as uid 0
+    /// regains nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_drops_every_capability() {
+        let work = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "grep ^Cap /proc/self/status"]);
+        sandbox::confine(&mut cmd, &[Path::new("/proc")], work.path()).unwrap();
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let status = String::from_utf8(out.stdout).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let root = unsafe { libc::geteuid() } == 0;
+        let mut checked = 0;
+        for line in status.lines() {
+            let (name, mask) = line.split_once(':').unwrap();
+            if name == "CapBnd" && !root {
+                continue;
+            }
+            assert_eq!(u64::from_str_radix(mask.trim(), 16).unwrap(), 0, "{line}");
+            checked += 1;
+        }
+        assert!(checked >= 4, "capability lines missing: {status}");
+    }
+
     /// The real conversion of a gzip layer succeeds under the sandbox, through the `Idle`
     /// `ionice`/`nice` wrappers, while the `nydus-image` it runs cannot write outside its work
     /// dir. `nydus_image` is a wrapper script that tries such a write before exec'ing the real
@@ -863,8 +969,19 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let layer = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tests/texture/zran/zran-two-streams.tar.gz");
+        // Laid out like a content-store blob: read-only, in a directory only its owner may
+        // enter, which the converter reaches by owner rights alone, holding no capability.
+        let content = tmp.path().join("content");
+        std::fs::create_dir(&content).unwrap();
+        std::fs::set_permissions(&content, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let layer = content.join("blob");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/texture/zran/zran-two-streams.tar.gz"),
+            &layer,
+        )
+        .unwrap();
+        std::fs::set_permissions(&layer, std::fs::Permissions::from_mode(0o444)).unwrap();
         let digest = hex::encode(sha2::Sha256::digest(std::fs::read(&layer).unwrap()));
         // containerd decompresses every gzip member, as Go's reader does by default.
         let mut tar = Vec::new();
