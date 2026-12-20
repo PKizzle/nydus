@@ -91,6 +91,8 @@ pub struct Reconciler {
     missing_live_blobs: std::sync::Mutex<HashSet<(String, String)>>,
     /// Slugs of the live accel mounts whose bootstrap the last pass could not read, logged once.
     unchecked_live_mounts: std::sync::Mutex<HashSet<String>>,
+    /// Sidecar-named image records whose tag is no sha256 digest, each logged once.
+    odd_sidecar_names: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Reconciler {
@@ -117,6 +119,7 @@ impl Reconciler {
             kept_live_sidecars: std::sync::Mutex::new(HashSet::new()),
             missing_live_blobs: std::sync::Mutex::new(HashSet::new()),
             unchecked_live_mounts: std::sync::Mutex::new(HashSet::new()),
+            odd_sidecar_names: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -398,10 +401,12 @@ impl Reconciler {
 
     /// Delete auto-accel sidecar Image records whose subject image no longer
     /// exists on the node (see [`Reconciler::with_sidecar_gc`]), or whose
-    /// manifest or blobs containerd no longer has. Best-effort
-    /// and conservative: any failure to enumerate or resolve images aborts the
-    /// pass without deleting anything, so a transient containerd hiccup can
-    /// never sweep a live sidecar.
+    /// manifest or blobs containerd no longer has. A failure to list the
+    /// images deletes nothing. An image whose manifests cannot be read keeps
+    /// every sidecar it may own ([`Subjects::may_own`]) and the sweep goes on
+    /// with the rest. Before each delete for a gone subject the images are
+    /// listed again, and before every delete the live and starting mounts are
+    /// read again: a sidecar either uses is kept.
     async fn check_orphan_sidecars(&self) -> Result<()> {
         let Some(deps) = &self.sidecar_gc else {
             return Ok(());
@@ -432,6 +437,21 @@ impl Reconciler {
         let mut kept = HashSet::new();
         for sidecar in sidecars {
             let subject_hex = &sidecar.name[SIDECAR_PREFIX.len()..];
+            // Any containerd client can name an image so; only a digest names a sidecar.
+            let Some(slug) = crate::auto_accel_sidecar::slug_for_digest(subject_hex) else {
+                if self
+                    .odd_sidecar_names
+                    .lock()
+                    .unwrap()
+                    .insert(sidecar.name.clone())
+                {
+                    warn!(
+                        image = %sidecar.name,
+                        "recon: sidecar-named image record whose tag is no sha256 digest; leaving it alone"
+                    );
+                }
+                continue;
+            };
             let subject = format!("sha256:{subject_hex}");
             let reason = if !subjects.may_own(sidecar, &subject) {
                 // Listed again right before the delete: an image pulled since keeps its sidecar.
@@ -481,7 +501,7 @@ impl Reconciler {
                 );
                 break;
             };
-            if live.contains(&crate::auto_accel_sidecar::slug_for_digest(&subject)) {
+            if live.contains(&slug) {
                 if !self
                     .kept_live_sidecars
                     .lock()
@@ -702,16 +722,20 @@ impl Reconciler {
     /// of stopped daemon records are kept within the retention limits instead
     /// (see [`Self::check_retention`]); `slow` is whether this is a slow pass.
     /// When the records cannot be read, nothing is swept: a retained stage
-    /// would look like a dir without a record.
+    /// would look like a dir without a record. When some record cannot be
+    /// read or decoded, retention and record pruning still run on the others
+    /// (each acts on one known record's own dir), and only the sweep is skipped.
     async fn check_stale_daemon_dirs(&self, slow: bool) -> Result<()> {
         let daemons_root = self.supervisor.daemons_root();
         let mut keep = self.supervisor.active_slugs().await;
         let mut result = Ok(());
+        let mut incomplete = None;
         if let Some(policy) = self.supervisor.retention_policy() {
-            let records = self
+            let (records, bad) = self
                 .read_daemon_records(&daemons_root)
                 .await
                 .context("failed to read the daemon records; not sweeping daemon dirs")?;
+            incomplete = bad;
             let retained: Vec<_> = records
                 .iter()
                 .filter(|r| !r.record.live && r.has_stage && !keep.contains(&r.record.slug))
@@ -742,6 +766,10 @@ impl Reconciler {
                 info!(pruned, "recon: pruned stopped daemon records");
             }
         }
+        if let Some(bad) = incomplete {
+            // A dir whose record did not decode would look recordless.
+            return result.and(Err(anyhow::anyhow!("{bad}; not sweeping daemon dirs")));
+        }
         // Without the mount table a dir with a mount under it looks sweepable: sweep nothing.
         let busy = match read_proc_mounts() {
             Ok(mounts) => mounts
@@ -762,19 +790,22 @@ impl Reconciler {
 
     /// The persisted daemon records, each with whether its daemon dir and its stage dir exist,
     /// read in one go on the blocking pool.
-    async fn read_daemon_records(&self, daemons_root: &Path) -> std::io::Result<Vec<RecordDirs>> {
+    /// With them, why the read is incomplete when a record could not be read or decoded.
+    async fn read_daemon_records(
+        &self,
+        daemons_root: &Path,
+    ) -> std::io::Result<(Vec<RecordDirs>, Option<String>)> {
         let supervisor = self.supervisor.clone();
         let root = daemons_root.to_path_buf();
         blocking::unblock(move || {
             let read = supervisor.try_read_persisted_records()?;
-            if !read.complete() {
-                // A dir whose record did not decode would look recordless.
-                return Err(std::io::Error::other(format!(
+            let bad = (!read.complete()).then(|| {
+                format!(
                     "{} daemon records cannot be read and {} cannot be decoded",
                     read.unreadable, read.undecodable
-                )));
-            }
-            Ok(read
+                )
+            });
+            let records = read
                 .records
                 .into_iter()
                 .map(|record| {
@@ -786,7 +817,8 @@ impl Reconciler {
                         record,
                     }
                 })
-                .collect())
+                .collect();
+            Ok((records, bad))
         })
         .await
     }
@@ -1422,19 +1454,31 @@ impl Subjects {
     }
 
     /// Whether an image may still have `subject`, the subject of `sidecar`: one names it, or
-    /// one that could not be resolved is the sidecar's subject image. A sidecar that does not
-    /// name its subject image (a peer pull) may belong to any of them.
+    /// one that could not be resolved is in the repository of the sidecar's subject image. The
+    /// label names only the ref that triggered the conversion, while every ref of the same
+    /// manifest shares the sidecar, so any tag of that repository may own it. A sidecar that
+    /// does not name its subject image (a peer pull) may belong to any of them.
     fn may_own(&self, sidecar: &crate::containerd_lookup::ImageRecord, subject: &str) -> bool {
         if self.present.contains(subject) {
             return true;
         }
         match sidecar.labels.get(SUBJECT_IMAGE_LABEL) {
             None => !self.unresolved.is_empty(),
-            Some(image) => self.unresolved.iter().any(|name| {
-                crate::containerd_lookup::record_matches_ref(name, image)
-                    || crate::containerd_lookup::record_matches_ref(image, name)
-            }),
+            Some(image) => self
+                .unresolved
+                .iter()
+                .any(|name| repository(name) == repository(image)),
         }
+    }
+}
+
+/// The repository of an image reference: without its `@digest` and its `:tag` (a `:` before the
+/// last `/` is a registry port).
+fn repository(image: &str) -> &str {
+    let name = image.split_once('@').map_or(image, |(name, _)| name);
+    match name.rsplit_once(':') {
+        Some((repo, tag)) if !tag.contains('/') => repo,
+        _ => name,
     }
 }
 
@@ -1932,6 +1976,38 @@ proc /proc proc rw,nosuid 0 0
         assert!(stage.join("stage/bootstrap").exists());
     }
 
+    /// An undecodable record stops only the sweep: retention still evicts a known stopped
+    /// record's idle stage, and the stage of the record that does not decode stays.
+    #[compio::test]
+    async fn an_undecodable_record_keeps_retention_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config: crate::config::SnapshotterConfig = toml::from_str(
+            "[snapshotter.cache]\nretention = true\nretention_idle_limit = \"1h\"\n\
+             retention_min_free = \"0%\"\n",
+        )
+        .unwrap();
+        config.snapshotter.root = tmp.path().to_path_buf();
+        let now = unix_now();
+        let idle = retained_stage(tmp.path(), "idle", now - 7200);
+        let unknown = retained_stage(tmp.path(), "unknown", now - 7200);
+        let slug = unknown.file_name().unwrap().to_str().unwrap();
+        std::fs::write(
+            tmp.path().join(format!("daemons/records/{slug}.json")),
+            b"{ not a record",
+        )
+        .unwrap();
+        let reconciler = Reconciler::new(
+            Arc::new(DaemonSupervisor::new(config)),
+            Arc::new(SnapshotStore::open(&tmp.path().join("metadata.fjall")).unwrap()),
+            Duration::from_secs(3600),
+        );
+
+        let err = reconciler.run_once().await.unwrap_err();
+        assert!(format!("{err:#}").contains("cannot be decoded"), "{err:#}");
+        assert!(!idle.exists(), "retention stopped");
+        assert!(unknown.join("stage/bootstrap").exists());
+    }
+
     /// A retained stage idle past its limit is evicted, its record kept. On the slow pass with
     /// `gc_max_bytes` set, retained stages go before any `work_dir` file.
     #[compio::test]
@@ -2057,7 +2133,7 @@ proc /proc proc rw,nosuid 0 0
     fn accel_work_dir_with(root: &Path, subject: &str, bootstrap: &[u8], backend: bool) -> PathBuf {
         let work_dir = root
             .join("auto-accel")
-            .join(crate::auto_accel_sidecar::slug_for_digest(subject));
+            .join(crate::auto_accel_sidecar::slug_for_digest(subject).unwrap());
         std::fs::create_dir_all(work_dir.join("stage")).unwrap();
         if backend {
             std::fs::create_dir_all(work_dir.join("backend")).unwrap();
@@ -2202,6 +2278,19 @@ proc /proc proc rw,nosuid 0 0
             .unwrap();
     }
 
+    /// A sidecar-named record whose tag is no sha256 digest (non-ASCII, or short) is left alone
+    /// rather than panicking the sweep, and the sweep goes on with the others.
+    #[test]
+    fn orphan_sweep_leaves_records_with_odd_tags_alone() {
+        let gone = format!("sha256:{:064x}", 7);
+        let non_ascii = format!("sha256:a{}", "é".repeat(10));
+        let f = sweep_fixture(&[&gone, &non_ascii, "sha256:abc"], None);
+        sweep(&f);
+        let mut want = vec![sidecar_name(&non_ascii), sidecar_name("sha256:abc")];
+        want.sort();
+        assert_eq!(sidecar_names(&f), want);
+    }
+
     /// An image the sweep cannot resolve (its index is not in the content store) and an image
     /// auto-accel cannot serve (its manifest is not there either) do not stop the sweep: the
     /// sidecar of another image goes.
@@ -2246,6 +2335,43 @@ proc /proc proc rw,nosuid 0 0
         ];
         want.sort();
         assert_eq!(sidecar_names(&f), want);
+    }
+
+    /// An unresolvable image keeps the sidecar of another tag of its repository: the label names
+    /// only the tag that triggered the conversion, and every tag of the manifest shares it.
+    #[test]
+    fn an_unresolvable_image_keeps_the_sidecars_of_its_repository() {
+        use crate::test_containerd::{FakeContainerd, image};
+        let subject = |n: u32| format!("sha256:{n:064x}");
+        let fake = FakeContainerd {
+            images: vec![
+                image("reg:5000/app:latest", INDEX_TYPE, "sha256:missing-index"),
+                sidecar(&subject(1), Some("reg:5000/app:1")),
+                sidecar(&subject(2), Some("reg:5000/app@sha256:00")),
+                sidecar(&subject(3), Some("reg:5000/other:1")),
+            ],
+            ..Default::default()
+        };
+        let f = sweep_fixture_with(fake);
+        sweep(&f);
+        let mut want = vec![
+            "reg:5000/app:latest".to_string(),
+            sidecar_name(&subject(1)),
+            sidecar_name(&subject(2)),
+        ];
+        want.sort();
+        assert_eq!(sidecar_names(&f), want);
+    }
+
+    #[test]
+    fn repository_drops_the_tag_and_digest_but_not_the_port() {
+        assert_eq!(repository("reg:5000/app:1"), "reg:5000/app");
+        assert_eq!(repository("reg:5000/app@sha256:ab"), "reg:5000/app");
+        assert_eq!(repository("reg:5000/app"), "reg:5000/app");
+        assert_eq!(
+            repository("docker.io/library/nginx:1.25"),
+            "docker.io/library/nginx"
+        );
     }
 
     /// A subject listed by an image's index keeps its sidecar, whatever the platform; the
@@ -2457,7 +2583,7 @@ proc /proc proc rw,nosuid 0 0
         let hold = f
             .reconciler
             .supervisor
-            .hold_accel_work_dir(&crate::auto_accel_sidecar::slug_for_digest(&subject));
+            .hold_accel_work_dir(&crate::auto_accel_sidecar::slug_for_digest(&subject).unwrap());
         let runtime = compio::runtime::Runtime::new().unwrap();
 
         runtime

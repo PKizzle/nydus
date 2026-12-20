@@ -784,7 +784,7 @@ fn group_records_by_target(records: &[ImageRecord]) -> Vec<RecordGroup> {
 
 /// Does an image-record name refer to `image_ref`? Exact match, or the
 /// record's name part (before `@digest` / `:tag`) equals a name-only ref.
-pub(crate) fn record_matches_ref(record_name: &str, image_ref: &str) -> bool {
+fn record_matches_ref(record_name: &str, image_ref: &str) -> bool {
     if record_name == image_ref {
         return true;
     }

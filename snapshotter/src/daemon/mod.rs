@@ -1506,6 +1506,23 @@ impl DaemonSupervisor {
         }
     }
 
+    /// Whether a mount other than `hold`'s own Prepare uses its work dir: another Prepare holds
+    /// it too, or a live daemon serves it. True when the records cannot all be read.
+    pub async fn accel_work_dir_used_by_others(&self, hold: &AccelWorkDirHold) -> bool {
+        if self
+            .accel_holds
+            .lock()
+            .unwrap()
+            .get(&hold.slug)
+            .is_some_and(|&n| n > 1)
+        {
+            return true;
+        }
+        self.live_accel_slugs(false)
+            .await
+            .is_none_or(|live| live.contains(&hold.slug))
+    }
+
     /// Slugs of the `auto-accel/<slug>` work dirs a live daemon serves (an in-memory instance or
     /// a live record), plus with `starting` the held ones ([`Self::hold_accel_work_dir`]).
     /// `None` when the records cannot all be read: any of them may be such a daemon.
@@ -2829,21 +2846,40 @@ impl DaemonSupervisor {
         )
         .await;
         self.unswept.lock().unwrap().extend(unswept);
-        let records = self.read_persisted_records();
+        // A live mount whose record cannot be read looks recordless: its fd is not reclaimed.
+        let (records, complete) = match self.try_read_persisted_records() {
+            Ok(read) => {
+                let complete = read.complete();
+                (read.records, complete)
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to read daemon records directory");
+                (Vec::new(), false)
+            }
+        };
         let by_slug: HashMap<&str, &DaemonStatusRecord> = records
             .iter()
             .filter(|r| r.live)
             .map(|r| (r.slug.as_str(), r))
             .collect();
+        let reclaim = reclaimable_parked(stored.keys().map(String::as_str), &by_slug, complete);
 
         let mut restored = 0;
         for (slug, fds) in &stored {
             let Some(record) = by_slug.get(slug.as_str()) else {
-                warn!(
-                    slug,
-                    "preserved fd has no live daemon record; reclaiming the orphaned mount"
-                );
-                self.reclaim_unadoptable_fd(slug);
+                if reclaim.contains(&slug.as_str()) {
+                    warn!(
+                        slug,
+                        "preserved fd has no live daemon record; reclaiming the orphaned mount"
+                    );
+                    self.reclaim_unadoptable_fd(slug);
+                } else {
+                    warn!(
+                        slug,
+                        "preserved fd has no readable live daemon record, and some record cannot \
+                         be read or decoded; leaving it parked"
+                    );
+                }
                 continue;
             };
             // Newest parked generation wins: stores written by builds that
@@ -3783,6 +3819,19 @@ impl PersistedRecords {
     pub fn complete(&self) -> bool {
         self.unreadable == 0 && self.undecodable == 0
     }
+}
+
+/// The parked slugs without a live record whose fd and mount `restore_from_store` reclaims:
+/// none unless every record was read (`records_complete`), since one that was not may be theirs.
+fn reclaimable_parked<'a>(
+    parked: impl IntoIterator<Item = &'a str>,
+    live: &HashMap<&str, &DaemonStatusRecord>,
+    records_complete: bool,
+) -> Vec<&'a str> {
+    parked
+        .into_iter()
+        .filter(|slug| records_complete && !live.contains_key(slug))
+        .collect()
 }
 
 /// The start gap of a daemon of the image whose record is `previous`, starting at `now`: learned
@@ -7742,6 +7791,40 @@ mod tests {
         );
     }
 
+    /// A Prepare's own hold does not make its work dir used by others; a second Prepare's hold,
+    /// a live record serving it, or a record that cannot be decoded does.
+    #[compio::test]
+    async fn an_accel_work_dir_is_used_by_others_beyond_the_own_hold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SnapshotterConfig::default();
+        config.snapshotter.root = tmp.path().to_path_buf();
+        let supervisor = DaemonSupervisor::new(config);
+        let slug = "0123456789abcdef";
+        let own = supervisor.hold_accel_work_dir(slug);
+        assert!(!supervisor.accel_work_dir_used_by_others(&own).await);
+
+        let other = supervisor.hold_accel_work_dir(slug);
+        assert!(supervisor.accel_work_dir_used_by_others(&own).await);
+        drop(other);
+        assert!(!supervisor.accel_work_dir_used_by_others(&own).await);
+
+        fs::create_dir_all(supervisor.record_dir()).unwrap();
+        let record = sample_record(
+            tmp.path()
+                .join(format!("auto-accel/{slug}/stage/bootstrap")),
+        );
+        fs::write(
+            supervisor.record_path(&record.slug),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        assert!(supervisor.accel_work_dir_used_by_others(&own).await);
+        fs::write(supervisor.record_path(&record.slug), b"{ not a record").unwrap();
+        assert!(supervisor.accel_work_dir_used_by_others(&own).await);
+        fs::remove_file(supervisor.record_path(&record.slug)).unwrap();
+        assert!(!supervisor.accel_work_dir_used_by_others(&own).await);
+    }
+
     /// A live mount known only by its record keeps its cache protected: a record that cannot be
     /// read or decoded might be that mount, so the protection set is an error rather than one
     /// without it.
@@ -8145,6 +8228,17 @@ mod tests {
         let record: DaemonStatusRecord = serde_json::from_value(value).unwrap();
         assert!(record.holder_keys.is_empty());
         assert_eq!(restored_holder_state(&record), (1, HashSet::new()));
+    }
+
+    /// A parked fd without a live record is reclaimed only when every record was read: a
+    /// record that cannot be read or decoded may be its live mount.
+    #[test]
+    fn parked_fds_without_a_record_are_kept_while_a_record_is_unreadable() {
+        let record = sample_record(PathBuf::from("/tmp/bootstrap"));
+        let live = HashMap::from([(record.slug.as_str(), &record)]);
+        let parked = [record.slug.as_str(), "lost"];
+        assert_eq!(reclaimable_parked(parked, &live, true), ["lost"]);
+        assert!(reclaimable_parked(parked, &live, false).is_empty());
     }
 
     #[test]
