@@ -86,6 +86,8 @@ pub struct Reconciler {
     retained_sizes: std::sync::Mutex<HashMap<String, (i64, u64)>>,
     /// Sidecar records the last sweep kept for a live or starting mount, so each is logged once.
     kept_live_sidecars: std::sync::Mutex<HashSet<String>>,
+    /// Sidecar-named image records whose tag is no sha256 digest, each logged once.
+    odd_sidecar_names: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Reconciler {
@@ -110,6 +112,7 @@ impl Reconciler {
             dead_mounts: std::sync::Mutex::new(HashSet::new()),
             retained_sizes: std::sync::Mutex::new(HashMap::new()),
             kept_live_sidecars: std::sync::Mutex::new(HashSet::new()),
+            odd_sidecar_names: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -447,6 +450,21 @@ impl Reconciler {
         let mut kept = HashSet::new();
         for sidecar in sidecars {
             let subject_hex = &sidecar.name[SIDECAR_PREFIX.len()..];
+            // Any containerd client can name an image so; only a digest names a sidecar.
+            let Some(slug) = crate::auto_accel_sidecar::slug_for_digest(subject_hex) else {
+                if self
+                    .odd_sidecar_names
+                    .lock()
+                    .unwrap()
+                    .insert(sidecar.name.clone())
+                {
+                    warn!(
+                        image = %sidecar.name,
+                        "recon: sidecar-named image record whose tag is no sha256 digest; leaving it alone"
+                    );
+                }
+                continue;
+            };
             let subject = format!("sha256:{subject_hex}");
             let reason = if !live_subjects.contains(&subject) {
                 "subject image gone"
@@ -482,7 +500,7 @@ impl Reconciler {
                 );
                 break;
             };
-            if live.contains(&crate::auto_accel_sidecar::slug_for_digest(&subject)) {
+            if live.contains(&slug) {
                 if !self
                     .kept_live_sidecars
                     .lock()
@@ -1885,7 +1903,7 @@ proc /proc proc rw,nosuid 0 0
     fn accel_work_dir_with(root: &Path, subject: &str, bootstrap: &[u8], backend: bool) -> PathBuf {
         let work_dir = root
             .join("auto-accel")
-            .join(crate::auto_accel_sidecar::slug_for_digest(subject));
+            .join(crate::auto_accel_sidecar::slug_for_digest(subject).unwrap());
         std::fs::create_dir_all(work_dir.join("stage")).unwrap();
         if backend {
             std::fs::create_dir_all(work_dir.join("backend")).unwrap();
@@ -2011,6 +2029,30 @@ proc /proc proc rw,nosuid 0 0
         assert_eq!(names, [sidecar_name(&second)]);
     }
 
+    /// A sidecar-named record whose tag is no sha256 digest (non-ASCII, or short) is left alone
+    /// rather than panicking the sweep, and the sweep goes on with the others.
+    #[test]
+    fn orphan_sweep_leaves_records_with_odd_tags_alone() {
+        let gone = format!("sha256:{:064x}", 7);
+        let non_ascii = format!("sha256:a{}", "é".repeat(10));
+        let f = sweep_fixture(&[&gone, &non_ascii, "sha256:abc"], None);
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+        let mut names: Vec<_> = f
+            .images
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        names.sort();
+        let mut want = vec![sidecar_name(&non_ascii), sidecar_name("sha256:abc")];
+        want.sort();
+        assert_eq!(names, want);
+    }
+
     /// A sidecar whose work dir a Prepare holds, staging it or starting its daemon, is kept
     /// until the hold drops.
     #[test]
@@ -2020,7 +2062,7 @@ proc /proc proc rw,nosuid 0 0
         let hold = f
             .reconciler
             .supervisor
-            .hold_accel_work_dir(&crate::auto_accel_sidecar::slug_for_digest(&subject));
+            .hold_accel_work_dir(&crate::auto_accel_sidecar::slug_for_digest(&subject).unwrap());
         let runtime = compio::runtime::Runtime::new().unwrap();
 
         runtime

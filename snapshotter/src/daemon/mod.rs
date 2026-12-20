@@ -1506,6 +1506,23 @@ impl DaemonSupervisor {
         }
     }
 
+    /// Whether a mount other than `hold`'s own Prepare uses its work dir: another Prepare holds
+    /// it too, or a live daemon serves it. True when the records cannot all be read.
+    pub async fn accel_work_dir_used_by_others(&self, hold: &AccelWorkDirHold) -> bool {
+        if self
+            .accel_holds
+            .lock()
+            .unwrap()
+            .get(&hold.slug)
+            .is_some_and(|&n| n > 1)
+        {
+            return true;
+        }
+        self.live_accel_slugs(false)
+            .await
+            .is_none_or(|live| live.contains(&hold.slug))
+    }
+
     /// Slugs of the `auto-accel/<slug>` work dirs a live daemon serves (an in-memory instance or
     /// a live record), plus with `starting` the held ones ([`Self::hold_accel_work_dir`]).
     /// `None` when the records cannot all be read: any of them may be such a daemon.
@@ -7772,6 +7789,40 @@ mod tests {
                 .unwrap()
                 .contains(&slug)
         );
+    }
+
+    /// A Prepare's own hold does not make its work dir used by others; a second Prepare's hold,
+    /// a live record serving it, or a record that cannot be decoded does.
+    #[compio::test]
+    async fn an_accel_work_dir_is_used_by_others_beyond_the_own_hold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SnapshotterConfig::default();
+        config.snapshotter.root = tmp.path().to_path_buf();
+        let supervisor = DaemonSupervisor::new(config);
+        let slug = "0123456789abcdef";
+        let own = supervisor.hold_accel_work_dir(slug);
+        assert!(!supervisor.accel_work_dir_used_by_others(&own).await);
+
+        let other = supervisor.hold_accel_work_dir(slug);
+        assert!(supervisor.accel_work_dir_used_by_others(&own).await);
+        drop(other);
+        assert!(!supervisor.accel_work_dir_used_by_others(&own).await);
+
+        fs::create_dir_all(supervisor.record_dir()).unwrap();
+        let record = sample_record(
+            tmp.path()
+                .join(format!("auto-accel/{slug}/stage/bootstrap")),
+        );
+        fs::write(
+            supervisor.record_path(&record.slug),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        assert!(supervisor.accel_work_dir_used_by_others(&own).await);
+        fs::write(supervisor.record_path(&record.slug), b"{ not a record").unwrap();
+        assert!(supervisor.accel_work_dir_used_by_others(&own).await);
+        fs::remove_file(supervisor.record_path(&record.slug)).unwrap();
+        assert!(!supervisor.accel_work_dir_used_by_others(&own).await);
     }
 
     /// A live mount known only by its record keeps its cache protected: a record that cannot be
