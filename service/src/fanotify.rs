@@ -2343,6 +2343,81 @@ pub fn deny_stranded_events(group: RawFd, fd_limit: RawFd) -> Result<Option<usiz
     Ok(Some(denied))
 }
 
+/// A fanotify group no handler serves, whose events a thread of its own denies with `EIO`.
+///
+/// It keeps a group open under its live mount while nothing can serve it, for example after
+/// a takeover failed: closing the group would allow (`fanotify_release()`) every queued event
+/// and leave the mount unmarked, so reads of unfilled ranges would return the sparse holes'
+/// zeros. A denied read fails, or retries its readahead, until a daemon armed on the same
+/// cache files serves it. Dropping it stops the thread, denies what is still queued, and only
+/// then closes the group.
+pub struct DenyingGroup {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<OwnedFd>>,
+}
+
+impl DenyingGroup {
+    /// Start denying the events of `group`.
+    pub fn spawn(group: OwnedFd) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("fanotify-deny".into())
+            .spawn(move || {
+                while !stopping.load(Ordering::Acquire) {
+                    deny_ready_events(group.as_raw_fd(), 100);
+                }
+                group
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for DenyingGroup {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(Ok(group)) = self.thread.take().map(|thread| thread.join()) {
+            // Whatever was raised after the thread's last poll; the group closes after this.
+            while deny_ready_events(group.as_raw_fd(), 0) > 0 {}
+        }
+    }
+}
+
+/// Wait up to `timeout_ms` for `group` to become readable, then deny and close every event of
+/// one read of it. Returns how many events were denied.
+fn deny_ready_events(group: RawFd, timeout_ms: libc::c_int) -> usize {
+    let mut ready = libc::pollfd {
+        fd: group,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `ready` is one valid `pollfd`.
+    if unsafe { libc::poll(&mut ready, 1, timeout_ms) } <= 0 {
+        return 0;
+    }
+    let mut buf = vec![0u8; EVENT_BUF_SIZE];
+    // SAFETY: `buf` is writable for `buf.len()` bytes; one read after POLLIN does not block.
+    let n = unsafe { libc::read(group, buf.as_mut_ptr().cast(), buf.len()) };
+    if n <= 0 {
+        // EMFILE/ENFILE/ENOMEM are transient; the next poll retries.
+        return 0;
+    }
+    let mut denied = 0;
+    for_each_parsable_event(&buf[..n as usize], |meta, _| {
+        let event_fd = meta.fd as RawFd;
+        if event_fd >= 0 {
+            write_response(group, event_fd, fan_deny_errno(libc::EIO));
+            // SAFETY: the read handed this event fd to us, to be answered and closed once.
+            unsafe { libc::close(event_fd) };
+            denied += 1;
+        }
+    });
+    denied
+}
+
 /// Walk an untrusted event buffer the way the worker does, extracting each record's range, and
 /// return how many records carried one. Entry point for the `fanotify_events` fuzz target.
 #[cfg(feature = "fuzzing")]
@@ -3671,6 +3746,41 @@ mod tests {
         buf.extend_from_slice(&event_header(9, FAN_PRE_ACCESS, 0));
 
         assert_eq!(walk_deniable_events(&buf), vec![7, 9]);
+    }
+
+    #[test]
+    fn a_denying_group_answers_an_event_queued_before_it_drops() {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a writable array of two descriptors, as `socketpair` requires.
+        let ret = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(ret, 0);
+        // SAFETY: both are the sockets just created above, each wrapped exactly once.
+        let (group, peer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        // The event fd the deny closes: a descriptor of this process, as a read hands it over.
+        let event_fd = std::os::fd::IntoRawFd::into_raw_fd(File::open("/dev/null").unwrap());
+        let event = event_header(event_fd, FAN_PRE_ACCESS, 0);
+        let denying = DenyingGroup::spawn(group).unwrap();
+        // SAFETY: `event` is readable for its length.
+        let sent = unsafe { libc::write(peer.as_raw_fd(), event.as_ptr().cast(), event.len()) };
+        assert_eq!(sent, event.len() as isize);
+        // Answered by the thread or, at the latest, by the drain on drop.
+        drop(denying);
+        let mut resp = [0u8; std::mem::size_of::<fanotify_response>()];
+        // SAFETY: `resp` is writable for its length; the queued answer makes this not block.
+        let n = unsafe { libc::read(peer.as_raw_fd(), resp.as_mut_ptr().cast(), resp.len()) };
+        assert_eq!(n, resp.len() as isize, "the event was never answered");
+        assert_eq!(i32::from_ne_bytes(resp[..4].try_into().unwrap()), event_fd);
+        assert_eq!(
+            u32::from_ne_bytes(resp[4..].try_into().unwrap()),
+            fan_deny_errno(libc::EIO)
+        );
     }
 
     /// Collect the fds that [`FanotifyHandler::deny_events_in_buffer`] would answer.

@@ -593,6 +593,11 @@ pub struct DaemonSupervisor {
     /// Slugs whose parked group the startup sweep could not finish. The events-answered token
     /// never lists them, so the next process sweeps them again.
     unswept: StdMutex<HashSet<String>>,
+    /// Parked groups whose takeover failed, by slug, kept open and denying every event until
+    /// `rebuild_from_records` has replaced their daemon: a closed group would let reads of its
+    /// live mount through to the sparse holes' zeros.
+    #[cfg(target_os = "linux")]
+    denying_groups: StdMutex<HashMap<String, nydus_service::fanotify::DenyingGroup>>,
     /// Daemon records the last read of the records dir could not read, and could not decode.
     records_unreadable: AtomicUsize,
     records_undecodable: AtomicUsize,
@@ -668,6 +673,8 @@ impl DaemonSupervisor {
                     .finish()
             },
             unswept: StdMutex::new(HashSet::new()),
+            #[cfg(target_os = "linux")]
+            denying_groups: StdMutex::default(),
             records_unreadable: AtomicUsize::new(0),
             records_undecodable: AtomicUsize::new(0),
             accel_holds: Arc::default(),
@@ -2888,6 +2895,7 @@ impl DaemonSupervisor {
         let reclaim = reclaimable_parked(stored.keys().map(String::as_str), &by_slug, complete);
 
         let mut restored = 0;
+        let mut failed_takeovers = Vec::new();
         for (slug, fds) in &stored {
             let Some(record) = by_slug.get(slug.as_str()) else {
                 if reclaim.contains(&slug.as_str()) {
@@ -2926,10 +2934,11 @@ impl DaemonSupervisor {
                             // (systemd's dup would pin a group nobody drains)
                             // and leave the mount for the record rebuild,
                             // which re-arms fresh marks in place.
-                            warn!(slug, image_ref = %record.image_ref, error = format!("{e:#}"), "fanotify takeover failed; falling back to the record rebuild");
+                            warn!(slug, image_ref = %record.image_ref, error = format!("{e:#}"), "fanotify takeover failed; denying its reads until the record rebuild");
                             if let Err(e) = crate::fdstore::remove_fd(slug) {
                                 warn!(slug, error = %e, "failed to evict preserved fd from the systemd fd store");
                             }
+                            failed_takeovers.push(slug.clone());
                         }
                     }
                 }
@@ -2961,7 +2970,32 @@ impl DaemonSupervisor {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        for slug in failed_takeovers {
+            let Some(group) = stored.remove(&slug).and_then(|mut fds| fds.pop()) else {
+                continue;
+            };
+            match nydus_service::fanotify::DenyingGroup::spawn(group) {
+                Ok(denying) => {
+                    self.denying_groups.lock().unwrap().insert(slug, denying);
+                }
+                Err(e) => {
+                    warn!(slug, error = %e, "cannot deny the events of a parked fanotify group")
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        drop(failed_takeovers);
         restored
+    }
+
+    /// Close the group of `slug` that `restore_from_store` kept denying, once its record's
+    /// rebuild is over.
+    fn release_denying_group(&self, slug: &str) {
+        #[cfg(target_os = "linux")]
+        drop(self.denying_groups.lock().unwrap().remove(slug));
+        #[cfg(not(target_os = "linux"))]
+        let _ = slug;
     }
 
     /// Rebuild live daemon instances from their persisted records at startup.
@@ -3031,6 +3065,7 @@ impl DaemonSupervisor {
                         .insert(record.image_ref.clone(), instance);
                     rebuilt += 1;
                     info!(image_ref = %record.image_ref, refcount = record.refcount, "rebuilt daemon instance from persisted record");
+                    self.release_denying_group(&record.slug);
                 }
                 Err(e) => {
                     // The image may be gone entirely (removed while we were
@@ -3050,11 +3085,15 @@ impl DaemonSupervisor {
                             }
                         }
                     }
+                    self.release_denying_group(&record.slug);
                     self.clear_failover_state(&record.slug);
                     let _ = fs::remove_file(self.record_path(&record.slug));
                 }
             }
         }
+        // Groups whose record the rebuild no longer found live.
+        #[cfg(target_os = "linux")]
+        self.denying_groups.lock().unwrap().clear();
         rebuilt
     }
 
@@ -3317,7 +3356,13 @@ impl DaemonSupervisor {
         let has_auth = backend.registry.as_ref().is_some_and(|r| r.auth.is_some());
         let blobs = Some(self.fanotify_blob_list(slug, backend)?);
         let (daemon, poll) = self
-            .adopt_fanotify_group(image_ref_str, slug, fan_fd, state, blobs, |_| ())
+            .adopt_fanotify_group(image_ref_str, slug, fan_fd, state, blobs, |daemon| {
+                // Its workers stop without answering; the caller denies the group's events.
+                #[cfg(target_os = "linux")]
+                stop_without_answering(daemon);
+                #[cfg(not(target_os = "linux"))]
+                let _ = daemon;
+            })
             .await?;
 
         let (refcount, holders) = restored_holder_state(record);
@@ -3496,14 +3541,8 @@ impl DaemonSupervisor {
                     group.as_raw_fd(),
                     state,
                     Some(blobs),
-                    |new| {
-                        // Its workers stop without answering; the old ones take the queue back.
-                        if let Ok(controller) = controller(new) {
-                            drop(controller.suspend_fanotify_handlers());
-                        }
-                        let _ = new.trigger_stop();
-                        let _ = new.wait();
-                    },
+                    // Its workers stop without answering; the old ones take the queue back.
+                    stop_without_answering,
                 )
                 .await;
             let (daemon, poll) = match adopted {
@@ -5456,6 +5495,20 @@ async fn deny_stranded_events(
     }
 }
 
+/// Stop a fanotify daemon whose takeover failed, its workers first and without answering
+/// what is queued, so whoever holds the group next answers every event exactly once.
+#[cfg(target_os = "linux")]
+fn stop_without_answering(daemon: &Arc<dyn NydusDaemon>) {
+    if let Some(controller) = daemon
+        .as_any()
+        .downcast_ref::<nydus_service::ServiceController>()
+    {
+        drop(controller.suspend_fanotify_handlers());
+    }
+    let _ = daemon.trigger_stop();
+    let _ = daemon.wait();
+}
+
 /// Stop a daemon's service threads WITHOUT unmounting its mountpoint or
 /// removing the directory. Used when the kernel mount must survive (an EROFS
 /// mount healed in place by an immediate restart) — `stop_instance`'s
@@ -6795,6 +6848,9 @@ mod tests {
     /// `artifact/backend/` of a zran image, laid out as an auto-accel sidecar.
     /// With `NYDUS_TAKEOVER_STATE_WITHOUT_BLOB_LIST` set, the successor starts
     /// from the state as releases up to 3.3.0 saved it.
+    /// With `NYDUS_TAKEOVER_CORRUPT_STATE` set, the state cannot be decoded and the
+    /// takeover fails: the successor keeps the group open and denying, so reads
+    /// fail rather than return zeros, until the record rebuild serves the mount.
     /// With `NYDUS_TAKEOVER_REMOVE_BLOB` naming a file of the backend dir (a zran
     /// index blob), the predecessor reads a file before it is killed and the
     /// file is removed before the successor starts, as containerd's garbage
@@ -6847,8 +6903,21 @@ mod tests {
                 // SAFETY: set before anything else in this process reads the environment.
                 unsafe { std::env::set_var("LISTEN_PID", std::process::id().to_string()) };
                 let supervisor = supervisor();
-                assert_eq!(runtime.block_on(supervisor.restore_from_store()), 1);
                 let mountpoint = PathBuf::from(std::env::var("NYDUS_TAKEOVER_MNT").unwrap());
+                if std::env::var_os("NYDUS_TAKEOVER_CORRUPT_STATE").is_some() {
+                    assert_eq!(runtime.block_on(supervisor.restore_from_store()), 0);
+                    // Until the rebuild serves the mount, a read of data never fetched fails
+                    // instead of returning the sparse hole's zeros.
+                    let read = fs::read(mountpoint.join("passwd"));
+                    assert_eq!(
+                        read.as_ref().map_err(|e| e.raw_os_error()).err(),
+                        Some(Some(libc::EIO)),
+                        "a read before the rebuild returned {read:?}"
+                    );
+                    assert_eq!(runtime.block_on(supervisor.rebuild_from_records()), 1);
+                } else {
+                    assert_eq!(runtime.block_on(supervisor.restore_from_store()), 1);
+                }
                 // After a graceful exit the stranded read stays blocked, holding the pages a
                 // read of the same file would wait for; every other file is served.
                 let files: &[&str] = if std::env::var_os("NYDUS_TAKEOVER_GRACEFUL").is_some() {
@@ -6954,6 +7023,10 @@ mod tests {
         assert_eq!(mount_fstype_at(&mountpoint).as_deref(), Some("erofs"));
         if let Some(blob) = std::env::var_os("NYDUS_TAKEOVER_REMOVE_BLOB") {
             fs::remove_file(root.join("artifact/backend").join(blob)).unwrap();
+        }
+        // A state the successor cannot decode, as after a rollback across a state change.
+        if std::env::var_os("NYDUS_TAKEOVER_CORRUPT_STATE").is_some() {
+            atomic_write(&supervisor().failover_state_path(&fd_name), b"not a state").unwrap();
         }
         // An upgrade from a release whose saved state has no blob list.
         if std::env::var_os("NYDUS_TAKEOVER_STATE_WITHOUT_BLOB_LIST").is_some() {
