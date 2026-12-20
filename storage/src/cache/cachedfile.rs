@@ -423,6 +423,7 @@ impl BootstrapDigests {
         let table = DigestTable {
             digests: data.unwrap_or_default(),
             extents: Vec::new(),
+            unreferenced: Vec::new(),
         };
         Ok((
             BootstrapDigests {
