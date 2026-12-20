@@ -391,10 +391,12 @@ impl Reconciler {
 
     /// Delete auto-accel sidecar Image records whose subject image no longer
     /// exists on the node (see [`Reconciler::with_sidecar_gc`]), or whose
-    /// manifest or blobs containerd no longer has. Best-effort
-    /// and conservative: any failure to enumerate or resolve images aborts the
-    /// pass without deleting anything, so a transient containerd hiccup can
-    /// never sweep a live sidecar.
+    /// manifest or blobs containerd no longer has. A failure to list the
+    /// images deletes nothing. An image whose manifests cannot be read keeps
+    /// every sidecar it may own ([`Subjects::may_own`]) and the sweep goes on
+    /// with the rest. Before each delete for a gone subject the images are
+    /// listed again, and before every delete the live and starting mounts are
+    /// read again: a sidecar either uses is kept.
     async fn check_orphan_sidecars(&self) -> Result<()> {
         let Some(deps) = &self.sidecar_gc else {
             return Ok(());
@@ -1310,19 +1312,31 @@ impl Subjects {
     }
 
     /// Whether an image may still have `subject`, the subject of `sidecar`: one names it, or
-    /// one that could not be resolved is the sidecar's subject image. A sidecar that does not
-    /// name its subject image (a peer pull) may belong to any of them.
+    /// one that could not be resolved is in the repository of the sidecar's subject image. The
+    /// label names only the ref that triggered the conversion, while every ref of the same
+    /// manifest shares the sidecar, so any tag of that repository may own it. A sidecar that
+    /// does not name its subject image (a peer pull) may belong to any of them.
     fn may_own(&self, sidecar: &crate::containerd_lookup::ImageRecord, subject: &str) -> bool {
         if self.present.contains(subject) {
             return true;
         }
         match sidecar.labels.get(SUBJECT_IMAGE_LABEL) {
             None => !self.unresolved.is_empty(),
-            Some(image) => self.unresolved.iter().any(|name| {
-                crate::containerd_lookup::record_matches_ref(name, image)
-                    || crate::containerd_lookup::record_matches_ref(image, name)
-            }),
+            Some(image) => self
+                .unresolved
+                .iter()
+                .any(|name| repository(name) == repository(image)),
         }
+    }
+}
+
+/// The repository of an image reference: without its `@digest` and its `:tag` (a `:` before the
+/// last `/` is a registry port).
+fn repository(image: &str) -> &str {
+    let name = image.split_once('@').map_or(image, |(name, _)| name);
+    match name.rsplit_once(':') {
+        Some((repo, tag)) if !tag.contains('/') => repo,
+        _ => name,
     }
 }
 
@@ -2176,6 +2190,43 @@ proc /proc proc rw,nosuid 0 0
         ];
         want.sort();
         assert_eq!(sidecar_names(&f), want);
+    }
+
+    /// An unresolvable image keeps the sidecar of another tag of its repository: the label names
+    /// only the tag that triggered the conversion, and every tag of the manifest shares it.
+    #[test]
+    fn an_unresolvable_image_keeps_the_sidecars_of_its_repository() {
+        use crate::test_containerd::{FakeContainerd, image};
+        let subject = |n: u32| format!("sha256:{n:064x}");
+        let fake = FakeContainerd {
+            images: vec![
+                image("reg:5000/app:latest", INDEX_TYPE, "sha256:missing-index"),
+                sidecar(&subject(1), Some("reg:5000/app:1")),
+                sidecar(&subject(2), Some("reg:5000/app@sha256:00")),
+                sidecar(&subject(3), Some("reg:5000/other:1")),
+            ],
+            ..Default::default()
+        };
+        let f = sweep_fixture_with(fake);
+        sweep(&f);
+        let mut want = vec![
+            "reg:5000/app:latest".to_string(),
+            sidecar_name(&subject(1)),
+            sidecar_name(&subject(2)),
+        ];
+        want.sort();
+        assert_eq!(sidecar_names(&f), want);
+    }
+
+    #[test]
+    fn repository_drops_the_tag_and_digest_but_not_the_port() {
+        assert_eq!(repository("reg:5000/app:1"), "reg:5000/app");
+        assert_eq!(repository("reg:5000/app@sha256:ab"), "reg:5000/app");
+        assert_eq!(repository("reg:5000/app"), "reg:5000/app");
+        assert_eq!(
+            repository("docker.io/library/nginx:1.25"),
+            "docker.io/library/nginx"
+        );
     }
 
     /// A subject listed by an image's index keeps its sidecar, whatever the platform; the
