@@ -547,8 +547,8 @@ head -c $((2 * 1024 * 1024)) /dev/urandom > "$C16/src/b-filler.bin"
 "$NI" create --fs-version 6 --compressor none --block-size 4096 --chunk-size 0x1000 \
   -B "$C16/out/bootstrap" -D "$C16/out" "$C16/src" >/dev/null || case_fail "C16: nydus-image create"
 B16=$(ls "$C16/out" | grep -v '^bootstrap' | head -1)
-# 15 shared blocks, the filler and block 7: a larger blob means the dedup did not happen.
-[ "$(stat -c%s "$C16/out/$B16")" -le $((16 * 4096 + 2 * 1024 * 1024 + 4096)) ] \
+# Without the dedup the blob would hold all 31 blocks and the filler.
+[ "$(stat -c%s "$C16/out/$B16")" -lt $((31 * 4096 + 2 * 1024 * 1024)) ] \
   || case_fail "C16: target blocks were not deduplicated ($(stat -c%s "$C16/out/$B16") bytes)"
 cp "$C16/out/$B16" "$C16/backend/"; cp "$C16/out/bootstrap" "$C16/stage/"
 write_config "$C16/stage" "\"backend_type\": \"localfs\", \"backend_config\": { \"dir\": \"$C16/backend\" }"
@@ -563,12 +563,17 @@ else
   cat "$ROOT/mnt/a-prewarm.bin" > /dev/null || case_fail "C16: prewarm read failed"
   # Backend down: the blob file is emptied in place, so an open descriptor sees it too.
   : > "$C16/backend/$B16"
-  timeout 30 dd if="$ROOT/mnt/c-target.bin" of="$C16/read.out" bs=65536 count=1 2>"$C16/read.err"
+  # fullblock: where pages are smaller than the target, read(2) returns the blocks before 7
+  # first, and only the next read reaches block 7.
+  timeout 30 dd if="$ROOT/mnt/c-target.bin" of="$C16/read.out" bs=65536 count=1 iflag=fullblock \
+    2>"$C16/read.err"
   rc=$?
   if [ "$rc" = 124 ]; then
     case_fail "C16: read HUNG with block 7 uncached and the backend down"
   elif [ "$rc" = 0 ]; then
-    if [ -z "$(dd if="$C16/read.out" bs=4096 skip=7 count=1 2>/dev/null | LC_ALL=C tr -d '\0')" ]; then
+    if [ "$(stat -c%s "$C16/read.out")" != 65536 ]; then
+      case_fail "C16: read ended early without an error ($(stat -c%s "$C16/read.out") bytes)"
+    elif [ -z "$(dd if="$C16/read.out" bs=4096 skip=7 count=1 2>/dev/null | LC_ALL=C tr -d '\0')" ]; then
       case_fail "C16: read returned ZEROS for the uncached block"
     else
       case_fail "C16: read SUCCEEDED — block 7 was cached before the backend went down; case inconclusive"

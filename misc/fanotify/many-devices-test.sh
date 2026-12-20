@@ -72,9 +72,10 @@ BA=$(ls "$X/oa" | grep -v '^bootstrap'); BB=$(ls "$X/ob" | grep -v '^bootstrap')
 cp "$X/oa/$BA" "$X/ob/$BB" "$X/backend/" 2>/dev/null
 # Layer B's blob holds a-pad.bin and cross.bin's chunk 1 only: the dedup put chunk 0 in A.
 [ "$(stat -c%s "$X/backend/$BB" 2>/dev/null)" = 8192 ] || { echo "cross layer B blob is not 2 blocks"; P=0; }
-"$NI" merge -B "$X/stage/bootstrap" --chunk-dict "bootstrap=$X/oa/bootstrap" \
+"$NI" merge -B "$X/stage/bootstrap" --chunk-dict "bootstrap=$X/oa/bootstrap" --original-blob-ids "$BA,$BB" \
   "$X/oa/bootstrap" "$X/ob/bootstrap" >/dev/null 2>&1 || { echo "cross merge failed"; P=0; }
-"$NI" check -B "$X/stage/bootstrap" --blob-dir "$X/backend" >/dev/null || { echo "cross check failed"; P=0; }
+"$NI" check -B "$X/stage/bootstrap" --blob-dir "$X/backend" > "$X/check.log" 2>&1 \
+  || { echo "cross check failed"; tail -5 "$X/check.log"; P=0; }
 sed -e "s#$R/backend#$X/backend#" -e "s#$STAGE#$X/stage#g" "$R/cfg.json" > "$X/cfg.json"
 "$ND" singleton --config "$X/cfg.json" --fanotify "$X/stage" --fanotify-mountpoint "$R/mnt" \
   --fanotify-threads 2 --log-level info > "$X/log" 2>&1 &
