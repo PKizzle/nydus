@@ -593,6 +593,9 @@ pub struct DaemonSupervisor {
     /// Slugs whose parked group the startup sweep could not finish. The events-answered token
     /// never lists them, so the next process sweeps them again.
     unswept: StdMutex<HashSet<String>>,
+    /// Daemon records the last read of the records dir could not read, and could not decode.
+    records_unreadable: AtomicUsize,
+    records_undecodable: AtomicUsize,
 }
 
 /// A stopped daemon record whose stage is gone is deleted after this long idle. It outlives its
@@ -643,6 +646,8 @@ impl DaemonSupervisor {
                     .finish()
             },
             unswept: StdMutex::new(HashSet::new()),
+            records_unreadable: AtomicUsize::new(0),
+            records_undecodable: AtomicUsize::new(0),
         }
     }
 
@@ -1426,7 +1431,11 @@ impl DaemonSupervisor {
     /// records are read after the locks. Callers run the GC pass without
     /// awaiting after this returns, so no start begins in between on the
     /// supervisor's runtime thread.
-    pub async fn protected_cache_slugs(&self) -> HashSet<String> {
+    ///
+    /// An error when the records cannot all be read: the cache file of a daemon
+    /// known only by its record is its EROFS device, so a GC pass must not run
+    /// without that record.
+    pub async fn protected_cache_slugs(&self) -> Result<HashSet<String>> {
         let mut protected: HashSet<String> = {
             let instances = self.instances.read().await;
             instances
@@ -1439,12 +1448,23 @@ impl DaemonSupervisor {
                 protected.insert(slug_for(image_ref));
             }
         }
-        for record in self.read_persisted_records() {
+        let read = self
+            .try_read_persisted_records()
+            .context("failed to read the daemon records")?;
+        if !read.complete() {
+            bail!(
+                "{} daemon records cannot be read and {} cannot be decoded; \
+                 the cache slugs they protect are unknown",
+                read.unreadable,
+                read.undecodable
+            );
+        }
+        for record in read.records {
             if record.live {
                 protected.insert(record.slug);
             }
         }
-        protected
+        Ok(protected)
     }
 
     /// Probe every live daemon instance's mountpoint and report which mounts
@@ -2723,21 +2743,40 @@ impl DaemonSupervisor {
         )
         .await;
         self.unswept.lock().unwrap().extend(unswept);
-        let records = self.read_persisted_records();
+        // A live mount whose record cannot be read looks recordless: its fd is not reclaimed.
+        let (records, complete) = match self.try_read_persisted_records() {
+            Ok(read) => {
+                let complete = read.complete();
+                (read.records, complete)
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to read daemon records directory");
+                (Vec::new(), false)
+            }
+        };
         let by_slug: HashMap<&str, &DaemonStatusRecord> = records
             .iter()
             .filter(|r| r.live)
             .map(|r| (r.slug.as_str(), r))
             .collect();
+        let reclaim = reclaimable_parked(stored.keys().map(String::as_str), &by_slug, complete);
 
         let mut restored = 0;
         for (slug, fds) in &stored {
             let Some(record) = by_slug.get(slug.as_str()) else {
-                warn!(
-                    slug,
-                    "preserved fd has no live daemon record; reclaiming the orphaned mount"
-                );
-                self.reclaim_unadoptable_fd(slug);
+                if reclaim.contains(&slug.as_str()) {
+                    warn!(
+                        slug,
+                        "preserved fd has no live daemon record; reclaiming the orphaned mount"
+                    );
+                    self.reclaim_unadoptable_fd(slug);
+                } else {
+                    warn!(
+                        slug,
+                        "preserved fd has no readable live daemon record, and some record cannot \
+                         be read or decoded; leaving it parked"
+                    );
+                }
                 continue;
             };
             // Newest parked generation wins: stores written by builds that
@@ -3575,37 +3614,121 @@ impl DaemonSupervisor {
         .await
     }
 
+    /// The persisted daemon records, or none when the records dir cannot be read. Records that
+    /// cannot be read or decoded are left out: callers that must not act on a partial set use
+    /// [`Self::try_read_persisted_records`] and check [`PersistedRecords::complete`].
     pub(crate) fn read_persisted_records(&self) -> Vec<DaemonStatusRecord> {
-        self.try_read_persisted_records().unwrap_or_else(|e| {
-            warn!(error = %e, "failed to read daemon records directory");
-            Vec::new()
-        })
+        match self.try_read_persisted_records() {
+            Ok(read) => read.records,
+            Err(e) => {
+                warn!(error = %e, "failed to read daemon records directory");
+                Vec::new()
+            }
+        }
     }
 
     /// The persisted daemon records; an unreadable records dir is an error, a missing one empty.
-    /// An undecodable record is skipped with a warning.
-    pub(crate) fn try_read_persisted_records(&self) -> io::Result<Vec<DaemonStatusRecord>> {
-        let entries = match fs::read_dir(self.record_dir()) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
-        let mut out = Vec::new();
-        for entry in entries.flatten() {
-            // Skip tmp files left behind by a crash inside `atomic_write`.
-            if entry.path().extension().is_some_and(|e| e == "tmp") {
+    /// A record that cannot be read or decoded is counted and logged, and the counts of the last
+    /// read feed the `nydus_snapshotter_daemon_records_{unreadable,undecodable}` gauges.
+    pub(crate) fn try_read_persisted_records(&self) -> io::Result<PersistedRecords> {
+        let read = read_record_dir(&self.record_dir())?;
+        self.note_record_read(&read);
+        Ok(read)
+    }
+
+    fn note_record_read(&self, read: &PersistedRecords) {
+        self.records_unreadable
+            .store(read.unreadable, Ordering::Relaxed);
+        self.records_undecodable
+            .store(read.undecodable, Ordering::Relaxed);
+    }
+
+    /// (unreadable, undecodable) daemon records as of the last read of the records dir.
+    pub fn bad_record_counts(&self) -> (usize, usize) {
+        (
+            self.records_unreadable.load(Ordering::Relaxed),
+            self.records_undecodable.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Read every record in `dir` (see [`DaemonSupervisor::try_read_persisted_records`]).
+fn read_record_dir(dir: &Path) -> io::Result<PersistedRecords> {
+    let mut out = PersistedRecords::default();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                warn!(error = %e, errno = ?e.raw_os_error(), "failed to list a daemon record");
+                out.unreadable += 1;
                 continue;
             }
-            match fs::read(entry.path())
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<DaemonStatusRecord>(&bytes).ok())
-            {
-                Some(record) => out.push(record),
-                None => warn!(path = %entry.path().display(), "failed to decode daemon record"),
+        };
+        let path = entry.path();
+        // Skip tmp files left behind by a crash inside `atomic_write`.
+        if path.extension().is_some_and(|e| e == "tmp") {
+            continue;
+        }
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            // Removed since the listing.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                warn!(
+                    path = %path.display(),
+                    error = %e,
+                    errno = ?e.raw_os_error(),
+                    "failed to read daemon record"
+                );
+                out.unreadable += 1;
+                continue;
+            }
+        };
+        match serde_json::from_slice::<DaemonStatusRecord>(&bytes) {
+            Ok(record) => out.records.push(record),
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "failed to decode daemon record");
+                out.undecodable += 1;
             }
         }
-        Ok(out)
     }
+    Ok(out)
+}
+
+/// One read of the persisted daemon records.
+#[derive(Debug, Default)]
+pub(crate) struct PersistedRecords {
+    pub records: Vec<DaemonStatusRecord>,
+    /// Records that could not be listed or read (one removed since the listing is not counted).
+    pub unreadable: usize,
+    /// Records that were read but do not decode.
+    pub undecodable: usize,
+}
+
+impl PersistedRecords {
+    /// Whether every record was read and decoded, so that a record missing from `records` is a
+    /// daemon that has none.
+    pub fn complete(&self) -> bool {
+        self.unreadable == 0 && self.undecodable == 0
+    }
+}
+
+/// The parked slugs without a live record whose fd and mount `restore_from_store` reclaims:
+/// none unless every record was read (`records_complete`), since one that was not may be theirs.
+fn reclaimable_parked<'a>(
+    parked: impl IntoIterator<Item = &'a str>,
+    live: &HashMap<&str, &DaemonStatusRecord>,
+    records_complete: bool,
+) -> Vec<&'a str> {
+    parked
+        .into_iter()
+        .filter(|slug| records_complete && !live.contains_key(slug))
+        .collect()
 }
 
 /// The start gap of a daemon of the image whose record is `previous`, starting at `now`: learned
@@ -7548,9 +7671,61 @@ mod tests {
 
         let start_lock = supervisor.start_lock(image_ref).await;
         let starting = start_lock.lock().await;
-        assert!(supervisor.protected_cache_slugs().await.contains(&slug));
+        assert!(
+            supervisor
+                .protected_cache_slugs()
+                .await
+                .unwrap()
+                .contains(&slug)
+        );
         drop(starting);
-        assert!(!supervisor.protected_cache_slugs().await.contains(&slug));
+        assert!(
+            !supervisor
+                .protected_cache_slugs()
+                .await
+                .unwrap()
+                .contains(&slug)
+        );
+    }
+
+    /// A live mount known only by its record keeps its cache protected: a record that cannot be
+    /// read or decoded might be that mount, so the protection set is an error rather than one
+    /// without it.
+    #[compio::test]
+    async fn cache_gc_protection_fails_while_a_record_is_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SnapshotterConfig::default();
+        config.snapshotter.root = tmp.path().to_path_buf();
+        let supervisor = DaemonSupervisor::new(config);
+        fs::create_dir_all(supervisor.record_dir()).unwrap();
+        let record = sample_record(PathBuf::from("/tmp/bootstrap"));
+        fs::write(
+            supervisor.record_path(&record.slug),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            supervisor
+                .protected_cache_slugs()
+                .await
+                .unwrap()
+                .contains(&record.slug)
+        );
+
+        let bad = supervisor.record_path("other-app");
+        fs::write(&bad, b"{ not a record").unwrap();
+        assert!(supervisor.protected_cache_slugs().await.is_err());
+        assert_eq!(supervisor.bad_record_counts(), (0, 1));
+
+        fs::remove_file(&bad).unwrap();
+        // A record that is no readable file (EISDIR here) is unreadable, not undecodable.
+        fs::create_dir(&bad).unwrap();
+        assert!(supervisor.protected_cache_slugs().await.is_err());
+        assert_eq!(supervisor.bad_record_counts(), (1, 0));
+
+        fs::remove_dir(&bad).unwrap();
+        assert!(supervisor.protected_cache_slugs().await.is_ok());
+        assert_eq!(supervisor.bad_record_counts(), (0, 0));
     }
 
     /// An explicit spawn waits for the image's start lock, so it cannot stage or mount while an
@@ -7916,6 +8091,17 @@ mod tests {
         let record: DaemonStatusRecord = serde_json::from_value(value).unwrap();
         assert!(record.holder_keys.is_empty());
         assert_eq!(restored_holder_state(&record), (1, HashSet::new()));
+    }
+
+    /// A parked fd without a live record is reclaimed only when every record was read: a
+    /// record that cannot be read or decoded may be its live mount.
+    #[test]
+    fn parked_fds_without_a_record_are_kept_while_a_record_is_unreadable() {
+        let record = sample_record(PathBuf::from("/tmp/bootstrap"));
+        let live = HashMap::from([(record.slug.as_str(), &record)]);
+        let parked = [record.slug.as_str(), "lost"];
+        assert_eq!(reclaimable_parked(parked, &live, true), ["lost"]);
+        assert!(reclaimable_parked(parked, &live, false).is_empty());
     }
 
     #[test]

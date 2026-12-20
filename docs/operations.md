@@ -133,6 +133,17 @@ Caveat: the TCP endpoint emits the process and snapshot-operation metrics plus
 tracked inside the sysctl controller and are unreachable from the TCP handler, so they render as
 `0`/absent there. Scrape the UDS `/metrics` if you need the GC counters.
 
+`nydus_snapshotter_daemon_records_unreadable` and `nydus_snapshotter_daemon_records_undecodable`
+count the files under `daemons/records/` that the last read could not read (`failed to read daemon
+record`, logged with the errno) and could not decode (`failed to decode daemon record`). Each such
+record may be a live mount, so while either is non-zero, cache GC and the stale daemon dir sweep do
+nothing and log why (retention eviction and record pruning still run on the records that decode),
+`snapshotter_cache_blobs_in_use` is left out of `/metrics`, and a restart leaves a parked fd
+without a readable record parked instead of reclaiming its mount. Repair the named file (fix its
+permissions, or restore it from a copy) to let them run again. Do not move it aside while its mount
+is live: the mount then has no record, so the next restart reclaims its parked fd and detaches the
+mount. If the record cannot be repaired, stop the pods using that mount first, then remove it.
+
 Auto-accel assumes CRI's default `discard_unpacked_layers = false`. With it set to true, the subject
 manifest carries no layer labels, and a sidecar keeps its gzip layers only through the
 `containerd.io/gc.ref.content.layer` label on each zran index blob. Sidecars converted or
