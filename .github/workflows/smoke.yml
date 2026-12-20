@@ -397,13 +397,13 @@ jobs:
         echo "  CARGO_LLVM_COV_TARGET_DIR=${CARGO_LLVM_COV_TARGET_DIR}"
         echo "  RUSTFLAGS=${RUSTFLAGS}"
         cargo llvm-cov clean --workspace
-        cargo build --release --features=virtiofs,block-uffd --bins
+        cargo build --locked --release --features=virtiofs,block-uffd --bins
         # The root crate's --bins covers nydusd/nydus-image/nydusctl only; build the Rust snapshotter
         # (a separate workspace member) explicitly so prepare.sh can install containerd-nydus.
-        cargo build --release -p nydus-snapshotter --bin containerd-nydus
+        cargo build --locked --release -p nydus-snapshotter --bin containerd-nydus
         # nydusify is now the Rust workspace crate; build it under the same llvm-cov
         # instrumentation so its smoke-time coverage lands in smoke-codecov.json.
-        cargo build --release -p nydusify
+        cargo build --locked --release -p nydusify
         echo "Built instrumented binaries:"
         ls -l target/release/nydusd target/release/nydus-image target/release/containerd-nydus target/release/nydusify
         target/release/nydusd --version || true
@@ -734,6 +734,15 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           rust-version: ${{ steps.set_toolchain_version.outputs.rust-version }}
+
+  # A dependency bump past a vendored version drops its [patch.crates-io] entry without an error.
+  vendored-patches:
+    runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Every vendored patch is in use
+        run: bash misc/check-vendored-patches.sh
 
   performance-test:
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
