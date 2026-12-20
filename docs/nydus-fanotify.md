@@ -618,7 +618,10 @@ serve is verified (see below); otherwise, and when a kernel rejects the options 
 7.0), it mounts without them and logs why at `info`. Shared mmaps need the fix "erofs: hold real
 inodes for shared files" (mainline `7259fb011c14`, 7.4; or a backport): without it, a page fault
 on a mapping whose file was closed and whose real inode was evicted dereferences a NULL inode, a
-kernel oops. `misc/fanotify/inode-share-test.sh` checks the sharing in the kernel.
+kernel oops. `misc/fanotify/inode-share-test.sh` checks the sharing in the kernel. It skips on a
+kernel built without `CONFIG_EROFS_FS_PAGE_CACHE_SHARE` (Ubuntu mainline builds among them), so
+the `inode-share` job of `.github/workflows/fanotify-vm.yml` builds a kernel with it from
+`misc/fanotify/inode-share.config` and requires the PASS.
 
 ### Trust model
 
