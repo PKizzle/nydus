@@ -696,7 +696,8 @@ impl DataBlob {
                     blob_id
                 ))
             })?;
-            Ok(obj.fetch_range_uncompressed(pos, len as u64)?)
+            obj.fetch_range_uncompressed(pos, len as u64)?;
+            Ok(())
         })
         .await
         .resume_unwind()
@@ -1343,6 +1344,25 @@ mod tests {
         assert!(is_ready(&blob, 0));
     }
 
+    #[test]
+    fn fill_outcome_says_whether_the_range_was_fetched() {
+        use nydus_storage::device::FillOutcome;
+
+        let (blob, _tmp) = create_data_blob_with("fanotify");
+        let obj = blob.blob().get_blob_object().unwrap();
+        let len = blob.blob().get_chunk_info(0).unwrap().uncompressed_size() as u64;
+        let size = blob.blob_info().uncompressed_size();
+        match obj.fetch_range_uncompressed(0, len).unwrap() {
+            // The fill amplifies the range up to the batch size.
+            FillOutcome::Filled { bytes } => assert!(bytes >= len && bytes <= size, "{bytes}"),
+            other => panic!("a cold range was {other:?}"),
+        }
+        assert_eq!(
+            obj.fetch_range_uncompressed(0, len).unwrap(),
+            FillOutcome::Ready
+        );
+    }
+
     /// A fresh cache serves only validated data from the start; one with ready chunks does once
     /// they are verified, and stops when its file is written by anything but a validating fill.
     #[test]
@@ -1521,6 +1541,7 @@ mod tests {
                 chunk.uncompressed_offset(),
                 chunk.uncompressed_size() as u64,
             )
+            .map(|_| ())
     }
 
     /// A fanotify fill records the boot in the chunk map before it marks a chunk ready, and a

@@ -1202,6 +1202,30 @@ pub struct ChunkDigestEntry {
     pub uncompressed_size: u32,
 }
 
+/// What [`BlobObject::fetch_range_uncompressed`] had to do to make its range ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillOutcome {
+    /// The range was ready already.
+    Ready,
+    /// Other threads were filling the chunks it needed; it waited for them.
+    Waited,
+    /// It filled chunks itself, reading `bytes` (uncompressed) from the backend; the rest came
+    /// from another image's cache or were found intact on disk.
+    Filled { bytes: u64 },
+}
+
+impl FillOutcome {
+    /// The outcome of two fills of one range: filling wins over waiting, waiting over ready.
+    pub(crate) fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Filled { bytes: a }, Self::Filled { bytes: b }) => Self::Filled { bytes: a + b },
+            (f @ Self::Filled { .. }, _) | (_, f @ Self::Filled { .. }) => f,
+            (Self::Waited, _) | (_, Self::Waited) => Self::Waited,
+            _ => Self::Ready,
+        }
+    }
+}
+
 /// Trait to provide direct access to underlying uncompressed blob file.
 ///
 /// The suggested flow to make use of an `BlobObject` is as below:
@@ -1226,7 +1250,7 @@ pub trait BlobObject: AsRawFd {
     /// for use.
     ///
     /// Used by rafs to support blobfs.
-    fn fetch_range_uncompressed(&self, offset: u64, size: u64) -> StorageResult<()>;
+    fn fetch_range_uncompressed(&self, offset: u64, size: u64) -> StorageResult<FillOutcome>;
 
     /// Prefetch data for specified chunks from storage backend.
     ///
@@ -1668,6 +1692,20 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn fill_outcomes_combine_filling_over_waiting_over_ready() {
+        use FillOutcome::*;
+        assert_eq!(Ready.and(Ready), Ready);
+        assert_eq!(Ready.and(Waited), Waited);
+        assert_eq!(Waited.and(Ready), Waited);
+        assert_eq!(Waited.and(Filled { bytes: 3 }), Filled { bytes: 3 });
+        assert_eq!(Filled { bytes: 3 }.and(Ready), Filled { bytes: 3 });
+        assert_eq!(
+            Filled { bytes: 3 }.and(Filled { bytes: 4 }),
+            Filled { bytes: 7 }
+        );
+    }
     use crate::test::MockChunkInfo;
 
     #[test]

@@ -1047,6 +1047,8 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
     );
 
     render_retention_metrics(&mut body, &controller.supervisor);
+    #[cfg(target_os = "linux")]
+    render_fanotify_event_metrics(&mut body);
 
     #[cfg(target_os = "linux")]
     if let Some(status) = nydus_service::erofs_folio::detected() {
@@ -1320,6 +1322,23 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
         content_type: "text/plain; version=0.0.4",
         body: body.into_bytes(),
     }
+}
+
+/// How long served pre-access events took and how much they fetched, process-wide.
+#[cfg(target_os = "linux")]
+fn render_fanotify_event_metrics(body: &mut String) {
+    let name = "nydus_snapshotter_fanotify_event_seconds";
+    body.push_str(&format!(
+        "# HELP {name} Pre-access events on managed blobs, from identifying the blob to the range being ready: ready (nothing to fetch), filled (fetched by this event) or waited (fetched by another).\n# TYPE {name} histogram\n"
+    ));
+    for (result, histogram) in nydus_service::fanotify::event_seconds() {
+        histogram.render(body, name, &[("result", result)]);
+    }
+    let name = "nydus_snapshotter_fanotify_fill_bytes_total";
+    body.push_str(&format!(
+        "# HELP {name} Uncompressed bytes pre-access events fetched from the backend.\n# TYPE {name} counter\n"
+    ));
+    push_metric(body, name, nydus_service::fanotify::fill_bytes_total());
 }
 
 /// Stage retention: starts, view staging and evictions always; the gauges once a retention pass
@@ -1851,6 +1870,26 @@ fn system_time_secs(t: SystemTime) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fanotify_event_latency_and_fill_bytes_are_exported() {
+        let mut body = String::new();
+        render_fanotify_event_metrics(&mut body);
+        assert!(body.contains("# TYPE nydus_snapshotter_fanotify_event_seconds histogram\n"));
+        for result in ["ready", "filled", "waited"] {
+            assert!(body.contains(&format!(
+                "nydus_snapshotter_fanotify_event_seconds_bucket{{result=\"{result}\",le=\"0.00005\"}} "
+            )));
+            assert!(body.contains(&format!(
+                "nydus_snapshotter_fanotify_event_seconds_bucket{{result=\"{result}\",le=\"120\"}} "
+            )));
+            assert!(body.contains(&format!(
+                "nydus_snapshotter_fanotify_event_seconds_count{{result=\"{result}\"}} "
+            )));
+        }
+        assert!(body.contains("# TYPE nydus_snapshotter_fanotify_fill_bytes_total counter\n"));
+    }
     use crate::config::SnapshotterConfig;
     use crate::store::SnapshotKind;
     use std::collections::HashMap;
