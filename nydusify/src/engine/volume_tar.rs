@@ -86,7 +86,7 @@ pub fn write_volume_tar_to<W: Write>(root: &Path, path: &Path, out: W) -> Result
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
         .open(root)
         .with_context(|| format!("open the container root {}", root.display()))?;
-    let top = open_beneath(root_dir.as_raw_fd(), name.as_os_str())
+    let top = open_beneath(root_dir.as_raw_fd(), name.as_os_str(), IN_ROOT)
         .with_context(|| format!("open {} inside the container", path.display()))?;
 
     let mut walker = Walker {
@@ -212,7 +212,7 @@ impl<W: Write> Walker<W> {
         children.sort();
         for child in children {
             let child_name = name.join(&child);
-            match open_beneath(dir.as_raw_fd(), &child) {
+            match open_beneath(dir.as_raw_fd(), &child, IN_ROOT) {
                 Ok(entry) => self.append(entry, &child_name)?,
                 // Removed by the running container since the listing.
                 Err(e) => self.skip(&child_name, &format!("cannot be opened: {e}")),
@@ -224,7 +224,7 @@ impl<W: Write> Walker<W> {
     /// Emit the entry's xattrs as a PAX header, which applies to the record
     /// written right after it.
     fn append_xattrs(&mut self, entry: &File, name: &Path) -> Result<()> {
-        let xattrs = collect_xattrs(&fd_path(entry), true)
+        let xattrs = collect_xattrs(&fd_path(entry))
             .with_context(|| format!("read xattrs of {}", name.display()))?;
         if xattrs.is_empty() {
             return Ok(());
@@ -241,16 +241,19 @@ impl<W: Write> Walker<W> {
     }
 }
 
-/// `openat2(dirfd, name, O_PATH | O_NOFOLLOW, RESOLVE_IN_ROOT |
-/// RESOLVE_NO_MAGICLINKS)`: resolve `name` with `dirfd` as `/`, never leaving
-/// it, and return a descriptor for the entry itself (a symlink is not
-/// followed when it is the last component).
-fn open_beneath(dirfd: RawFd, name: &OsStr) -> io::Result<File> {
+/// Resolve with `dirfd` as `/`, never leaving it, and never through a `/proc`
+/// magic link.
+const IN_ROOT: u64 = libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS;
+
+/// `openat2(dirfd, name, O_PATH | O_NOFOLLOW, resolve)`: return a descriptor
+/// for the entry itself (a symlink is not followed when it is the last
+/// component).
+pub(crate) fn open_beneath(dirfd: RawFd, name: &OsStr, resolve: u64) -> io::Result<File> {
     let name = CString::new(name.as_bytes())?;
     // SAFETY: `open_how` is plain integers; all-zero is its documented default.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS;
+    how.resolve = resolve;
     // SAFETY: `name` is NUL-terminated and `how` outlives the call, whose
     // size argument matches the struct passed.
     let fd = unsafe {
@@ -270,12 +273,12 @@ fn open_beneath(dirfd: RawFd, name: &OsStr) -> io::Result<File> {
 }
 
 /// `/proc/self/fd/<n>`: reaches exactly the inode `file` refers to.
-fn fd_path(file: &File) -> PathBuf {
+pub(crate) fn fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 /// The target of the symlink `link` (an `O_PATH` descriptor).
-fn read_link(link: &File) -> io::Result<PathBuf> {
+pub(crate) fn read_link(link: &File) -> io::Result<PathBuf> {
     let mut buf = vec![0u8; libc::PATH_MAX as usize];
     // SAFETY: the empty path makes `readlinkat` read `link` itself, and the
     // buffer length passed is the buffer's.
