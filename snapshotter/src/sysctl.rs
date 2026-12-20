@@ -1341,6 +1341,17 @@ fn render_fanotify_event_metrics(body: &mut String) {
     push_metric(body, name, nydus_service::fanotify::fill_bytes_total());
 }
 
+/// How long node view builds took, by result.
+fn render_node_view_seconds(body: &mut String) {
+    let name = "nydus_snapshotter_node_view_seconds";
+    body.push_str(&format!(
+        "# HELP {name} Node view builds: built, refused (the image has no view or it failed its checks) or failed (the node could not build one).\n# TYPE {name} histogram\n"
+    ));
+    for (result, histogram) in crate::daemon::node_view_seconds() {
+        histogram.render(body, name, &[("result", result)]);
+    }
+}
+
 /// Stage retention: starts, view staging and evictions always; the gauges once a retention pass
 /// has run (retention on).
 fn render_retention_metrics(body: &mut String, supervisor: &crate::daemon::DaemonSupervisor) {
@@ -1362,6 +1373,7 @@ fn render_retention_metrics(body: &mut String, supervisor: &crate::daemon::Daemo
         &[("stage", "cold")],
         cold,
     );
+    render_node_view_seconds(body);
     let (reused, built) = crate::daemon::view_staging_counts();
     body.push_str(
         "# HELP nydus_snapshotter_node_views_total Node views staged for fanotify starts: reused as staged or built.\n",
@@ -1870,6 +1882,21 @@ fn system_time_secs(t: SystemTime) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_view_seconds_are_exported_by_result() {
+        let mut body = String::new();
+        render_node_view_seconds(&mut body);
+        assert!(body.contains("# TYPE nydus_snapshotter_node_view_seconds histogram\n"));
+        for result in ["built", "refused", "failed"] {
+            assert!(body.contains(&format!(
+                "nydus_snapshotter_node_view_seconds_bucket{{result=\"{result}\",le=\"0.5\"}} "
+            )));
+            assert!(body.contains(&format!(
+                "nydus_snapshotter_node_view_seconds_count{{result=\"{result}\"}} "
+            )));
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

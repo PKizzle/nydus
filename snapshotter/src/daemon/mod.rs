@@ -4017,11 +4017,57 @@ fn view_error(e: impl Into<anyhow::Error>, what: &str) -> NodeViewError {
     }
 }
 
+/// Bucket bounds of [`node_view_seconds`] in microseconds: 0.5 s to 120 s.
+const NODE_VIEW_SECONDS_BOUNDS_US: [u64; 11] = [
+    500_000,
+    1_000_000,
+    2_000_000,
+    5_000_000,
+    10_000_000,
+    20_000_000,
+    30_000_000,
+    45_000_000,
+    60_000_000,
+    90_000_000,
+    120_000_000,
+];
+type NodeViewHistogram =
+    nydus_utils::metrics::DurationHistogram<{ NODE_VIEW_SECONDS_BOUNDS_US.len() }>;
+static NODE_VIEW_SECONDS: [NodeViewHistogram; 3] =
+    [const { NodeViewHistogram::new(NODE_VIEW_SECONDS_BOUNDS_US) }; 3];
+
+/// Node view builds by `result`: `built`, `refused` (the image has no view, or it failed its
+/// checks) or `failed` (the node could not build one, a timeout included).
+pub fn node_view_seconds() -> [(&'static str, &'static NodeViewHistogram); 3] {
+    [
+        ("built", &NODE_VIEW_SECONDS[0]),
+        ("refused", &NODE_VIEW_SECONDS[1]),
+        ("failed", &NODE_VIEW_SECONDS[2]),
+    ]
+}
+
+/// [`build_checked_view`], timed into [`node_view_seconds`].
+fn build_view(
+    viewer: &crate::local_accel::LocalAccelConfig,
+    src: &Path,
+    stage_dir: &Path,
+) -> std::result::Result<BuiltView, NodeViewError> {
+    let started = Instant::now();
+    let view = build_checked_view(viewer, src, stage_dir);
+    let result = match &view {
+        Ok(_) => 0,
+        Err(NodeViewError::Refused(_)) => 1,
+        Err(NodeViewError::Failed(_)) => 2,
+    };
+    NODE_VIEW_SECONDS[result].observe(started.elapsed());
+    view
+}
+
 /// Build the node view of `src` with `viewer` in a scratch dir of `stage_dir`, the only place the
 /// subprocess may write (never the stage dir itself, which holds the caches), and check it here:
 /// the fingerprints it stores must be exactly those this process computes from its chunk table,
 /// and a kernel mount must read it exactly.
-fn build_view(
+fn build_checked_view(
     viewer: &crate::local_accel::LocalAccelConfig,
     src: &Path,
     stage_dir: &Path,
@@ -5827,6 +5873,32 @@ mod tests {
             nice: 0,
             sandbox: false,
         }
+    }
+
+    #[test]
+    fn node_view_builds_are_timed_by_result() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let count = |i: usize| node_view_seconds()[i].1.count();
+        let (refused, failed) = (count(1), count(2));
+        let src = dir.path().join("bootstrap");
+        // A source that cannot be read says nothing about the image.
+        let err = build_view(&viewer(Path::new("/nonexistent")), &src, dir.path())
+            .err()
+            .unwrap();
+        assert!(matches!(err, NodeViewError::Failed(_)), "{err:?}");
+        assert!(count(2) > failed);
+        // Exit status 2 is the viewer's verdict that the image has no view.
+        fs::write(&src, b"bootstrap").unwrap();
+        let refuse = dir.path().join("refuse");
+        fs::write(&refuse, "#!/bin/sh\nexit 2\n").unwrap();
+        fs::set_permissions(&refuse, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = build_view(&viewer(&refuse), &src, dir.path())
+            .err()
+            .unwrap();
+        assert!(matches!(err, NodeViewError::Refused(_)), "{err:?}");
+        assert!(count(1) > refused);
     }
 
     /// With sharing off, a fit image is staged as a padded copy and no view is built; one whose
