@@ -96,7 +96,8 @@ pub struct CacheMetricSnapshot {
 pub struct CacheGcCounters {
     pub deleted_blobs: u64,
     pub deletion_errors: u64,
-    pub blobs_in_use: u64,
+    /// `None` when the set of blobs in use cannot be built (a daemon record cannot be read).
+    pub blobs_in_use: Option<u64>,
 }
 
 impl Default for SnapshotterMetrics {
@@ -586,12 +587,14 @@ impl SnapshotterMetrics {
                 "snapshotter_cache_blobs_deleted_total",
                 gc.deleted_blobs,
             );
-            push_help_gauge(
-                out,
-                "snapshotter_cache_blobs_in_use",
-                "Number of cache blobs currently in use by running daemons.",
-            );
-            push_metric(out, "snapshotter_cache_blobs_in_use", gc.blobs_in_use);
+            if let Some(blobs_in_use) = gc.blobs_in_use {
+                push_help_gauge(
+                    out,
+                    "snapshotter_cache_blobs_in_use",
+                    "Number of cache blobs currently in use by running daemons.",
+                );
+                push_metric(out, "snapshotter_cache_blobs_in_use", blobs_in_use);
+            }
             out.push_str("# HELP snapshotter_cache_blob_deletion_errors_total Total number of errors encountered while deleting cache blobs.\n");
             out.push_str("# TYPE snapshotter_cache_blob_deletion_errors_total counter\n");
             push_metric(
@@ -1137,7 +1140,7 @@ mod tests {
             gc: Some(CacheGcCounters {
                 deleted_blobs: 2,
                 deletion_errors: 1,
-                blobs_in_use: 3,
+                blobs_in_use: Some(3),
             }),
         });
         assert!(body.contains("snapshotter_run_time_seconds"));

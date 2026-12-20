@@ -1281,25 +1281,27 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
 
     // "In use" means backing a live daemon (instance or live record), not
     // merely present on disk — the same protection set cache GC honors. Without
-    // it (a record cannot be read) the count is 0 for that scrape.
-    let protected = controller
+    // it (a record cannot be read) the gauge is left out of that scrape.
+    let blobs_in_use = controller
         .supervisor
         .protected_cache_slugs()
         .await
-        .unwrap_or_default();
-    let blobs_in_use = cache
-        .entries
-        .iter()
-        .filter(|entry| {
-            entry.kind == crate::cache::CacheArtifactKind::BlobData
-                && entry
-                    .relative_path
-                    .components()
-                    .next()
-                    .and_then(|c| c.as_os_str().to_str())
-                    .is_some_and(|slug| protected.contains(slug))
-        })
-        .count() as u64;
+        .ok()
+        .map(|protected| {
+            cache
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.kind == crate::cache::CacheArtifactKind::BlobData
+                        && entry
+                            .relative_path
+                            .components()
+                            .next()
+                            .and_then(|c| c.as_os_str().to_str())
+                            .is_some_and(|slug| protected.contains(slug))
+                })
+                .count() as u64
+        });
     body.push_str(
         &controller
             .snapshotter_metrics
@@ -2275,6 +2277,31 @@ mod tests {
         assert_eq!(response.status, 404);
         let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         assert!(body["error"].as_str().unwrap().contains("unknown endpoint"));
+    }
+
+    /// A record that does not decode leaves the in-use blobs unknown: the gauge is left out
+    /// rather than shown as 0, and the undecodable record is counted.
+    #[compio::test]
+    async fn metrics_omit_blobs_in_use_while_a_record_is_undecodable() {
+        let dir = tempdir().unwrap();
+        let controller = test_controller(dir.path().to_path_buf());
+        let records = dir.path().join("daemons/records");
+        std::fs::create_dir_all(&records).unwrap();
+        let get = || HttpRequest {
+            method: "GET".to_string(),
+            path: "/metrics".to_string(),
+            body: Vec::new(),
+        };
+        let body = String::from_utf8(route_request(&controller, get()).await.body).unwrap();
+        assert!(body.contains("snapshotter_cache_blobs_in_use 0"), "{body}");
+
+        std::fs::write(records.join("bad.json"), b"{ not a record").unwrap();
+        let body = String::from_utf8(route_request(&controller, get()).await.body).unwrap();
+        assert!(!body.contains("snapshotter_cache_blobs_in_use"), "{body}");
+        assert!(
+            body.contains("nydus_snapshotter_daemon_records_undecodable 1"),
+            "{body}"
+        );
     }
 
     #[compio::test]
