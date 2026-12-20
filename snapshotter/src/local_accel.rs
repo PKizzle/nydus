@@ -972,10 +972,18 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let Ok(real) = std::env::var("NYDUS_IMAGE") else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI is set but NYDUS_IMAGE is not: this test would pass without running"
+            );
             eprintln!("skip: set NYDUS_IMAGE");
             return;
         };
         if sandbox::kernel_abi() == landlock::ABI::Unsupported {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI runs on kernels with Landlock"
+            );
             eprintln!("skip: kernel has no Landlock");
             return;
         }

@@ -235,13 +235,15 @@ jobs:
         NYDUS_FANOTIFY_TEST_DIR=/var/tmp/asan TMPDIR=/var/tmp/asan RUST_BACKTRACE=1 \\
         ASAN_OPTIONS=detect_leaks=1 ASAN_SYMBOLIZER_PATH='$ASAN_SYMBOLIZER_PATH' \\
         LSAN_OPTIONS='suppressions=$GITHUB_WORKSPACE/misc/sanitizers/lsan.supp:print_suppressions=0' \\
-          '$ASAN_SERVICE_TEST_BIN' --test-threads=4 > '$D/test.log' 2>&1
+          '$ASAN_SERVICE_TEST_BIN' --include-ignored --skip block_nbd:: --test-threads=4 --nocapture > '$D/test.log' 2>&1
         echo "exit status \$?" >> '$D/test.log'
         EOF
         vng --run "$VMLINUZ" --user root --cpus 4 --memory 6G --rwdir "$RUNNER_TEMP" --exec "bash $D/guest.sh"
         cat "$D/test.log"
-        # ASan exits non-zero on a report; the greps also catch one a test swallowed, a test
-        # that skipped instead of running, and a binary that never ran.
+        # The kernel-fixture tests are ignored outside this VM, hence --include-ignored (the NBD
+        # test needs a module the guest lacks), and --nocapture, without which libtest hides a
+        # passing test's SKIP line. ASan exits non-zero on a report; the greps also catch one a
+        # test swallowed, a test that skipped instead of running, and a binary that never ran.
         ! grep -E 'ERROR: (Address|Leak)Sanitizer' "$D/test.log" || { echo "::error::ASan reported an error"; exit 1; }
         ! grep 'SKIP' "$D/test.log" || { echo "::error::a kernel-fixture test skipped"; exit 1; }
         grep -qE '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$D/test.log" || { echo "::error::the tests failed or did not run"; exit 1; }

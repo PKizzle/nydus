@@ -17,7 +17,7 @@
 //!      sha256-verify the bootstrap through the artifact-manifest walk.
 //!   3. The bytes must equal the bootstrap nydusify produced locally.
 //!
-//! Gated on `P4E_E2E=1` + a fixture pushed by `misc/p4e-ecosystem-loop-test.sh`:
+//! Ignored; `misc/fanotify/p4e-ecosystem-loop-test.sh` pushes the fixture and runs it with:
 //!   P4E_IMAGE_REF        the ORIGINAL image ref, e.g. nydus-registry:5000/loop/app:v1
 //!   P4E_MATERIALIZE_DIR  dir to materialize into (harness mounts from here)
 //!   P4E_EXPECTED         optional: known-good bootstrap for byte comparison
@@ -51,11 +51,8 @@ fn skip_verify_config() -> SnapshotterConfig {
 }
 
 #[test]
+#[ignore = "needs a registry fixture; run misc/fanotify/p4e-ecosystem-loop-test.sh"]
 fn discovery_driven_detect_and_materialize_from_original_ref() {
-    if std::env::var("P4E_E2E").as_deref() != Ok("1") {
-        eprintln!("skip: set P4E_E2E=1 + fixture env (see misc/p4e-ecosystem-loop-test.sh)");
-        return;
-    }
     let image_ref = std::env::var("P4E_IMAGE_REF").expect("P4E_IMAGE_REF");
     let out_dir = std::env::var("P4E_MATERIALIZE_DIR").expect("P4E_MATERIALIZE_DIR");
     std::fs::create_dir_all(&out_dir).expect("create materialize dir");
