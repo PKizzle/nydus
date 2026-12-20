@@ -18,13 +18,13 @@
 
 use std::cmp;
 use std::io::Result;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use fuse_backend_rs::file_buf::FileVolatileSlice;
 use nydus_utils::compress;
 use nydus_utils::compress::zlib_random::ZranDecoder;
-use nydus_utils::compress::zstd_frames::{self, ZstdStreamCursor};
+use nydus_utils::compress::zstd_frames::{self, ZstdCursorPool};
 use nydus_utils::crypt::{self, Cipher, CipherContext};
 use nydus_utils::digest::{self, RafsDigest};
 
@@ -200,9 +200,9 @@ pub trait BlobCache: Send + Sync {
         false
     }
 
-    /// The forward decoding cursor for zstd contexts too large to decode in memory, for caches
+    /// The forward decoding cursors for zstd contexts too large to decode in memory, for caches
     /// that serve them.
-    fn zstd_stream_cursor(&self) -> Option<&Mutex<Option<ZstdStreamCursor>>> {
+    fn zstd_cursors(&self) -> Option<&ZstdCursorPool> {
         None
     }
 
@@ -563,7 +563,7 @@ pub trait BlobCache: Send + Sync {
 }
 
 /// Whether `chunks` include one in a zstd context too large to decode in memory. Such requests
-/// are decoded chunk by chunk through the cache's [ZstdStreamCursor] instead of reading the
+/// are decoded chunk by chunk through the cache's [ZstdCursorPool] instead of reading the
 /// whole compressed range up front.
 fn zstd_streamed(cache: &dyn BlobCache, chunks: &[&dyn BlobChunkInfo]) -> StorageResult<bool> {
     if !cache.is_zran() || cache.blob_compressor() != compress::Algorithm::Zstd {
@@ -779,19 +779,16 @@ impl<'a, 'b> ChunkDecompressState<'a, 'b> {
         })?;
         let (ctx, _) = meta.get_zran_context(meta.get_zran_index(chunk.id())?)?;
         let offset = meta.get_zran_offset(chunk.id())? as u64;
-        let cursor = self
-            .cache
-            .zstd_stream_cursor()
-            .ok_or(StorageError::Unsupported)?;
+        let cursors = self.cache.zstd_cursors().ok_or(StorageError::Unsupported)?;
         let reader = self.cache.reader();
         // Use alloc_buf here to ensure 4k alignment for later use
         // in adjust_buffer_for_dio.
         let mut buffer = alloc_buf(chunk.uncompressed_size() as usize);
-        let mut cursor = cursor.lock().unwrap();
-        ZstdStreamCursor::read(&mut cursor, &ctx, offset, &mut buffer, |buf, off| {
-            reader.read(buf, off).map_err(std::io::Error::other)
-        })
-        .map_err(StorageError::Decompress)?;
+        cursors
+            .read(&ctx, offset, &mut buffer, |buf, off| {
+                reader.read(buf, off).map_err(std::io::Error::other)
+            })
+            .map_err(StorageError::Decompress)?;
         Ok(buffer)
     }
 
@@ -935,6 +932,7 @@ mod tests {
             data: Vec<u8>,
             errno: Option<i32>,
             metrics: Arc<BackendMetrics>,
+            reads: std::sync::atomic::AtomicUsize,
         }
 
         impl BlobReader for MemReader {
@@ -947,6 +945,8 @@ mod tests {
                     let e = std::io::Error::from_raw_os_error(errno);
                     return Err(BackendError::CopyData(StorageError::cache_io("pread", e)));
                 }
+                self.reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let data = &self.data[offset as usize..];
                 let n = buf.len().min(data.len());
                 buf[..n].copy_from_slice(&data[..n]);
@@ -958,12 +958,12 @@ mod tests {
             }
         }
 
-        /// A zstd zran blob with one context holding one zstd frame, and one chunk at its start.
+        /// A zstd zran blob with one context holding one zstd frame, cut into 0x1000-byte chunks.
         struct ZstdBlob {
             meta: Arc<BlobCompressionContextInfo>,
             reader: MemReader,
             chunk_map: Arc<dyn ChunkMap>,
-            cursor: Mutex<Option<ZstdStreamCursor>>,
+            cursors: ZstdCursorPool,
         }
 
         impl ZstdBlob {
@@ -973,12 +973,17 @@ mod tests {
                 let (frame, compressed) =
                     compress::compress(&data, compress::Algorithm::Zstd).unwrap();
                 assert!(compressed);
-                let mut chunk = BlobChunkInfoV2Ondisk::default();
-                chunk.set_zran(true);
-                chunk.set_zran_index(0);
-                chunk.set_zran_offset(0);
+                let chunks: Vec<_> = (0..ctx_len / 0x1000)
+                    .map(|i| {
+                        let mut chunk = BlobChunkInfoV2Ondisk::default();
+                        chunk.set_zran(true);
+                        chunk.set_zran_index(0);
+                        chunk.set_zran_offset(i as u32 * 0x1000);
+                        chunk
+                    })
+                    .collect();
                 let state = BlobCompressionContext {
-                    chunk_info_array: BlobMetaChunkArray::V2(vec![chunk].into()),
+                    chunk_info_array: BlobMetaChunkArray::V2(chunks.into()),
                     zran_info_array: vec![
                         ZranInflateContext::with_out_len(ctx_len as u32)
                             .with_in_len(frame.len() as u32),
@@ -994,17 +999,24 @@ mod tests {
                         data: frame.into_owned(),
                         errno,
                         metrics: BackendMetrics::new("zstd-zran-test", "mock"),
+                        reads: Default::default(),
                     },
                     chunk_map: Arc::new(NoopChunkMap::new(false)),
-                    cursor: Mutex::new(None),
+                    cursors: Default::default(),
                 }
             }
 
-            /// Decode the chunk, whose digest says it holds 0x1000 bytes of `b'a'`.
+            /// Decode the first chunk, whose digest says it holds 0x1000 bytes of `b'a'`.
             fn read_chunk(&self) -> StorageResult<std::io::Result<AlignedBuf>> {
+                self.read_chunk_at(0)
+            }
+
+            /// Decode chunk `index`, whose digest says it holds 0x1000 bytes of `b'a'`.
+            fn read_chunk_at(&self, index: u32) -> StorageResult<std::io::Result<AlignedBuf>> {
                 let chunk: Arc<dyn BlobChunkInfo> = Arc::new(MockChunkInfo {
                     block_id: RafsDigest::from_buf(&[b'a'; 0x1000], digest::Algorithm::Sha256),
                     uncompress_size: 0x1000,
+                    index,
                     ..Default::default()
                 });
                 let chunks = [chunk];
@@ -1045,8 +1057,8 @@ mod tests {
             fn is_zran(&self) -> bool {
                 true
             }
-            fn zstd_stream_cursor(&self) -> Option<&Mutex<Option<ZstdStreamCursor>>> {
-                Some(&self.cursor)
+            fn zstd_cursors(&self) -> Option<&ZstdCursorPool> {
+                Some(&self.cursors)
             }
             fn need_validation(&self) -> bool {
                 true
@@ -1109,6 +1121,24 @@ mod tests {
                     "{ctx_len}: {err}"
                 );
             }
+        }
+
+        /// Two readers walking forward through different parts of one single-frame context, one
+        /// chunk each in turn, decode it with one decoder each instead of restarting each other.
+        #[test]
+        #[cfg_attr(miri, ignore = "calls the C zstd library")]
+        fn test_interleaved_zstd_readers_do_not_restart_each_other() {
+            let blob = ZstdBlob::new(b'a', STREAMED, None);
+            let half = (STREAMED / 0x1000 / 2) as u32;
+            for i in 0..8 {
+                for index in [i, half + i] {
+                    let data = blob.read_chunk_at(index).unwrap().unwrap();
+                    assert_eq!(&data[..], &[b'a'; 0x1000]);
+                }
+            }
+            // The compressed frame fits one backend read, so each decoder start reads once.
+            let reads = blob.reader.reads.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(reads, 2, "decoders started");
         }
 
         /// A backend read failure keeps its errno, whether the read fetched the compressed range

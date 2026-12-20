@@ -241,8 +241,8 @@ that fails for such a limit is retried later with a backoff.
 ## zstd decoding restarts
 
 A zstd layer with frames larger than a chunk batch (typically a single-frame layer) is decoded
-by a forward-only cursor per blob; a read behind the cursor starts again at the frame start. The
-sysctl `/metrics` endpoint reports, process-wide:
+by forward-only cursors; a read behind every cursor of its blob starts one again at the frame
+start. The sysctl `/metrics` endpoint reports, process-wide:
 
 | Metric | Type | Meaning |
 |---|---|---|
@@ -251,6 +251,17 @@ sysctl `/metrics` endpoint reports, process-wide:
 
 Restarts mean such a layer is read out of order, and the skipped bytes are what that costs in
 decoding.
+
+Each blob keeps a pool of such cursors. A read continues the idle cursor nearest below its
+offset; without one it starts another cursor while `nydus_snapshotter_zstd_cursor_bytes` (the
+memory the cursors hold) stays within `nydus_snapshotter_zstd_cursor_budget_bytes`, first freeing
+the least recently used idle cursor of another blob that has more than one, and otherwise
+restarts its own least recently used cursor. Each blob gets its first cursor regardless of the
+budget. A cursor holds about its frame's window (2 MiB at zstd level 3, 8 MiB at level 19, up to
+128 MiB) plus a 1 MiB input buffer. The budget is `[snapshotter.cache] zstd_cursor_memory`
+(`"64Mi"`, or `"max"`); unset, it is 1/32 of the smaller of physical memory and the snapshotter
+cgroup's `memory.high`/`memory.max` at startup, which is 16 MiB under a 512 MiB `MemoryHigh=`.
+Raise it when restarts grow while the cursor bytes sit at the budget.
 
 ## Waiting on another reader's fill
 

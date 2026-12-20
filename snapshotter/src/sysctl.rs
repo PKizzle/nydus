@@ -1348,6 +1348,22 @@ fn render_zstd_cursor_metrics(body: &mut String) {
         body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
         push_metric(body, name, value);
     }
+    let (held, budget) = nydus_utils::compress::zstd_frames::cursor_memory();
+    for (name, help, value) in [
+        (
+            "nydus_snapshotter_zstd_cursor_bytes",
+            "Memory held by the decoders of large zstd contexts.",
+            held,
+        ),
+        (
+            "nydus_snapshotter_zstd_cursor_budget_bytes",
+            "Memory those decoders may hold before blobs stop getting decoders beyond their first.",
+            budget,
+        ),
+    ] {
+        body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+        push_metric(body, name, value);
+    }
 }
 
 /// Stage retention: starts, view staging and evictions always; the gauges once a retention pass
@@ -1890,6 +1906,15 @@ mod tests {
         ] {
             assert!(
                 body.contains(&format!("# TYPE {name} counter\n{name} ")),
+                "{name}"
+            );
+        }
+        for name in [
+            "nydus_snapshotter_zstd_cursor_bytes",
+            "nydus_snapshotter_zstd_cursor_budget_bytes",
+        ] {
+            assert!(
+                body.contains(&format!("# TYPE {name} gauge\n{name} ")),
                 "{name}"
             );
         }
