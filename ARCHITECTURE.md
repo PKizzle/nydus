@@ -326,6 +326,17 @@ write fails the job. A `Write` that ends in `AlreadyExists` counts as stored onc
 the blob, as in containerd's own client. Files stream to containerd in 1 MiB reads after one
 hashing pass, never held in memory whole.
 
+**Layer roots.** Every sidecar blob carries `containerd.io/gc.ref.content.subject` = the original
+platform manifest, whose `gc.ref.content.l.<n>` labels root the gzip layers. Each zran index blob
+also carries `containerd.io/gc.ref.content.layer` = its own gzip layer, written by the auto-zran
+upload and by the peer pull, so a sidecar roots its layers even when the subject manifest has no
+layer labels (CRI's `discard_unpacked_layers = true`). The peer pull takes that layer from the
+verified sidecar config (`zran_indexes[].layer_digest`, the layer `stage()` links), never from the
+manifest's layer annotation, and a non-canonical digest gets no edge. containerd's GC ignores an
+edge to content it does not have. Spegel does not follow gc.ref labels, so the edge does not change
+what it advertises. A sidecar created without the edge keeps its old labels until its record is
+deleted and the image is converted or pulled from a peer again.
+
 **Sidecar record lifecycle.** A sidecar Image record lives in the configured containerd namespace
 (Spegel advertises only image records there), so CRI lists it as an image. No container ever uses
 it, and kubelet's age-based image GC would delete it under a running subject image, after which
