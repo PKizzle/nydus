@@ -247,6 +247,77 @@ jobs:
         grep -qE '^test result: ok\. [1-9][0-9]* passed; 0 failed' "$D/test.log" || { echo "::error::the tests failed or did not run"; exit 1; }
         grep -qx 'exit status 0' "$D/test.log"
 
+  # EROFS page cache sharing (`inode_share`) is experimental and off in the Ubuntu mainline
+  # configs, so inode-share-test.sh skips in the job above. This job builds a mainline kernel
+  # with virtme-ng's minimal defconfig plus misc/fanotify/inode-share.config (all built in, no
+  # modules) and requires the script's PASS; a SKIP fails. The bzImage is cached by commit and
+  # fragment hash and rebuilt only when either changes. Bump KERNEL_TAG and KERNEL_COMMIT
+  # together (`git ls-remote https://github.com/torvalds/linux 'refs/tags/<tag>^{}'`).
+  inode-share:
+    name: inode-share (built kernel with page cache sharing)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}-inode-share
+      cancel-in-progress: true
+    env:
+      KERNEL_TAG: v7.4-rc7
+      KERNEL_COMMIT: 0c2bc7e77f8a46125d6da37a048612fe7dd4be24
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+    - name: Rust Cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        cache-on-failure: true
+        shared-key: Linux-cargo-amd64-fanotify-vm
+    - uses: dsherret/rust-toolchain-file@v1
+    - name: Install protoc
+      run: bash misc/install-protoc.sh
+    - name: Build nydusd and nydus-image
+      run: cargo build --release --bin nydusd --bin nydus-image
+    - name: Install VM tooling
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq qemu-system-x86 virtiofsd e2fsprogs flex bison bc libelf-dev libssl-dev
+        pipx install "virtme-ng==$VIRTME_NG_VERSION"
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+          | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+    - name: Kernel cache
+      id: kernel-cache
+      uses: actions/cache@v5
+      with:
+        path: ~/inode-share-kernel
+        key: inode-share-kernel-${{ env.KERNEL_COMMIT }}-vng${{ env.VIRTME_NG_VERSION }}-${{ hashFiles('misc/fanotify/inode-share.config') }}
+    - name: Build the kernel
+      if: steps.kernel-cache.outputs.cache-hit != 'true'
+      run: |
+        git clone -q --depth 1 --branch "$KERNEL_TAG" https://github.com/torvalds/linux "$RUNNER_TEMP/linux"
+        cd "$RUNNER_TEMP/linux"
+        test "$(git rev-parse HEAD)" = "$KERNEL_COMMIT"
+        time vng --build --config "$GITHUB_WORKSPACE/misc/fanotify/inode-share.config"
+        # olddefconfig drops an option whose dependencies are unmet; every one must have survived.
+        missing=$(grep '^CONFIG_' "$GITHUB_WORKSPACE/misc/fanotify/inode-share.config" | grep -vxFf .config || true)
+        [ -z "$missing" ] || { echo "::error::not in the built config: $missing"; exit 1; }
+        mkdir -p ~/inode-share-kernel && cp arch/x86/boot/bzImage ~/inode-share-kernel/
+    - name: Run inode-share-test in the VM
+      run: |
+        D="$RUNNER_TEMP/inode-share"; mkdir -p "$D"
+        # Pre-content marks need a real file system; the shared runner directories are not one.
+        truncate -s 2G "$D/ext4.img"; mkfs.ext4 -q -F "$D/ext4.img"
+        cat > "$D/guest.sh" <<EOF
+        uname -r
+        mkdir -p /var/tmp/inode-share && mount -o loop '$D/ext4.img' /var/tmp/inode-share || exit 1
+        cd '$GITHUB_WORKSPACE'
+        ROOT=/var/tmp/inode-share/t NYDUS_IMAGE='$GITHUB_WORKSPACE/target/release/nydus-image' \\
+        NYDUSD='$GITHUB_WORKSPACE/target/release/nydusd' bash misc/fanotify/inode-share-test.sh
+        EOF
+        vng --run ~/inode-share-kernel/bzImage --user root --cpus 4 --memory 4G --rwdir "$RUNNER_TEMP" \
+          --exec "bash $D/guest.sh" 2>&1 | tee "$D/test.log"
+        grep -qxF '==== INODE SHARE: PASS ====' "$D/test.log" \
+          || { echo "::error::inode-share-test did not pass (a SKIP counts as a failure here)"; exit 1; }
+
   # Large pages: 4K-block images on a 64K-page kernel, the partial-folio bug's common trigger, and
   # the fanotify fill path, whose events then span several chunks (dead chunks of a lower layer
   # included). Hosted runners have no 16K/64K-page kernel and no KVM, so
