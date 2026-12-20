@@ -70,8 +70,13 @@ head -c 4096 /dev/urandom > "$X/b/a-pad.bin"
   || { echo "create cross layer B failed"; P=0; }
 BA=$(ls "$X/oa" | grep -v '^bootstrap'); BB=$(ls "$X/ob" | grep -v '^bootstrap')
 cp "$X/oa/$BA" "$X/ob/$BB" "$X/backend/" 2>/dev/null
-# Layer B's blob holds a-pad.bin and cross.bin's chunk 1 only: the dedup put chunk 0 in A.
-[ "$(stat -c%s "$X/backend/$BB" 2>/dev/null)" = 8192 ] || { echo "cross layer B blob is not 2 blocks"; P=0; }
+# The dedup put cross.bin's chunk 0 in A: built without the dict, B's blob is one block larger.
+mkdir -p "$X/ob0"
+"$NI" create --fs-version 6 --compressor none --block-size 4096 --chunk-size 0x1000 \
+  -B "$X/ob0/bootstrap" -D "$X/ob0" "$X/b" >/dev/null 2>&1
+B0=$(ls "$X/ob0" | grep -v '^bootstrap')
+[ $(($(stat -c%s "$X/ob0/$B0") - $(stat -c%s "$X/backend/$BB"))) = 4096 ] \
+  || { echo "cross layer B did not take chunk 0 from A"; P=0; }
 "$NI" merge -B "$X/stage/bootstrap" --chunk-dict "bootstrap=$X/oa/bootstrap" --original-blob-ids "$BA,$BB" \
   "$X/oa/bootstrap" "$X/ob/bootstrap" >/dev/null 2>&1 || { echo "cross merge failed"; P=0; }
 "$NI" check -B "$X/stage/bootstrap" --blob-dir "$X/backend" > "$X/check.log" 2>&1 \
