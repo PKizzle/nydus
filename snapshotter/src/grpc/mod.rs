@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tracing::{debug, info, warn};
 
 /// How old an auto-zran per-job scratch directory's mtime must be before the
@@ -469,6 +469,9 @@ fn stamp_of(labels: &HashMap<String, String>) -> Option<Stamp<'_>> {
     })
 }
 
+/// The prefix of the image annotations containerd's CRI adds to unpack prepares.
+const CRI_LABEL_PREFIX: &str = "containerd.io/snapshot/cri.";
+
 /// Whether a `Prepare` is containerd's unpacker extracting a layer.
 fn is_unpack(labels: &HashMap<String, String>) -> bool {
     labels.contains_key(crate::source::TARGET_SNAPSHOT_REF)
@@ -732,6 +735,36 @@ impl NydusSnapshotter {
     /// converted nydus-meta layers) because the auto-accel path uses a
     /// localfs+fanotify daemon over symlinked gzip layers, not a registry
     /// FUSE/RAFS mount.
+    /// Count the unpacks of `unpacked` (taking `took`) as ones a lazy commit could have skipped
+    /// for `image_ref`, with their extracted bytes measured off the request path.
+    fn count_skip_unpack_candidate(&self, image_ref: &str, took: Duration, unpacked: Vec<String>) {
+        let (overlay, store, image_ref) = (
+            self.overlay.clone(),
+            Arc::clone(&self.store),
+            image_ref.to_string(),
+        );
+        compio::runtime::spawn(async move {
+            let layers = unpacked.len();
+            let bytes = blocking::unblock(move || {
+                unpacked
+                    .iter()
+                    .filter_map(|key| overlay.usage(&store, key).ok())
+                    .map(|(size, _)| size.max(0) as u64)
+                    .sum::<u64>()
+            })
+            .await;
+            crate::unpack_shadow::add_candidate(took, bytes);
+            info!(
+                image_ref,
+                layers,
+                unpack_seconds = took.as_secs_f64(),
+                bytes,
+                "skip-unpack candidate: the sidecar was resolvable right after the unpack"
+            );
+        })
+        .detach();
+    }
+
     async fn resolve_auto_accel_mount(
         &self,
         image_ref: &str,
@@ -1216,8 +1249,15 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                 // commits the result as a chain every image with it shares,
                 // so they are always the plain overlay of the parent chain.
                 // Their labels come from the image manifest being pulled.
-                PrepareOutcome::Mounts(mounts) if is_unpack(&labels) => Ok(mounts),
+                PrepareOutcome::Mounts(mounts) if is_unpack(&labels) => {
+                    crate::unpack_shadow::unpack_prepared(
+                        &key,
+                        labels.keys().any(|k| k.starts_with(CRI_LABEL_PREFIX)),
+                    );
+                    Ok(mounts)
+                }
                 PrepareOutcome::Mounts(mounts) => {
+                    let (unpack_took, unpacked) = crate::unpack_shadow::take_chain(store, &parent);
                     if let Some((_, daemon_mnt)) =
                         self.resolve_nydus_mount(&parent, &labels, &key, None).await?
                     {
@@ -1252,6 +1292,9 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                             self.resolve_auto_accel_mount(image_ref, &key, AccelIdentity::Parent(&parent)).await?
                     {
                         info!(key, parent, image_ref, mountpoint = %daemon_mnt.display(), "prepared auto-accel rootfs");
+                        if !unpacked.is_empty() {
+                            self.count_skip_unpack_candidate(image_ref, unpack_took, unpacked);
+                        }
                         // No nydus meta layer exists in this chain for remove()
                         // to find the daemon by — record it on the snapshot.
                         self.stamp_daemon_ref_label(&key, image_ref, &bootstrap);
@@ -1409,6 +1452,7 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                     grpc_error(&e)
                 })?;
             debug!(name, key, "committed snapshot");
+            crate::unpack_shadow::committed(&name, &key);
             self.release_daemon_holds(&key, &holds).await;
             Ok(())
         }
@@ -2198,6 +2242,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(record.holders, 0);
+    }
+
+    /// Unpacks are timed by the snapshot they commit, and the first rootfs prepare over the chain
+    /// takes them: one that is not accelerated counts nothing, and a later one finds nothing.
+    #[compio::test]
+    async fn the_first_rootfs_prepare_takes_the_chain_s_unpack_times() {
+        let dir = tempdir().unwrap();
+        let snapshotter = plain_prepare_snapshotter(dir.path());
+        let before = crate::unpack_shadow::counts();
+        let mut parent = String::new();
+        for layer in ["shadow-base", "shadow-top"] {
+            let key = format!("extract-{layer}");
+            let labels = HashMap::from([(TARGET_SNAPSHOT_REF.to_string(), layer.to_string())]);
+            snapshotter
+                .prepare(key.clone(), parent.clone(), labels)
+                .await
+                .unwrap();
+            snapshotter
+                .commit(layer.to_string(), key, HashMap::new())
+                .await
+                .unwrap();
+            parent = layer.to_string();
+        }
+        let after = crate::unpack_shadow::counts();
+        assert!(after.without_cri_labels >= before.without_cri_labels + 2);
+
+        let (took, taken) = crate::unpack_shadow::take_chain(&snapshotter.store, "shadow-top");
+        assert_eq!(taken, ["shadow-top", "shadow-base"]);
+        assert!(took > Duration::ZERO);
+        assert!(
+            crate::unpack_shadow::take_chain(&snapshotter.store, "shadow-top")
+                .1
+                .is_empty()
+        );
+
+        for layer in ["shadow-base", "shadow-top"] {
+            crate::unpack_shadow::unpack_prepared(&format!("again-{layer}"), false);
+            crate::unpack_shadow::committed(layer, &format!("again-{layer}"));
+        }
+        snapshotter
+            .prepare(
+                "shadow-rootfs".to_string(),
+                "shadow-top".to_string(),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        let (took, taken) = crate::unpack_shadow::take_chain(&snapshotter.store, "shadow-top");
+        assert!(taken.is_empty(), "{taken:?}");
+        assert_eq!(took, Duration::ZERO);
+        assert_eq!(crate::unpack_shadow::counts().images, before.images);
     }
 
     #[compio::test]
