@@ -274,6 +274,9 @@ hard-coding `ionice` (Linux-only; macOS uses `taskpolicy`).
       `nydus_utils::source_errno` can still recover its errno at the fanotify/FUSE boundary
 - [ ] `tracing` used instead of `log` in new code
 - [ ] Documentation updated if public API changed
+- [ ] A new containerd call (`ContentStoreClient` method or another gRPC service) has a test in
+      `snapshotter/tests/containerd_client.rs` against a real containerd, and the fake in
+      `snapshotter/src/test_containerd.rs` refuses what containerd refuses
 
 ## Architecture Decisions
 
