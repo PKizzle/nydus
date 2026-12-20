@@ -28,7 +28,7 @@ use std::io::{ErrorKind, Result};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, RwLock};
 
 use mio::unix::SourceFd;
@@ -276,6 +276,23 @@ impl Drop for EventFdGuard<'_> {
             self.answered = true;
         }
     }
+}
+
+/// Held for each warm-up fill, so one runs at a time in the process.
+static WARM_UP_GATE: Mutex<()> = Mutex::new(());
+/// The largest range one warm-up fill asks for: a reader that meets a chunk the warm-up holds
+/// pending waits for at most this much.
+const WARM_UP_RANGE: u64 = 1 << 20;
+static WARM_UP_BYTES: AtomicU64 = AtomicU64::new(0);
+static WARM_UP_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes the warm-up filled (ranges found ready included) and ranges it failed to fill, in this
+/// process.
+pub fn warm_up_counts() -> (u64, u64) {
+    (
+        WARM_UP_BYTES.load(Ordering::Relaxed),
+        WARM_UP_FAILURES.load(Ordering::Relaxed),
+    )
 }
 
 /// Handler that serves RAFS v6 blob data through fanotify pre-content hooks.
@@ -1217,6 +1234,148 @@ impl FanotifyHandler {
             Ok(false) | Err(nydus_storage::StorageError::Unsupported) => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Start filling the chunks the files at `paths` (absolute in the image, in the order a
+    /// container first read them) map, ahead of the reads, once the mount is up.
+    ///
+    /// The warm-up never reads the group or answers an event. It fills through the same
+    /// validating `fetch_range_uncompressed` as the event path, under the blob's shared
+    /// `io_lock`, so a reader that meets a chunk it is filling waits for that fill. It ends at
+    /// the first range after the handler stops or fails; a fill error is logged and skipped, and
+    /// only a panic fails the handler, as on the event path.
+    pub(crate) fn spawn_warm_up(
+        self: &Arc<Self>,
+        paths: Vec<String>,
+    ) -> Result<std::thread::JoinHandle<()>> {
+        let handler = self.clone();
+        std::thread::Builder::new()
+            .name("fanotify-warmup".to_string())
+            .spawn(move || handler.warm_up(&paths))
+    }
+
+    fn warm_up(&self, paths: &[String]) {
+        let plan = match self.warm_up_plan(paths) {
+            Ok(plan) => plan,
+            Err(e) => {
+                warn!("fanotify: no warm-up for {:?}: {e}", self.mountpoint);
+                return;
+            }
+        };
+        let (mut bytes, mut failures) = (0u64, 0u64);
+        let mut reported = std::collections::HashSet::new();
+        for (index, offset, len) in plan {
+            if !self.active.load(Ordering::Acquire) || self.is_failed() {
+                break;
+            }
+            let backing = &self.blob_backings[index];
+            let Some(obj) = backing.blob.blob().get_blob_object() else {
+                continue;
+            };
+            // One warm-up fill node-wide, so daemons starting together do not decode at once.
+            let _one = WARM_UP_GATE.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(_serving) = backing.io_lock.read() else {
+                break;
+            };
+            match nydus_utils::panic_policy::contain(|| obj.fetch_range_uncompressed(offset, len)) {
+                Ok(Ok(())) => {
+                    bytes += len;
+                    self.disarm_if_complete(backing);
+                }
+                Ok(Err(e)) => {
+                    failures += 1;
+                    if reported.insert(index) {
+                        debug!(
+                            "fanotify: warm-up of blob {} at {offset:#x}+{len:#x} failed: {e}",
+                            backing.blob.blob_info().blob_id()
+                        );
+                    }
+                }
+                Err(_) => {
+                    self.fail(&"a warm-up fill panicked");
+                    break;
+                }
+            }
+        }
+        WARM_UP_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        WARM_UP_FAILURES.fetch_add(failures, Ordering::Relaxed);
+        info!(
+            "fanotify: warm-up of {:?} filled {bytes} bytes, {failures} ranges failed",
+            self.mountpoint
+        );
+    }
+
+    /// The chunk ranges the regular files at `paths` map, as `(backing index, offset, length)`:
+    /// blobs in the order the paths first reach them, each blob's ranges by offset, adjacent
+    /// chunks joined up to [`WARM_UP_RANGE`]. Paths not in the image are skipped, and a file
+    /// reached twice (a hardlink) is counted once.
+    fn warm_up_plan(&self, paths: &[String]) -> Result<Vec<(usize, u64, u64)>> {
+        let (rs, _) = RafsSuper::load_from_file(
+            &self.bootstrap_path,
+            Arc::new(nydus_api::ConfigV2::default()),
+            false,
+        )?;
+        let backing_of: Vec<Option<usize>> = rs
+            .superblock
+            .get_blob_infos()
+            .iter()
+            .map(|b| {
+                self.blob_backings
+                    .iter()
+                    .position(|k| k.blob.blob_info().blob_id() == b.blob_id())
+            })
+            .collect();
+        let mut order = Vec::new();
+        let mut chunks: HashMap<usize, Vec<(u64, u64)>> = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for path in paths {
+            let Ok(ino) = rs.ino_from_path(Path::new(path)) else {
+                continue;
+            };
+            let Ok(inode) = rs.get_extended_inode(ino, false) else {
+                continue;
+            };
+            if !inode.is_reg() || !seen.insert(ino) {
+                continue;
+            }
+            for idx in 0..inode.get_chunk_count() {
+                let chunk = inode.get_chunk_info(idx)?;
+                let Some(&Some(index)) = backing_of.get(chunk.blob_index() as usize) else {
+                    continue;
+                };
+                if !order.contains(&index) {
+                    order.push(index);
+                }
+                chunks.entry(index).or_default().push((
+                    chunk.uncompressed_offset(),
+                    chunk.uncompressed_size() as u64,
+                ));
+            }
+        }
+        let mut plan = Vec::new();
+        for index in order {
+            let mut ranges = chunks.remove(&index).unwrap_or_default();
+            ranges.sort_unstable();
+            let mut current: Option<(u64, u64)> = None;
+            for (offset, len) in ranges {
+                current = match current {
+                    Some((start, end))
+                        if offset <= end && offset + len - start <= WARM_UP_RANGE =>
+                    {
+                        Some((start, end.max(offset + len)))
+                    }
+                    Some((start, end)) => {
+                        plan.push((index, start, end - start));
+                        Some((offset, offset + len))
+                    }
+                    None => Some((offset, offset + len)),
+                };
+            }
+            if let Some((start, end)) = current {
+                plan.push((index, start, end - start));
+            }
+        }
+        Ok(plan)
     }
 
     /// The mounted files, relative to the mountpoint, that read each chunk of `backing`'s blob.
@@ -2811,6 +2970,148 @@ mod tests {
         );
         assert_eq!(read_all_cold(&mnt), good);
         second.stop();
+        umount(&mnt);
+    }
+
+    /// The files of the fixture mount, as absolute paths in the image.
+    fn image_paths(mnt: &std::path::Path) -> Vec<String> {
+        walkdir(mnt)
+            .iter()
+            .map(|f| format!("/{}", f.strip_prefix(mnt).unwrap().display()))
+            .collect()
+    }
+
+    /// The warm-up plan covers each profiled file's chunks once, by offset, in ranges no longer
+    /// than one batch, and skips paths that are not in the image.
+    #[test]
+    fn the_warm_up_plan_covers_the_profiled_chunks_by_offset() {
+        use super::*;
+
+        let Some((work, mgr)) = fanotify_fixture("warm-up-plan") else {
+            return;
+        };
+        let (stage, mnt) = (work.path().join("stage"), work.path().join("mnt"));
+        let handler = Arc::new(
+            FanotifyHandler::new(stage.to_str().unwrap(), mnt.to_str().unwrap(), mgr, 1).unwrap(),
+        );
+        spawn_worker(&handler);
+        handler.arm().unwrap();
+        handler.mount().unwrap();
+        let mut paths = image_paths(&mnt);
+        assert!(paths.len() > 1);
+        paths.insert(1, "/not/in/the/image".to_string());
+        paths.push(paths[0].clone());
+        let plan = handler.warm_up_plan(&paths).unwrap();
+        handler.stop();
+        umount(&mnt);
+        assert!(!plan.is_empty());
+        let size = handler.blob_backings[0]
+            .blob
+            .blob_info()
+            .uncompressed_size();
+        let mut end = 0;
+        for &(index, offset, len) in &plan {
+            assert_eq!(index, 0);
+            assert!(offset >= end, "{plan:?}");
+            assert!(
+                len > 0 && len <= WARM_UP_RANGE && offset + len <= size,
+                "{plan:?}"
+            );
+            end = offset + len;
+        }
+    }
+
+    /// A warm-up over every file of the image fills the whole blob before anything reads it,
+    /// which drops its mark, and the files read the same as without it.
+    #[test]
+    fn a_warm_up_of_every_file_completes_the_blob() {
+        use super::*;
+
+        let Some((work, mgr)) = fanotify_fixture("warm-up-all") else {
+            return;
+        };
+        let (stage, mnt) = (work.path().join("stage"), work.path().join("mnt"));
+        let handler = Arc::new(
+            FanotifyHandler::new(stage.to_str().unwrap(), mnt.to_str().unwrap(), mgr, 1).unwrap(),
+        );
+        spawn_worker(&handler);
+        handler.arm().unwrap();
+        handler.mount().unwrap();
+        let obj = handler.blob_backings[0]
+            .blob
+            .blob()
+            .get_blob_object()
+            .unwrap();
+        assert!(!obj.is_all_data_ready());
+        let (before, _) = warm_up_counts();
+        handler
+            .spawn_warm_up(image_paths(&mnt))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(obj.is_all_data_ready());
+        assert!(warm_up_counts().0 > before);
+        assert!(!handler.is_failed());
+        // The verifier has nothing to check that the validating fills did not.
+        handler.spawn_verifier().unwrap().join().unwrap();
+        assert!(!handler.blob_backings[0].armed.load(Ordering::Acquire));
+        let warm = read_all_cold(&mnt);
+        handler.stop();
+        umount(&mnt);
+        drop(handler);
+        nydus_storage::factory::BLOB_FACTORY.forget("warm-up-all");
+
+        let Some((work, mgr)) = fanotify_fixture("warm-up-none") else {
+            return;
+        };
+        let (stage, cold_mnt) = (work.path().join("stage"), work.path().join("mnt"));
+        let handler = Arc::new(
+            FanotifyHandler::new(stage.to_str().unwrap(), cold_mnt.to_str().unwrap(), mgr, 1)
+                .unwrap(),
+        );
+        spawn_worker(&handler);
+        handler.arm().unwrap();
+        handler.mount().unwrap();
+        let cold = read_all_cold(&cold_mnt);
+        handler.stop();
+        umount(&cold_mnt);
+        let strip = |files: Vec<(std::path::PathBuf, Vec<u8>)>, root: &std::path::Path| {
+            files
+                .into_iter()
+                .map(|(p, d)| (p.strip_prefix(root).unwrap().to_path_buf(), d))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(strip(warm, &mnt), strip(cold, &cold_mnt));
+    }
+
+    /// A stopped handler's warm-up fills nothing.
+    #[test]
+    fn a_stopped_handler_s_warm_up_fills_nothing() {
+        use super::*;
+
+        let Some((work, mgr)) = fanotify_fixture("warm-up-stopped") else {
+            return;
+        };
+        let (stage, mnt) = (work.path().join("stage"), work.path().join("mnt"));
+        let handler = Arc::new(
+            FanotifyHandler::new(stage.to_str().unwrap(), mnt.to_str().unwrap(), mgr, 1).unwrap(),
+        );
+        spawn_worker(&handler);
+        handler.arm().unwrap();
+        handler.mount().unwrap();
+        let paths = image_paths(&mnt);
+        handler.stop_workers();
+        handler.spawn_warm_up(paths).unwrap().join().unwrap();
+        let blob = handler.blob_backings[0].blob.blob();
+        let count = handler.blob_backings[0].blob.blob_info().chunk_count();
+        for i in 0..count {
+            let chunk = blob.get_chunk_info(i).unwrap();
+            assert!(
+                !blob.get_chunk_map().is_ready(chunk.as_ref()).unwrap(),
+                "chunk {i}"
+            );
+        }
+        handler.stop();
         umount(&mnt);
     }
 

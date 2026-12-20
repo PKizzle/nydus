@@ -207,6 +207,18 @@ impl ServiceController {
         }
     }
 
+    /// Warm every fanotify handler's caches with the files at `paths`, in the order given,
+    /// on a thread its `stop_workers` joins. For a fresh start only: a restored or healed
+    /// handler serves containers that already read what they need.
+    pub fn warm_up_fanotify(&self, paths: &[String]) {
+        for (image_id, fanotify) in self.fanotify.lock().unwrap().iter() {
+            match fanotify.spawn_warm_up(paths.to_vec()) {
+                Ok(warm_up) => fanotify.add_workers([warm_up]),
+                Err(e) => warn!("fanotify: cannot start the warm-up for {image_id}: {e}"),
+            }
+        }
+    }
+
     /// Rebuild a fanotify handler from a fanotify group fd preserved across a hot upgrade.
     ///
     /// The marks and EROFS mount survived the daemon swap (the fd kept the group alive), so this

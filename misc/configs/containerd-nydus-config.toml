@@ -30,6 +30,9 @@ cleanup_on_close = true
 recover_policy = "failover"
 threads = 4
 log_level = "info"
+# After a fresh fanotify start of an auto-accelerated image, fill the chunks of the
+# files its access profile lists in the background, before the container reads them.
+# warm_up = false
 
 # Filesystem driver candidates. Omitted on purpose: the built-in auto-ranking
 # probes fanotify (kernel >= 6.14 + EROFS + a systemd fd store, the on-demand

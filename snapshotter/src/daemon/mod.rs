@@ -925,6 +925,7 @@ impl DaemonSupervisor {
                 localfs_backend(backend_dir),
                 None,
                 None,
+                true,
             )
             .await
             .with_context(|| format!("failed to start auto-accel daemon for {image_ref}"))?;
@@ -962,6 +963,7 @@ impl DaemonSupervisor {
         backend: BackendConfigV2,
         driver_override: Option<FsDriverType>,
         trial_view: Option<BuiltView>,
+        fresh: bool,
     ) -> Result<Arc<DaemonInstance>> {
         let slug = slug_for(image_ref_str);
         let daemon_root = self.config.snapshotter.root.join("daemons").join(&slug);
@@ -1089,6 +1091,9 @@ impl DaemonSupervisor {
             backend = %backend_type,
             "fanotify daemon ready"
         );
+        if fresh && !heal && self.config.snapshotter.daemon.warm_up {
+            self.start_warm_up(image_ref_str, &daemon);
+        }
 
         // Failover armed via fdstore — same code path the FUSE start uses;
         // the snapshot also covers the fanotify group fd
@@ -1114,6 +1119,28 @@ impl DaemonSupervisor {
             released_at: AtomicI64::new(0),
             _poll: poll,
         }))
+    }
+
+    /// Have a freshly started fanotify daemon fill what the image's access profile says a
+    /// container reads first. Nothing without a profile.
+    fn start_warm_up(&self, image_ref: &str, daemon: &Arc<dyn NydusDaemon>) {
+        let store = crate::prefetch_profile::PrefetchProfileStore::from_cache_root(
+            &self.config.snapshotter.cache.work_dir,
+        );
+        let Some(profile) = store.get(image_ref) else {
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(controller) = daemon
+            .as_any()
+            .downcast_ref::<nydus_service::ServiceController>()
+        {
+            let files = profile.prefetch_files();
+            info!(image_ref, files = files.len(), "fanotify warm-up started");
+            controller.warm_up_fanotify(&files);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (profile, daemon);
     }
 
     /// Explicitly spawn a daemon without acquiring a snapshot reference.
@@ -1863,6 +1890,7 @@ impl DaemonSupervisor {
                     localfs_backend(&backend_dir),
                     driver_override,
                     None,
+                    false,
                 )
                 .await
             }
@@ -2493,6 +2521,7 @@ impl DaemonSupervisor {
                     backend,
                     driver_override,
                     trial_view,
+                    false,
                 )
                 .await;
         }
