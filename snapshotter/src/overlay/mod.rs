@@ -21,8 +21,9 @@ use crate::source::{
 use crate::store::{SnapshotKind, SnapshotStore, StoreError};
 use anyhow::{Context, Result, bail};
 use containerd_snapshots::api::types::Mount;
+pub use labels::IdMap;
 use labels::{bootstrap_digest_from_key, image_ref, is_image_ref_like, normalize_parent};
-use mounts::{bind_mount, overlay_mount};
+use mounts::{bind_mount, overlay_mount, with_idmap};
 pub use paths::snapshot_dir_name;
 use paths::{dir_usage, ensure_short_link, fs_dir, remove_short_link, snapshot_dir, work_dir};
 use sha2::Digest as _;
@@ -170,9 +171,11 @@ impl OverlayEngine {
     /// Return mounts for an existing active/view snapshot.
     pub fn mounts(&self, store: &SnapshotStore, key: &str) -> Result<Vec<Mount>> {
         let info = store.stat(key)?;
+        let idmap = self.idmap(&info.labels)?;
+        let parent = info.parent.as_deref();
         match info.kind.as_str() {
-            "kind_active" => self.mounts_for(key, info.parent.as_deref(), false, store),
-            "kind_view" => self.mounts_for(key, info.parent.as_deref(), true, store),
+            "kind_active" => self.mounts_for(key, parent, false, store, idmap.as_ref()),
+            "kind_view" => self.mounts_for(key, parent, true, store, idmap.as_ref()),
             "kind_committed" => bail!("committed snapshot {key} does not have active mounts"),
             kind => bail!("unsupported snapshot kind {kind} for {key}"),
         }
@@ -193,6 +196,7 @@ impl OverlayEngine {
         debug!(key, parent, "prepare snapshot");
         let parent = normalize_parent(parent);
         self.validate_parent(store, parent, labels)?;
+        let idmap = self.idmap(labels)?;
         let skip_target = match (target_snapshot_ref(labels), classify_layer(labels)) {
             (Some(target), LayerKind::NydusData) => {
                 check_claimed_chain(target, parent, labels)?;
@@ -200,7 +204,7 @@ impl OverlayEngine {
             }
             _ => None,
         };
-        self.create_snapshot_dirs(key, false)?;
+        self.create_snapshot_dirs(key, false, idmap.as_ref())?;
         let result = store.create(
             key,
             parent,
@@ -226,7 +230,7 @@ impl OverlayEngine {
             });
         }
 
-        self.mounts_for_created_snapshot(key, parent, false, store)
+        self.mounts_for_created_snapshot(key, parent, false, store, idmap.as_ref())
             .map(PrepareOutcome::Mounts)
     }
 
@@ -242,7 +246,8 @@ impl OverlayEngine {
         debug!(key, parent, "view snapshot");
         let parent = normalize_parent(parent);
         self.validate_parent(store, parent, labels)?;
-        self.create_snapshot_dirs(key, true)?;
+        let idmap = self.idmap(labels)?;
+        self.create_snapshot_dirs(key, true, idmap.as_ref())?;
         let result = store.create(
             key,
             parent,
@@ -256,7 +261,19 @@ impl OverlayEngine {
             return Err(e);
         }
 
-        self.mounts_for_created_snapshot(key, parent, true, store)
+        self.mounts_for_created_snapshot(key, parent, true, store, idmap.as_ref())
+    }
+
+    /// The ID mapping containerd asks this snapshot's mounts to be idmapped
+    /// with, honoured only under `snapshotter.remap_ids`: without it
+    /// containerd declares no `remap-ids` capability, chowns a copy of the
+    /// parent itself, and still sends the labels, so applying them as well
+    /// would map the IDs twice.
+    pub fn idmap(&self, labels: &HashMap<String, String>) -> Result<Option<IdMap>> {
+        if !self.config.snapshotter.remap_ids {
+            return Ok(None);
+        }
+        IdMap::from_labels(labels)
     }
 
     /// Commit an active snapshot into a read-only snapshot.
@@ -467,16 +484,28 @@ impl OverlayEngine {
     ///   the snapshot's `fs/` as upperdir and `work/` as workdir.
     /// * For a readonly view this produces a `bind ro` mount of the daemon
     ///   mountpoint.
-    pub fn mount_with_daemon(&self, key: &str, daemon_mountpoint: &Path, readonly: bool) -> Mount {
-        if readonly {
-            return bind_mount(daemon_mountpoint, true);
-        }
-
-        overlay_mount(
-            &[daemon_mountpoint.to_path_buf()],
-            Some(&self.fs_dir(key)),
-            Some(&self.work_dir(key)),
-        )
+    ///
+    /// With an `idmap`, containerd idmaps a recursive clone of the
+    /// mountpoint's parent (`daemons/<slug>/`) for the overlay lower, so that
+    /// directory must hold no mount but the daemon's: one that cannot be
+    /// idmapped fails the whole clone.
+    pub fn mount_with_daemon(
+        &self,
+        key: &str,
+        daemon_mountpoint: &Path,
+        readonly: bool,
+        idmap: Option<&IdMap>,
+    ) -> Mount {
+        let mount = if readonly {
+            bind_mount(daemon_mountpoint, true)
+        } else {
+            overlay_mount(
+                &[daemon_mountpoint.to_path_buf()],
+                Some(&self.fs_dir(key)),
+                Some(&self.work_dir(key)),
+            )
+        };
+        with_idmap(mount, idmap)
     }
 
     fn mounts_for(
@@ -485,43 +514,62 @@ impl OverlayEngine {
         parent: Option<&str>,
         readonly: bool,
         store: &SnapshotStore,
+        idmap: Option<&IdMap>,
     ) -> Result<Vec<Mount>> {
         let fs_dir = self.fs_dir(key);
         let parent = parent.unwrap_or_default();
 
         if parent.is_empty() {
-            return Ok(vec![bind_mount(&fs_dir, readonly)]);
+            return Ok(vec![with_idmap(bind_mount(&fs_dir, readonly), idmap)]);
         }
 
-        let lowerdirs = self.lower_dirs(store, parent)?;
+        let lowerdirs = self.lower_dirs(store, parent, idmap.is_some())?;
         if lowerdirs.is_empty() {
             bail!("parent snapshot {parent} did not resolve to any lower directories");
         }
 
         if readonly && lowerdirs.len() == 1 {
-            return Ok(vec![bind_mount(&lowerdirs[0], true)]);
+            return Ok(vec![with_idmap(bind_mount(&lowerdirs[0], true), idmap)]);
         }
 
+        // An idmapped chain is measured as given: containerd rewrites it
+        // relative to the idmapped clone of `<root>/snapshots`, which is
+        // what the compaction estimate already assumes.
         mounts::ensure_lowerdir_budget(&lowerdirs)?;
-        Ok(vec![overlay_mount(
+        let mount = overlay_mount(
             &lowerdirs,
             (!readonly).then_some(fs_dir.as_path()),
             (!readonly).then_some(self.work_dir(key)).as_deref(),
-        )])
+        );
+        Ok(vec![with_idmap(mount, idmap)])
     }
 
     /// Resolve `parent`'s chain to lowerdir paths, as `<root>/l/<hash>` short
     /// symlinks (Docker overlay2's `l/` trick): the 65-char snapshot dir names
     /// would otherwise overflow the kernel's one-page mount-option limit at
     /// ~52 layers even after containerd's lowerdir compaction.
-    fn lower_dirs(&self, store: &SnapshotStore, parent: &str) -> Result<Vec<PathBuf>> {
+    ///
+    /// An idmapped chain (`canonical`) keeps the `snapshots/<name>/fs` paths
+    /// and so the ~52-layer ceiling: containerd idmaps a clone of the lowers'
+    /// common directory, and a relative link in a clone of `<root>/l` points
+    /// above the clone root, where nothing is.
+    fn lower_dirs(
+        &self,
+        store: &SnapshotStore,
+        parent: &str,
+        canonical: bool,
+    ) -> Result<Vec<PathBuf>> {
         store
             .parent_chain(parent)?
             .iter()
             .map(|snapshot| {
                 let path = self.fs_dir(&snapshot.key);
                 if path.is_dir() {
-                    ensure_short_link(&self.config.snapshotter.root, &snapshot.key)
+                    if canonical {
+                        Ok(path)
+                    } else {
+                        ensure_short_link(&self.config.snapshotter.root, &snapshot.key)
+                    }
                 } else {
                     bail!(
                         "snapshot {} is missing filesystem directory {}",
@@ -595,8 +643,9 @@ impl OverlayEngine {
         parent: Option<&str>,
         readonly: bool,
         store: &SnapshotStore,
+        idmap: Option<&IdMap>,
     ) -> Result<Vec<Mount>> {
-        match self.mounts_for(key, parent, readonly, store) {
+        match self.mounts_for(key, parent, readonly, store, idmap) {
             Ok(mounts) => Ok(mounts),
             Err(e) => {
                 let _ = store.remove(key);
@@ -606,14 +655,28 @@ impl OverlayEngine {
         }
     }
 
-    fn create_snapshot_dirs(&self, key: &str, readonly: bool) -> Result<()> {
+    /// Create the snapshot's `fs/` (and, writable, `work/`) directory. Under
+    /// an `idmap`, `fs/` (the overlay upper, or the bind-mounted root of a
+    /// parentless snapshot) is not idmapped, so it is handed to the
+    /// container's root; `work/` stays root's, as in containerd's overlay.
+    fn create_snapshot_dirs(&self, key: &str, readonly: bool, idmap: Option<&IdMap>) -> Result<()> {
         let snapshot_dir = self.snapshot_dir(key);
-        fs::create_dir_all(self.fs_dir(key)).with_context(|| {
+        let fs_dir = self.fs_dir(key);
+        fs::create_dir_all(&fs_dir).with_context(|| {
             format!(
                 "failed to create snapshot filesystem directory {}",
                 snapshot_dir.display()
             )
         })?;
+        if let Some(idmap) = idmap {
+            let (uid, gid) = idmap.root_pair();
+            if let Err(e) = std::os::unix::fs::lchown(&fs_dir, Some(uid), Some(gid)) {
+                let _ = fs::remove_dir_all(&snapshot_dir);
+                return Err(e).with_context(|| {
+                    format!("failed to chown {} to {uid}:{gid}", fs_dir.display())
+                });
+            }
+        }
         if !readonly {
             fs::create_dir_all(self.work_dir(key)).with_context(|| {
                 format!(
@@ -1354,5 +1417,148 @@ mod tests {
             engine.prepare(&store, "k3", &base, &labels).unwrap(),
             PrepareOutcome::AlreadyExists { .. }
         ));
+    }
+
+    /// A mapping the test may chown to: a shifted range as root, the test's
+    /// own IDs otherwise.
+    fn remap_labels() -> (HashMap<String, String>, (u32, u32)) {
+        let (uid, gid) = if nix::unistd::geteuid().is_root() {
+            (100000, 200000)
+        } else {
+            (
+                nix::unistd::geteuid().as_raw(),
+                nix::unistd::getegid().as_raw(),
+            )
+        };
+        let labels = HashMap::from([
+            (labels::UID_MAPPING.to_string(), format!("0:{uid}:65536")),
+            (labels::GID_MAPPING.to_string(), format!("0:{gid}:65536")),
+        ]);
+        (labels, (uid, gid))
+    }
+
+    fn remap_engine(root: &Path) -> (OverlayEngine, SnapshotStore) {
+        let (mut engine, store) = test_engine(root);
+        engine.config.snapshotter.remap_ids = true;
+        (engine, store)
+    }
+
+    fn has_idmap(mount: &Mount, (uid, gid): (u32, u32)) -> bool {
+        mount.options.contains(&format!("uidmap=0:{uid}:65536"))
+            && mount.options.contains(&format!("gidmap=0:{gid}:65536"))
+    }
+
+    fn owner(path: &Path) -> (u32, u32) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        (meta.uid(), meta.gid())
+    }
+
+    fn commit_base(engine: &OverlayEngine, store: &SnapshotStore, name: &str, parent: &str) {
+        let active = format!("{name}-active");
+        engine
+            .prepare(store, &active, parent, &HashMap::new())
+            .unwrap();
+        engine
+            .commit(store, name, &active, &HashMap::new())
+            .unwrap();
+    }
+
+    #[test]
+    fn remapped_prepare_idmaps_canonical_lowers_and_chowns_the_upper() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = remap_engine(dir.path());
+        let (labels, root) = remap_labels();
+        commit_base(&engine, &store, "base", "");
+        commit_base(&engine, &store, "mid", "base");
+
+        let mounts = expect_mounts(engine.prepare(&store, "ctr", "mid", &labels).unwrap());
+        assert_eq!(mounts[0].r#type, "overlay");
+        assert!(has_idmap(&mounts[0], root), "{:?}", mounts[0].options);
+        // Canonical lowers: containerd's clone of `<root>/l` would break the
+        // relative short links.
+        let lowers = format!(
+            "lowerdir={}:{}",
+            engine.fs_dir("mid").display(),
+            engine.fs_dir("base").display()
+        );
+        assert!(
+            mounts[0].options.contains(&lowers),
+            "{:?}",
+            mounts[0].options
+        );
+        assert_eq!(owner(&engine.fs_dir("ctr")), root);
+        // Mounts of the live snapshot read the mapping from its stored labels.
+        assert_eq!(engine.mounts(&store, "ctr").unwrap(), mounts);
+    }
+
+    #[test]
+    fn remapped_parentless_snapshots_and_views_bind_with_the_mapping() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = remap_engine(dir.path());
+        let (labels, root) = remap_labels();
+
+        let mounts = expect_mounts(engine.prepare(&store, "solo", "", &labels).unwrap());
+        assert_eq!(mounts[0].r#type, "bind");
+        assert!(has_idmap(&mounts[0], root));
+        assert_eq!(owner(&engine.fs_dir("solo")), root);
+
+        commit_base(&engine, &store, "base", "");
+        let mounts = engine.view(&store, "view", "base", &labels).unwrap();
+        assert_eq!(mounts[0].r#type, "bind");
+        assert_eq!(
+            mounts[0].source,
+            engine.fs_dir("base").display().to_string()
+        );
+        assert!(has_idmap(&mounts[0], root));
+
+        let daemon = dir.path().join("daemons").join("slug").join("mnt");
+        let idmap = engine.idmap(&labels).unwrap();
+        for readonly in [false, true] {
+            let mount = engine.mount_with_daemon("solo", &daemon, readonly, idmap.as_ref());
+            assert!(has_idmap(&mount, root), "{:?}", mount.options);
+        }
+    }
+
+    #[test]
+    fn mapping_labels_are_ignored_without_remap_ids() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        let (labels, root) = remap_labels();
+        commit_base(&engine, &store, "base", "");
+
+        let mounts = expect_mounts(engine.prepare(&store, "ctr", "base", &labels).unwrap());
+        assert!(!mounts[0].options.iter().any(|o| o.starts_with("uidmap=")));
+        let link = dir.path().join("l").join(paths::short_link_name("base"));
+        assert!(
+            mounts[0]
+                .options
+                .contains(&format!("lowerdir={}", link.display()))
+        );
+        let daemon = dir.path().join("daemons/slug/mnt");
+        assert!(engine.idmap(&labels).unwrap().is_none());
+        let mount = engine.mount_with_daemon("ctr", &daemon, false, None);
+        assert!(!has_idmap(&mount, root));
+    }
+
+    #[test]
+    fn remapped_prepare_refuses_malformed_mapping_and_leaves_nothing() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = remap_engine(dir.path());
+        let labels = HashMap::from([
+            (
+                labels::UID_MAPPING.to_string(),
+                "0:100000:65536,ro".to_string(),
+            ),
+            (
+                labels::GID_MAPPING.to_string(),
+                "0:100000:65536".to_string(),
+            ),
+        ]);
+        assert!(engine.prepare(&store, "ctr", "", &labels).is_err());
+        assert!(engine.view(&store, "view", "", &labels).is_err());
+        assert!(!store.exists("ctr").unwrap() && !store.exists("view").unwrap());
+        assert!(!engine.snapshot_dir("ctr").exists());
+        assert!(!engine.snapshot_dir("view").exists());
     }
 }

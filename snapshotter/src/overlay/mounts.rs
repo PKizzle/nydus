@@ -107,6 +107,15 @@ fn common_prefix_components(paths: &[PathBuf]) -> usize {
     shared.len()
 }
 
+/// Append `idmap`'s `uidmap=`/`gidmap=` options, by which containerd idmaps
+/// the mount (overlay: its lowers) for a user-namespaced container.
+pub(super) fn with_idmap(mut mount: Mount, idmap: Option<&super::IdMap>) -> Mount {
+    if let Some(idmap) = idmap {
+        mount.options.extend(idmap.mount_options());
+    }
+    mount
+}
+
 pub(super) fn bind_mount(source: &Path, readonly: bool) -> Mount {
     let mut options = vec!["rbind".to_string()];
     options.push(if readonly { "ro" } else { "rw" }.to_string());
