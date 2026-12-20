@@ -29,7 +29,10 @@ on:
       - 'snapshotter/src/retention.rs'
       - 'snapshotter/src/local_accel.rs'
       - 'snapshotter/src/auto_accel_sidecar.rs'
+      - 'snapshotter/src/overlay/**'
       - 'misc/fanotify/**'
+      - 'misc/snapshotter-e2e.sh'
+      - 'misc/performance/containerd_config.toml'
       - 'misc/erofs-folio/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -53,7 +56,7 @@ jobs:
   fanotify-vm:
     name: fanotify-vm (${{ matrix.kernel }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     # Per leg, so the two kernels never cancel each other.
     concurrency:
       group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}-${{ matrix.kernel }}
@@ -198,6 +201,50 @@ jobs:
         EOF
         cat "$RUNNER_TEMP/guest.sh"
         vng --run "$VMLINUZ" --user root --cpus 4 --memory 6G --rwdir "$RUNNER_TEMP" --exec "bash $RUNNER_TEMP/guest.sh"
+    # The production path through containerd: Prepare -> in-process fanotify daemon -> container
+    # reads, and the auto-accel lifecycle (misc/fanotify/containerd-e2e.sh), on the 7.3.y LTS
+    # kernel. The guest has neither docker nor network, so docker stages the registry storage and
+    # the registry binary on the runner; containerd and nerdctl match misc/prepare.sh.
+    - name: Build and stage the containerd end-to-end test
+      id: e2e-build
+      if: ${{ !cancelled() && startsWith(matrix.kernel, '7.3.') && matrix.erofs_folio == 'unaffected' }}
+      env:
+        CONTAINERD_VERSION: 2.3.3
+        NERDCTL_VERSION: 1.7.6
+      run: |
+        cargo build --release -p nydus-snapshotter --bin containerd-nydus
+        cargo build --release -p nydusify
+        E="$RUNNER_TEMP/e2e"; mkdir -p "$E/bin" "$E/registry"
+        cp target/release/containerd-nydus target/release/nydus-image target/release/nydusify "$E/bin/"
+        curl -fsSL --retry 5 --retry-all-errors \
+          "https://github.com/containerd/containerd/releases/download/v$CONTAINERD_VERSION/containerd-static-$CONTAINERD_VERSION-linux-amd64.tar.gz" \
+          | tar -xz -C "$E" bin/containerd bin/containerd-shim-runc-v2 bin/ctr
+        curl -fsSL --retry 5 --retry-all-errors \
+          "https://github.com/containerd/nerdctl/releases/download/v$NERDCTL_VERSION/nerdctl-$NERDCTL_VERSION-linux-amd64.tar.gz" \
+          | tar -xz -C "$E/bin" nerdctl
+        command -v runc
+        # Docker Hub times out on runners often enough to retry.
+        pull() { for i in 1 2 3 4 5; do docker pull -q "$1" && return; sleep $((i * 5)); done; return 1; }
+        pull registry:2
+        docker run -d --name e2e-registry -p 5077:5000 -v "$E/registry:/var/lib/registry" registry:2
+        docker cp e2e-registry:/bin/registry "$E/bin/registry"
+        timeout 60 sh -c 'until curl -sf http://localhost:5077/v2/; do sleep 1; done'
+        for img in alpine:3.20 busybox:1.36; do
+          pull "$img"; docker tag "$img" "localhost:5077/$img"; docker push -q "localhost:5077/$img"
+        done
+        docker rm -f e2e-registry
+    - name: Run the containerd end-to-end test in the VM
+      if: ${{ !cancelled() && steps.fetch.outcome == 'success' && steps.e2e-build.outcome == 'success' }}
+      run: |
+        E="$RUNNER_TEMP/e2e"
+        cat > "$E/guest.sh" <<EOF
+        modprobe erofs
+        cd '$GITHUB_WORKSPACE'
+        BIN_DIR='$E/bin' REGISTRY_DIR='$E/registry' IMG='$E/containerd.img' bash misc/fanotify/containerd-e2e.sh
+        EOF
+        vng --run "$VMLINUZ" --user root --cpus 4 --memory 6G --rwdir "$RUNNER_TEMP" --exec "bash $E/guest.sh" \
+          | tee "$E/vm.log"
+        grep -qx '==== CONTAINERD E2E: PASS ====' "$E/vm.log"
     # The sanitizer jobs have no >= 6.14 kernel, so the nydus-service tests that need one (the
     # NYDUS_FANOTIFY_TEST_DIR fixtures, the root-only EROFS mounts) print SKIP or return early
     # there; here they run as root under ASan, the way `make asan-ut-nextest` builds them. A glibc
