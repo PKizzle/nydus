@@ -678,10 +678,10 @@ its staged view (the view is rebuilt only when the image's bootstrap changes, re
 `stage/bootstrap.view-of`). A fresh start of an image whose stage dir is still there mounts the
 view staged before without building or checking it again only while `stage/bootstrap.view-of`
 matches the SHA-256 of the image's bootstrap and `stage/bootstrap.view-checked` holds the SHA-256
-of the staged view, the version of the running snapshotter and the host page size. That record is
-written only after `check_node_view` and the layout checks passed, so the view a mount uses was
-checked by this release, in this or an earlier process, padded to this page size, and its bytes
-are unchanged since; anything else builds the view again. `bootstrap.view-of` stays while a view
+of the staged view, the node view format (`NODE_VIEW_FORMAT`) and the host page size. That record
+is written only after `check_node_view` and the layout checks passed, so the view a mount uses was
+checked under this view format, by this or an earlier release, padded to this page size, and its
+bytes are unchanged since; anything else builds the view again. `bootstrap.view-of` stays while a view
 is rebuilt, so an interrupted rebuild never makes the stage look staged from another source. A
 staged padded copy of the bootstrap is likewise kept while it is still a copy of it, and padded to
 the current page size. Sharing therefore starts with a fresh mount: a fresh cache qualifies

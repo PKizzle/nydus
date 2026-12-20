@@ -160,6 +160,8 @@ pub const RAFSV6_ISHARE_XATTR_NAME: &str = "nydus.fingerprint.v2";
 /// content wherever every chunk's bytes are checked against its digest. `None` for an empty
 /// file, a chunk without a digest (all zero), or chunks that do not cover the file end to end:
 /// such a file is not identified by its chunks and must not share.
+///
+/// A change to what this computes or accepts must bump the snapshotter's `NODE_VIEW_FORMAT`.
 pub fn ishare_fingerprint(
     digester: digest::Algorithm,
     size: u64,

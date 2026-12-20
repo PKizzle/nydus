@@ -299,6 +299,8 @@ fn inode_at(rs: &RafsSuper, path: &Path) -> RafsResult<Arc<dyn RafsInodeExt>> {
 /// chunks ([`check_kernel_layout`]), computed from those chunks with
 /// [`ishare_fingerprint`]. None at all when a blob's digest algorithm differs from the
 /// image's: fills are validated with the blob's, which the fingerprint must name.
+///
+/// A change to what this computes or accepts must bump the snapshotter's `NODE_VIEW_FORMAT`.
 pub fn node_fingerprints(
     rs: &RafsSuper,
     bootstrap: &Path,
@@ -349,6 +351,8 @@ pub fn node_fingerprints(
 ///
 /// This is what makes a node view built by a subprocess trustworthy: what the subprocess wrote
 /// is compared with what this process derives from the view's own chunk table.
+///
+/// A change to what this computes or accepts must bump the snapshotter's `NODE_VIEW_FORMAT`.
 pub fn check_node_view(rs: &RafsSuper, bootstrap: &Path) -> RafsResult<usize> {
     let mismatch = |what: String| Err(RafsError::InvalidMetadata(what));
     let (_, want) = node_fingerprints(rs, bootstrap)?;

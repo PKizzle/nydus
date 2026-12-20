@@ -50,6 +50,8 @@ pub struct NodeView {
 /// Fails, leaving `target` in no defined state, for a v5, tarfs or encrypted source, for one the
 /// builder cannot lay out at 4 KiB blocks, or for a view whose device table is not what the
 /// kernel reads. The caller then serves the source as it is, without sharing.
+///
+/// A change to what this computes or accepts must bump the snapshotter's `NODE_VIEW_FORMAT`.
 pub fn build_node_view(source: &Path, target: &Path, config: Arc<ConfigV2>) -> Result<NodeView> {
     let (rs, _) = RafsSuper::load_from_file(source, config.clone(), false)
         .with_context(|| format!("failed to load bootstrap {}", source.display()))?;
