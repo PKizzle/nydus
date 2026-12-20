@@ -1117,6 +1117,8 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
         push_metric(&mut body, name, value);
     }
 
+    render_zstd_cursor_metrics(&mut body);
+
     body.push_str("# HELP nydusd_counts The counts of nydus daemon.\n");
     body.push_str("# TYPE nydusd_counts gauge\n");
     push_labeled_metric(
@@ -1319,6 +1321,26 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
         status: 200,
         content_type: "text/plain; version=0.0.4",
         body: body.into_bytes(),
+    }
+}
+
+/// Decoding of zstd contexts too large to decode at once, process-wide.
+fn render_zstd_cursor_metrics(body: &mut String) {
+    let (restarts, skipped) = nydus_utils::compress::zstd_frames::stream_cursor_counters();
+    for (name, help, value) in [
+        (
+            "nydus_snapshotter_zstd_cursor_restarts_total",
+            "Reads of a large zstd context that dropped the decoder to start again at the context start.",
+            restarts,
+        ),
+        (
+            "nydus_snapshotter_zstd_cursor_skipped_bytes_total",
+            "Decompressed bytes of large zstd contexts decoded only to reach a read's offset.",
+            skipped,
+        ),
+    ] {
+        body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
+        push_metric(body, name, value);
     }
 }
 
@@ -1851,6 +1873,21 @@ fn system_time_secs(t: SystemTime) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zstd_cursor_counters_are_exported() {
+        let mut body = String::new();
+        render_zstd_cursor_metrics(&mut body);
+        for name in [
+            "nydus_snapshotter_zstd_cursor_restarts_total",
+            "nydus_snapshotter_zstd_cursor_skipped_bytes_total",
+        ] {
+            assert!(
+                body.contains(&format!("# TYPE {name} counter\n{name} ")),
+                "{name}"
+            );
+        }
+    }
     use crate::config::SnapshotterConfig;
     use crate::store::SnapshotKind;
     use std::collections::HashMap;
