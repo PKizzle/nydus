@@ -15,6 +15,9 @@
 #                         must fail with ENOSPC, not EIO. Unit tests pin the errno's whole
 #                         journey up our own call stack; only a real disk can show whether
 #                         the kernel delivers it to read(2) through FAN_DENY_ERRNO.
+#   C14 unmark          — a fully cached blob loses its mark; later reads bypass the daemon.
+#   C15 event shape     — a read over 8 contiguous chunks is correct; its events are reported.
+#   C16 sub-folio       — one uncached block inside a large folio fails closed, then heals.
 #
 # C11 and C12 are adapted from upstream v3's tests/integration/fanotify_test.go (caseFailClosed,
 # caseStraceGroundTruth); see docs/upstream-v3-evaluation.md.
@@ -63,7 +66,7 @@ mkdir -p "$ROOT"/{src,out,backend,mnt}
 step "build source rootfs"
 # Large enough that reads span many blocks, and distinctive enough that a zero-filled
 # result is unmistakable.
-perl -e 'print "PRECONTENT_CASE_MARKER_0123456789" x 8192' > "$ROOT/src/hello.txt"   # ~256 KiB
+yes PRECONTENT_CASE_MARKER_0123456789 | tr -d '\n' | head -c $((33 * 8192)) > "$ROOT/src/hello.txt"   # ~256 KiB
 SRC_HELLO=$(sha256sum "$ROOT/src/hello.txt" | awk '{print $1}')
 note "src hello sha256=$SRC_HELLO"
 
@@ -314,7 +317,7 @@ else
       # actually full yet.
       sudo dd if=/dev/zero of="$LOOP_MNT/balloon" bs=1M conv=fsync status=none 2>/dev/null
       sudo dd if=/dev/zero of="$LOOP_MNT/balloon.tail" bs=4096 conv=fsync status=none 2>/dev/null
-      avail=$(df --output=avail -k "$LOOP_MNT" | tail -1 | tr -d ' ')
+      avail=$(df -Pk "$LOOP_MNT" | awk 'NR == 2 { print $4 }')
       note "cache fs free after balloon: ${avail} KiB"
       [ "${avail:-1}" -le 8 ] || note "WARNING: ${avail} KiB still free — the cache write may not fail at all"
 
@@ -362,11 +365,11 @@ else
       # --- (3) what the reader saw: reported, because it is not ours to control --------
       case "$errmsg" in
         "No space left on device")
-          note "reader saw ENOSPC — EROFS now propagates the fanotify errno on this kernel" ;;
+          note "reader saw ENOSPC on $(uname -r) — EROFS now propagates the fanotify errno" ;;
         "Input/output error")
-          note "reader saw EIO — expected: EROFS flattens the denial errno of its backing file" ;;
+          note "reader saw EIO on $(uname -r) — expected: EROFS flattens the denial errno of its backing file" ;;
         *)
-          note "reader saw an unexpected error: ${errmsg:-<none>}" ;;
+          note "reader saw an unexpected error on $(uname -r): ${errmsg:-<none>}" ;;
       esac
 
       # Whatever the errno, no unfetched byte may ever be observable.
@@ -490,6 +493,109 @@ else
     fi
   fi
 fi
+
+# ===========================================================================
+# C15 — event shape of a read over physically contiguous chunks
+# ===========================================================================
+# Kernels from 7.4 read file-backed EROFS through iomap, which splits a read at mapping
+# boundaries. A file of 8 chunks laid out back to back in one blob is read once; its content is
+# asserted, and the pre-content events the daemon saw (from its trace log) are printed next to
+# the chunk count, so kernels can be compared. The count is not asserted: it depends on the
+# kernel's folio and readahead sizes.
+step "C15: event shape of a contiguous multi-chunk read"
+teardown
+C15="$ROOT/c15"
+rm -rf "$C15"; mkdir -p "$C15"/{src,out,backend,stage}
+head -c $((8 * 65536)) /dev/urandom > "$C15/src/multi.bin"
+"$NI" create --fs-version 6 --compressor none --block-size 4096 --chunk-size 0x10000 \
+  -B "$C15/out/bootstrap" -D "$C15/out" "$C15/src" >/dev/null || { case_fail "C15: nydus-image create"; }
+B15=$(ls "$C15/out" | grep -v '^bootstrap' | head -1)
+cp "$C15/out/$B15" "$C15/backend/"; cp "$C15/out/bootstrap" "$C15/stage/"
+write_config "$C15/stage" "\"backend_type\": \"localfs\", \"backend_config\": { \"dir\": \"$C15/backend\" }"
+sudo "$ND" singleton --config "$ROOT/config.json" \
+  --fanotify "$C15/stage" --fanotify-mountpoint "$ROOT/mnt" --fanotify-threads 2 \
+  --log-level trace > "$ROOT/nydusd-c15.log" 2>&1 &
+sleep 4
+if ! mount | grep -qi "on $ROOT/mnt .*erofs"; then
+  tail -20 "$ROOT/nydusd-c15.log"; case_fail "C15: EROFS not mounted"
+else
+  C15_MNT=$(timeout 60 sha256sum "$ROOT/mnt/multi.bin" | awk '{print $1}')
+  [ "$C15_MNT" = "$(sha256sum "$C15/src/multi.bin" | awk '{print $1}')" ] \
+    && case_pass "C15: content of 8 contiguous chunks matches" \
+    || case_fail "C15: content mismatch"
+  teardown
+  ranges=$(sed -n "s/.*fanotify: pre-access blob=$B15 offset=\([0-9]*\) count=\([0-9]*\).*/\1+\2/p" "$ROOT/nydusd-c15.log")
+  note "pre-content events on $(uname -r): $(echo "$ranges" | grep -c +) for 8 chunks of 64 KiB ($(echo $ranges))"
+fi
+
+# ===========================================================================
+# C16 — one uncached block inside a large folio fails closed
+# ===========================================================================
+# With 4K blocks on 64K pages one page-cache folio covers 16 blocks, which EROFS may fetch from
+# different places in the blob. c-target.bin is 16 blocks; all but block 7 are deduplicated
+# into a-prewarm.bin, whose read caches them, and block 7 alone sits after 2 MiB of filler, far
+# from anything read before. With the backend down a read of the target must fail (read(2) and
+# mmap), never return the block as zeros; with the backend back the same read must succeed.
+step "C16: one uncached block inside a folio fails closed"
+teardown
+C16="$ROOT/c16"
+rm -rf "$C16"; mkdir -p "$C16"/{src,out,backend,stage,blk}
+for i in $(seq 0 15); do head -c 4096 /dev/urandom > "$C16/blk/$i"; done
+(cd "$C16/blk" && cat 0 1 2 3 4 5 6 8 9 10 11 12 13 14 15) > "$C16/src/a-prewarm.bin"
+head -c $((2 * 1024 * 1024)) /dev/urandom > "$C16/src/b-filler.bin"
+(cd "$C16/blk" && cat $(seq 0 15)) > "$C16/src/c-target.bin"
+"$NI" create --fs-version 6 --compressor none --block-size 4096 --chunk-size 0x1000 \
+  -B "$C16/out/bootstrap" -D "$C16/out" "$C16/src" >/dev/null || case_fail "C16: nydus-image create"
+B16=$(ls "$C16/out" | grep -v '^bootstrap' | head -1)
+# 15 shared blocks, the filler and block 7: a larger blob means the dedup did not happen.
+[ "$(stat -c%s "$C16/out/$B16")" -le $((16 * 4096 + 2 * 1024 * 1024 + 4096)) ] \
+  || case_fail "C16: target blocks were not deduplicated ($(stat -c%s "$C16/out/$B16") bytes)"
+cp "$C16/out/$B16" "$C16/backend/"; cp "$C16/out/bootstrap" "$C16/stage/"
+write_config "$C16/stage" "\"backend_type\": \"localfs\", \"backend_config\": { \"dir\": \"$C16/backend\" }"
+sudo "$ND" singleton --config "$ROOT/config.json" \
+  --fanotify "$C16/stage" --fanotify-mountpoint "$ROOT/mnt" --fanotify-threads 2 \
+  --log-level info > "$ROOT/nydusd-c16.log" 2>&1 &
+sleep 4
+TARGET_SUM=$(sha256sum "$C16/src/c-target.bin" | awk '{print $1}')
+if ! mount | grep -qi "on $ROOT/mnt .*erofs"; then
+  tail -20 "$ROOT/nydusd-c16.log"; case_fail "C16: EROFS not mounted"
+else
+  cat "$ROOT/mnt/a-prewarm.bin" > /dev/null || case_fail "C16: prewarm read failed"
+  # Backend down: the blob file is emptied in place, so an open descriptor sees it too.
+  : > "$C16/backend/$B16"
+  timeout 30 dd if="$ROOT/mnt/c-target.bin" of="$C16/read.out" bs=65536 count=1 2>"$C16/read.err"
+  rc=$?
+  if [ "$rc" = 124 ]; then
+    case_fail "C16: read HUNG with block 7 uncached and the backend down"
+  elif [ "$rc" = 0 ]; then
+    if [ -z "$(dd if="$C16/read.out" bs=4096 skip=7 count=1 2>/dev/null | LC_ALL=C tr -d '\0')" ]; then
+      case_fail "C16: read returned ZEROS for the uncached block"
+    else
+      case_fail "C16: read SUCCEEDED — block 7 was cached before the backend went down; case inconclusive"
+    fi
+  else
+    case_pass "C16: read(2) failed closed (exit $rc): $(grep -m1 'dd:' "$C16/read.err")"
+  fi
+  if [ -n "${MMAP_CAT:-}" ]; then
+    timeout 30 "$MMAP_CAT" "$ROOT/mnt/c-target.bin" > "$C16/mmap.out" 2>/dev/null
+    rc=$?
+    [ "$rc" != 0 ] && [ "$rc" != 124 ] \
+      && case_pass "C16: mmap read failed closed (exit $rc)" \
+      || case_fail "C16: mmap read exit $rc with the backend down"
+  else
+    note "mmap read not run (MMAP_CAT unset)"
+  fi
+  cat "$C16/out/$B16" > "$C16/backend/$B16"
+  [ "$(timeout 30 sha256sum "$ROOT/mnt/c-target.bin" | awk '{print $1}')" = "$TARGET_SUM" ] \
+    && case_pass "C16: read(2) correct with the backend back" \
+    || case_fail "C16: read(2) wrong or failing with the backend back"
+  if [ -n "${MMAP_CAT:-}" ]; then
+    [ "$(timeout 30 "$MMAP_CAT" "$ROOT/mnt/c-target.bin" | sha256sum | awk '{print $1}')" = "$TARGET_SUM" ] \
+      && case_pass "C16: mmap read correct with the backend back" \
+      || case_fail "C16: mmap read wrong or failing with the backend back"
+  fi
+fi
+teardown
 
 # ===========================================================================
 step "SUMMARY"
