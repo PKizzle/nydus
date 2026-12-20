@@ -764,14 +764,12 @@ impl NydusSnapshotter {
             return Ok(None);
         }
         // Held until the daemon is up or failed, so the sidecar sweep sees it starting.
-        let slug = crate::auto_accel_sidecar::slug_for_digest(&info.manifest_digest);
-        let _hold = self.supervisor.hold_accel_work_dir(&slug);
-        let in_use = async || {
-            self.supervisor
-                .live_accel_slugs(false)
-                .await
-                .is_none_or(|live| live.contains(&slug))
+        let Some(slug) = crate::auto_accel_sidecar::slug_for_digest(&info.manifest_digest) else {
+            debug!(image_ref, manifest = %info.manifest_digest, "auto-accel needs a sha256 manifest digest; falling back to overlay");
+            return Ok(None);
         };
+        let hold = self.supervisor.hold_accel_work_dir(&slug);
+        let in_use = async || self.supervisor.accel_work_dir_used_by_others(&hold).await;
         let staged = match discovery.resolve(&info.manifest_digest, in_use).await {
             Ok(Some(s)) => s,
             Ok(None) => {
