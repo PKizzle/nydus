@@ -68,6 +68,11 @@ log_level = "info"
 
 [snapshotter.cache]
 work_dir = "$STATE/io.containerd.snapshotter.v1.nydus/cache"
+# The slow pass runs the sidecar sweep and pin; snapshotter-e2e.sh waits for both.
+gc_period = "5s"
+
+[snapshotter.recon]
+period = "5s"
 
 [snapshotter.sysctl]
 enable = true
@@ -88,14 +93,21 @@ work_dir = "$STATE/nydus-auto-zran"
 # No peer mirror here: convert at once.
 peer_sidecar_wait = "0s"
 
-[snapshotter.containerd]
-namespace = "default"
-
 [backends.registry]
 plain_http = true
 skip_verify = true
 EOF
-RUST_BACKTRACE=1 containerd-nydus --config /etc/nydus/config.toml > "$LOGS/snapshotter.log" 2>&1 &
+# fanotify is selected only when a systemd fd store would keep its group across a crash. The
+# guest has no systemd: FDSTORE tells the probe a store exists, and a socket that drains the
+# notifications stands in for it (nothing restarts the snapshotter here).
+python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(sys.argv[1])
+while True: socket.recv_fds(s, 4096, 1024)
+' /run/containerd-nydus/notify.sock > "$LOGS/notify.log" 2>&1 & pids+=($!)
+timeout 10 sh -c 'until [ -S /run/containerd-nydus/notify.sock ]; do sleep 0.2; done'
+NOTIFY_SOCKET=/run/containerd-nydus/notify.sock FDSTORE=512 RUST_BACKTRACE=1 \
+  containerd-nydus --config /etc/nydus/config.toml > "$LOGS/snapshotter.log" 2>&1 &
 pids+=($!); export SNAPSHOTTER_PID=$!
 timeout 60 sh -c 'until [ -S /run/containerd-nydus/containerd-nydus-grpc.sock ]; do sleep 1; done'
 
@@ -103,4 +115,5 @@ install -m 644 "$HERE/performance/containerd_config.toml" /etc/containerd/config
 containerd --config /etc/containerd/config.toml > "$LOGS/containerd.log" 2>&1 & pids+=($!)
 timeout 60 sh -c 'until ctr version >/dev/null 2>&1; do sleep 1; done'
 
-FS_DRIVER=fanotify FIXTURES_STAGED=1 bash "$HERE/snapshotter-e2e.sh"
+# k8s.io, the CRI namespace: containerd's CRI plugin handles its image events, as on a node.
+CONTAINERD_NAMESPACE=k8s.io FS_DRIVER=fanotify FIXTURES_STAGED=1 bash "$HERE/snapshotter-e2e.sh"

@@ -204,12 +204,13 @@ jobs:
     # The production path through containerd: Prepare -> in-process fanotify daemon -> container
     # reads, and the auto-accel lifecycle (misc/fanotify/containerd-e2e.sh), on the 7.3.y LTS
     # kernel. The guest has neither docker nor network, so docker stages the registry storage and
-    # the registry binary on the runner; containerd and nerdctl match misc/prepare.sh.
+    # the registry binary on the runner. containerd is the fleet's 2.3.x release; nerdctl matches
+    # misc/prepare.sh.
     - name: Build and stage the containerd end-to-end test
       id: e2e-build
       if: ${{ !cancelled() && startsWith(matrix.kernel, '7.3.') && matrix.erofs_folio == 'unaffected' }}
       env:
-        CONTAINERD_VERSION: 2.3.3
+        CONTAINERD_VERSION: 2.3.8
         NERDCTL_VERSION: 1.7.6
       run: |
         cargo build --release -p nydus-snapshotter --bin containerd-nydus

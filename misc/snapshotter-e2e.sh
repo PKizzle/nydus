@@ -18,7 +18,8 @@
 #      every file under /bin /lib /sbin /usr reads the same bytes as the OCI image
 #   5. AUTO_ACCEL_FIXTURE set: a plain OCI image is converted node-locally;
 #      the next container runs on the auto-accel daemon mount and reads the
-#      same bytes as the first one, which ran on the overlay of its layers
+#      same bytes as the first one, which ran on the overlay of its layers;
+#      the reconciler pins the sidecar record and containerd survives it
 #   6. teardown: image removal leaves no active snapshots, service stays up
 #
 # Spegel/P2P is cluster-only.
@@ -42,8 +43,10 @@ esac
 # runtime's bind mounts).
 readonly CHECKSUMS='find /bin /lib /sbin /usr -type f | sort | xargs sha256sum'
 
-CTR="ctr --address /run/containerd/containerd.sock"
-NERDCTL="nerdctl --snapshotter nydus --insecure-registry"
+# The snapshotter's auto-accel works in [snapshotter.containerd] namespace.
+readonly NAMESPACE=${CONTAINERD_NAMESPACE:-default}
+CTR="ctr --address /run/containerd/containerd.sock --namespace $NAMESPACE"
+NERDCTL="nerdctl --namespace $NAMESPACE --snapshotter nydus --insecure-registry"
 
 cleanup() {
     $NERDCTL rmi -f "$FIXTURE" "$FIXTURE_NYDUS" ${AUTO_ACCEL_FIXTURE:+"$AUTO_ACCEL_FIXTURE"} >/dev/null 2>&1 || true
@@ -145,6 +148,22 @@ if [ -n "${AUTO_ACCEL_FIXTURE:-}" ]; then
     $NERDCTL rm -f "$first" "$second"
     # The sidecar outlives its containers.
     $CTR content ls | grep -Eq "$sidecar"
+    # The reconciler's sidecar sweep pins a sidecar Image record that lacks
+    # CRI's pin label through containerd's Images.Update (the config sets
+    # short recon periods). New records are written pinned, so the label is
+    # dropped first, as on a record an older release wrote. An update
+    # containerd cannot decode can crash it, so containerd must still be the
+    # same process and answer after the pin and one more pass.
+    record=$($CTR images ls -q | grep '^nydus.auto-accel.local/sidecar:' | head -1)
+    test -n "$record"
+    $CTR images label "$record" io.cri-containerd.pinned=
+    ! $CTR images ls | grep -F "$record" | grep -q 'io.cri-containerd.pinned='
+    containerd_pid=$(pidof containerd)
+    test -n "$containerd_pid"
+    timeout 120 sh -c "until $CTR images ls | grep -F '$record' | grep -q 'io.cri-containerd.pinned=pinned'; do sleep 2; done"
+    sleep "${RECON_PASS_SECONDS:-15}"
+    test "$(pidof containerd)" = "$containerd_pid"
+    timeout 10 $CTR version
 fi
 
 # --- 6. teardown leaves no residue ------------------------------------------
