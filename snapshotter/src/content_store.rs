@@ -113,10 +113,9 @@ impl ContentStoreClient {
     /// Resolve a digest to its on-disk path in the content store. Used by the
     /// fanotify backend dir to symlink to already-committed gzip-layer blobs
     /// without re-copying them. The well-known layout is stable across
-    /// containerd 1.x and 2.x.
-    pub fn blob_path(&self, digest: &str) -> PathBuf {
-        let hex = strip_sha256_prefix(digest);
-        self.content_root.join("blobs").join("sha256").join(hex)
+    /// containerd 1.x and 2.x. Refuses any digest that is not canonical.
+    pub fn blob_path(&self, digest: &str) -> Result<PathBuf> {
+        content_blob_path(&self.content_root, digest)
     }
 
     /// Probe whether a digest exists in the content store. Returns `None` for
@@ -995,8 +994,11 @@ fn sha256_of_file(path: &Path) -> io::Result<(String, u64)> {
     Ok((hex_encode(&hasher.finalize()), size))
 }
 
-fn strip_sha256_prefix(digest: &str) -> &str {
-    digest.strip_prefix("sha256:").unwrap_or(digest)
+/// On-disk path of `digest` under the content store rooted at `content_root`. Only
+/// `sha256:<64 lowercase hex>` may become a path: anything else could leave `blobs/sha256`.
+pub fn content_blob_path(content_root: &Path, digest: &str) -> Result<PathBuf> {
+    let hex = &crate::source::trust::validate_digest(digest)?["sha256:".len()..];
+    Ok(content_root.join("blobs").join("sha256").join(hex))
 }
 
 #[cfg(test)]
@@ -1005,7 +1007,7 @@ mod tests {
     use crate::containerd_grpc::ChannelError;
 
     #[test]
-    fn blob_path_strips_sha256_prefix() {
+    fn blob_path_accepts_only_canonical_digests() {
         let cfg = ContainerdConfig {
             content_root: Some(PathBuf::from(
                 "/var/lib/containerd/io.containerd.content.v1.content",
@@ -1013,18 +1015,22 @@ mod tests {
             ..Default::default()
         };
         let client = ContentStoreClient::new(&cfg).unwrap();
+        let hex = "ab".repeat(32);
         assert_eq!(
-            client.blob_path("sha256:abc123"),
-            PathBuf::from(
-                "/var/lib/containerd/io.containerd.content.v1.content/blobs/sha256/abc123"
-            )
+            client.blob_path(&format!("sha256:{hex}")).unwrap(),
+            PathBuf::from(format!(
+                "/var/lib/containerd/io.containerd.content.v1.content/blobs/sha256/{hex}"
+            ))
         );
-        assert_eq!(
-            client.blob_path("abc123"),
-            PathBuf::from(
-                "/var/lib/containerd/io.containerd.content.v1.content/blobs/sha256/abc123"
-            )
-        );
+        for bad in [
+            hex.clone(),
+            format!("sha256:{}", hex.to_uppercase()),
+            "sha256:../../x".to_string(),
+            "/etc/passwd".to_string(),
+            format!("sha256:/{}", &hex[1..]),
+        ] {
+            assert!(client.blob_path(&bad).is_err(), "{bad}");
+        }
     }
 
     /// NotFound stays recognisable under the context `read_bytes` and

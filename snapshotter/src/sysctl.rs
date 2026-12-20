@@ -299,7 +299,7 @@ impl SystemController {
 
     /// Trigger cache GC using the controller's configured policy.
     pub async fn cache_gc(&self) -> Result<CacheGcReport> {
-        let protected = self.supervisor.protected_cache_slugs().await;
+        let protected = self.supervisor.protected_cache_slugs().await?;
         let report = self.cache.garbage_collect(&self.cache_policy, &protected)?;
         self.metrics
             .record_cache_gc(&report, self.cache_policy.dry_run);
@@ -310,7 +310,7 @@ impl SystemController {
     /// policy of `POST /api/v1/cache/gc`) without mutating the configured
     /// policy.
     pub async fn cache_gc_with_policy(&self, policy: &CacheGcPolicy) -> Result<CacheGcReport> {
-        let protected = self.supervisor.protected_cache_slugs().await;
+        let protected = self.supervisor.protected_cache_slugs().await?;
         let report = self.cache.garbage_collect(policy, &protected)?;
         self.metrics.record_cache_gc(&report, policy.dry_run);
         Ok(report)
@@ -435,14 +435,7 @@ pub async fn serve_unix(path: PathBuf, controller: SystemController) -> Result<(
         std::fs::remove_file(&path)
             .with_context(|| format!("failed to remove stale sysctl socket {}", path.display()))?;
     }
-    let listener = UnixListener::bind(&path)
-        .await
-        .with_context(|| format!("failed to bind sysctl socket {}", path.display()))?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to chmod sysctl socket {} to 0600", path.display()))?;
-    }
+    let listener = bind_owner_only(&path).await?;
     info!(path = %path.display(), "starting nydus system-controller API");
 
     // Serve over cyper-axum (hyper-on-compio) like the gRPC server, instead of a raw
@@ -453,6 +446,19 @@ pub async fn serve_unix(path: PathBuf, controller: SystemController) -> Result<(
         .with_state(controller);
     cyper_axum::serve(listener, app.into_make_service()).await?;
     Ok(())
+}
+
+/// Bind a Unix socket at `path` and chmod it to `0600` before anything is served on it, so the
+/// umask never decides who may connect. Neither the sysctl API nor the containerd gRPC service
+/// authenticates its callers; containerd and the probes connect as root.
+pub(crate) async fn bind_owner_only(path: &Path) -> Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let listener = UnixListener::bind(path)
+        .await
+        .with_context(|| format!("failed to bind socket {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to chmod socket {} to 0600", path.display()))?;
+    Ok(listener)
 }
 
 /// Bridge an axum request to the `route_request` dispatcher.
@@ -975,6 +981,24 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
         controller.supervisor.parked_fd_count(),
     );
 
+    // As of the records read for `daemons` above. Non-zero holds back cache GC, the stale daemon
+    // dir sweep and the sidecar sweep until the record is fixed or removed.
+    let (unreadable, undecodable) = controller.supervisor.bad_record_counts();
+    body.push_str("# HELP nydus_snapshotter_daemon_records_unreadable Daemon records the last read could not read.\n");
+    body.push_str("# TYPE nydus_snapshotter_daemon_records_unreadable gauge\n");
+    push_metric(
+        &mut body,
+        "nydus_snapshotter_daemon_records_unreadable",
+        unreadable,
+    );
+    body.push_str("# HELP nydus_snapshotter_daemon_records_undecodable Daemon records the last read could not decode.\n");
+    body.push_str("# TYPE nydus_snapshotter_daemon_records_undecodable gauge\n");
+    push_metric(
+        &mut body,
+        "nydus_snapshotter_daemon_records_undecodable",
+        undecodable,
+    );
+
     if let Some(health) = controller.supervisor.last_mount_health() {
         body.push_str(
             "# HELP nydus_snapshotter_dead_mounts Live daemon mounts that failed the last health probe.\n",
@@ -1262,21 +1286,28 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
     );
 
     // "In use" means backing a live daemon (instance or live record), not
-    // merely present on disk — the same protection set cache GC honors.
-    let protected = controller.supervisor.protected_cache_slugs().await;
-    let blobs_in_use = cache
-        .entries
-        .iter()
-        .filter(|entry| {
-            entry.kind == crate::cache::CacheArtifactKind::BlobData
-                && entry
-                    .relative_path
-                    .components()
-                    .next()
-                    .and_then(|c| c.as_os_str().to_str())
-                    .is_some_and(|slug| protected.contains(slug))
-        })
-        .count() as u64;
+    // merely present on disk — the same protection set cache GC honors. Without
+    // it (a record cannot be read) the gauge is left out of that scrape.
+    let blobs_in_use = controller
+        .supervisor
+        .protected_cache_slugs()
+        .await
+        .ok()
+        .map(|protected| {
+            cache
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.kind == crate::cache::CacheArtifactKind::BlobData
+                        && entry
+                            .relative_path
+                            .components()
+                            .next()
+                            .and_then(|c| c.as_os_str().to_str())
+                            .is_some_and(|slug| protected.contains(slug))
+                })
+                .count() as u64
+        });
     body.push_str(
         &controller
             .snapshotter_metrics
@@ -2252,6 +2283,31 @@ mod tests {
         assert_eq!(response.status, 404);
         let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         assert!(body["error"].as_str().unwrap().contains("unknown endpoint"));
+    }
+
+    /// A record that does not decode leaves the in-use blobs unknown: the gauge is left out
+    /// rather than shown as 0, and the undecodable record is counted.
+    #[compio::test]
+    async fn metrics_omit_blobs_in_use_while_a_record_is_undecodable() {
+        let dir = tempdir().unwrap();
+        let controller = test_controller(dir.path().to_path_buf());
+        let records = dir.path().join("daemons/records");
+        std::fs::create_dir_all(&records).unwrap();
+        let get = || HttpRequest {
+            method: "GET".to_string(),
+            path: "/metrics".to_string(),
+            body: Vec::new(),
+        };
+        let body = String::from_utf8(route_request(&controller, get()).await.body).unwrap();
+        assert!(body.contains("snapshotter_cache_blobs_in_use 0"), "{body}");
+
+        std::fs::write(records.join("bad.json"), b"{ not a record").unwrap();
+        let body = String::from_utf8(route_request(&controller, get()).await.body).unwrap();
+        assert!(!body.contains("snapshotter_cache_blobs_in_use"), "{body}");
+        assert!(
+            body.contains("nydus_snapshotter_daemon_records_undecodable 1"),
+            "{body}"
+        );
     }
 
     #[compio::test]

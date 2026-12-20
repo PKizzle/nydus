@@ -27,8 +27,7 @@ use anyhow::{Context, Result, anyhow};
 use tracing::{debug, info, warn};
 
 use crate::auto_accel_oci::{
-    AUTO_ACCEL_BOOTSTRAP_MEDIATYPE, AUTO_ACCEL_CONFIG_MEDIATYPE,
-    AUTO_ACCEL_LAYER_DIGEST_ANNOTATION, AUTO_ACCEL_PREFETCH_MEDIATYPE,
+    AUTO_ACCEL_BOOTSTRAP_MEDIATYPE, AUTO_ACCEL_CONFIG_MEDIATYPE, AUTO_ACCEL_PREFETCH_MEDIATYPE,
     AUTO_ACCEL_SUBJECT_ANNOTATION, OCI_MANIFEST_MEDIATYPE, OciImageManifest,
 };
 // `AUTO_ACCEL_INDEX_MEDIATYPE` is the producer's per-layer media type, used
@@ -41,10 +40,26 @@ use crate::content_store::{CRI_PINNED_LABEL, CRI_PINNED_VALUE, ContentInfo, Cont
 use crate::peer_mirror::{
     FetchResult, MAX_MANIFEST_BYTES, PeerMirror, PullOutcome, build_peer_mirror,
 };
+use crate::source::trust::validate_digest;
 
 const LABEL_ROLE: &str = "containerd.io/snapshot/nydus.auto-accel.role";
 const LABEL_SUBJECT: &str = "containerd.io/gc.ref.content.subject";
 const LABEL_DISTRIBUTION_SOURCE: &str = "containerd.io/distribution.source.nydus.auto-accel.local";
+const LABEL_LAYER_DIGEST: &str = "containerd.io/snapshot/nydus.auto-accel.layer-digest";
+/// GC edge from an index blob to the original layer it reads, so the sidecar keeps its layers
+/// even when the subject manifest carries no layer edges (CRI's `discard_unpacked_layers`).
+/// containerd ignores an edge to content it does not have.
+const LABEL_LAYER_GC_REF: &str = "containerd.io/gc.ref.content.layer";
+
+/// Add the layer labels of an index blob that accelerates `layer_digest`: the plain
+/// `layer-digest` label and, for a canonical digest, the GC edge to the layer.
+pub(crate) fn insert_layer_labels(labels: &mut HashMap<String, String>, layer_digest: &str) {
+    labels.insert(LABEL_LAYER_DIGEST.to_string(), layer_digest.to_string());
+    if crate::source::trust::is_canonical_digest(layer_digest) {
+        labels.insert(LABEL_LAYER_GC_REF.to_string(), layer_digest.to_string());
+    }
+}
+
 /// Set only by this node's auto-zran worker on a bootstrap `local_accel` built here; a peer pull
 /// writes its own labels (`labels_for_role`) and never this one. Provenance only: nothing
 /// served depends on it, page cache sharing fingerprints come from the node view.
@@ -70,7 +85,8 @@ pub struct StagedSidecar {
     /// optional prefetch blob.
     pub backend_dir: PathBuf,
     /// Root of the per-image scratch (parent of `bootstrap` and
-    /// `backend_dir`). Removed by the supervisor on instance teardown.
+    /// `backend_dir`). Removed by the reconciler's sidecar sweep once the
+    /// sidecar record is gone and no live or starting mount uses it.
     pub work_dir: PathBuf,
 }
 
@@ -266,6 +282,14 @@ impl SidecarLocator {
             );
             return Ok((None, pulled));
         }
+        if let Err(e) = validate_manifest_digests(&manifest) {
+            warn!(
+                subject = manifest_digest,
+                error = %e,
+                "auto-accel sidecar config holds a non-canonical digest; ignoring"
+            );
+            return Ok((None, pulled));
+        }
         info!(
             subject = manifest_digest,
             bootstrap = %manifest.bootstrap.digest,
@@ -289,6 +313,8 @@ impl SidecarLocator {
         manifest_digest: &str,
         manifest: &AutoAccelManifest,
     ) -> Result<StagedSidecar> {
+        validate_digest(manifest_digest)?;
+        validate_manifest_digests(manifest)?;
         let stage_lock = {
             let mut locks = self.stage_locks.lock().await;
             locks
@@ -298,7 +324,9 @@ impl SidecarLocator {
         };
         let _guard = stage_lock.lock().await;
 
-        let work_dir = self.stage_root.join(slug_for_digest(manifest_digest));
+        let slug = slug_for_digest(manifest_digest)
+            .ok_or_else(|| anyhow!("manifest digest {manifest_digest:?} is no sha256 digest"))?;
+        let work_dir = self.stage_root.join(slug);
         let backend_dir = work_dir.join("backend");
         let stage_dir = work_dir.join("stage");
         std::fs::create_dir_all(&backend_dir)
@@ -310,7 +338,7 @@ impl SidecarLocator {
         //    into backend_dir/<bare-hex>. nydus's localfs backend keys blobs
         //    by their bare blob_id (no algorithm prefix).
         for layer in &manifest.zran_indexes {
-            let layer_path = self.content_store.blob_path(&layer.layer_digest);
+            let layer_path = self.content_store.blob_path(&layer.layer_digest)?;
             if !layer_path.is_file() {
                 return Err(anyhow!(
                     "gzip layer {} missing from content store",
@@ -321,7 +349,7 @@ impl SidecarLocator {
             symlink_force(&layer_path, &link)?;
 
             // 2. Symlink each zran index blob the same way.
-            let index_path = self.content_store.blob_path(&layer.digest);
+            let index_path = self.content_store.blob_path(&layer.digest)?;
             ensure_present(&index_path, "zran index")?;
             let index_link = backend_dir.join(strip_sha256(&layer.digest));
             symlink_force(&index_path, &index_link)?;
@@ -329,7 +357,7 @@ impl SidecarLocator {
 
         // 3. Symlink the optional prefetch blob.
         if let Some(prefetch) = &manifest.prefetch_blob {
-            let path = self.content_store.blob_path(&prefetch.digest);
+            let path = self.content_store.blob_path(&prefetch.digest)?;
             ensure_present(&path, "prefetch blob")?;
             let link = backend_dir.join(strip_sha256(&prefetch.digest));
             symlink_force(&path, &link)?;
@@ -339,7 +367,7 @@ impl SidecarLocator {
         //    `bootstrap` name the fanotify handler expects. We use copy
         //    (not symlink) because the bootstrap is small and copy avoids
         //    the fanotify handler ever resolving a dangling link.
-        let bootstrap_src = self.content_store.blob_path(&manifest.bootstrap.digest);
+        let bootstrap_src = self.content_store.blob_path(&manifest.bootstrap.digest)?;
         ensure_present(&bootstrap_src, "bootstrap")?;
         let bootstrap_dst = stage_dir.join("bootstrap");
         copy_atomic(&bootstrap_src, &bootstrap_dst)?;
@@ -425,6 +453,19 @@ impl SidecarLocator {
             }
         };
 
+        let skipped_edges: Vec<&str> = sidecar
+            .blobs
+            .iter()
+            .filter_map(|b| b.layer_digest.as_deref())
+            .filter(|d| !crate::source::trust::is_canonical_digest(d))
+            .collect();
+        if !skipped_edges.is_empty() {
+            warn!(
+                subject = manifest_digest,
+                layers = ?skipped_edges,
+                "peer sidecar names non-canonical layer digests; their index blobs get no GC edge"
+            );
+        }
         for blob in &sidecar.blobs {
             let labels = labels_for_role(
                 manifest_digest,
@@ -550,18 +591,13 @@ async fn fetch_peer_sidecar(
         )));
     }
 
-    let config = (&oci.config, AUTO_ACCEL_CONFIG_MEDIATYPE, None);
-    let layers = oci.layers.iter().map(|l| {
-        (
-            l,
-            role_for_media_type(&l.media_type),
-            l.annotations
-                .get(AUTO_ACCEL_LAYER_DIGEST_ANNOTATION)
-                .cloned(),
-        )
-    });
+    let config = (&oci.config, AUTO_ACCEL_CONFIG_MEDIATYPE);
+    let layers = oci
+        .layers
+        .iter()
+        .map(|l| (l, role_for_media_type(&l.media_type)));
     let mut blobs = Vec::with_capacity(oci.layers.len() + 1);
-    for (desc, role, layer_digest) in std::iter::once(config).chain(layers) {
+    for (desc, role) in std::iter::once(config).chain(layers) {
         // Only the manifest lookup tells whether a peer advertises the sidecar.
         let bytes = fetch(format!("/v2/{repo}/blobs/{}", desc.digest), None, desc.size)
             .await
@@ -577,7 +613,7 @@ async fn fetch_peer_sidecar(
         blobs.push(PeerBlob {
             digest: desc.digest.clone(),
             role,
-            layer_digest,
+            layer_digest: None,
             bytes,
         });
     }
@@ -589,6 +625,17 @@ async fn fetch_peer_sidecar(
             "peer mirror sidecar config has subject {}, expected {manifest_digest}",
             config.subject_manifest_digest
         )));
+    }
+    validate_manifest_digests(&config)
+        .map_err(|e| pull_error(format!("peer mirror sidecar config: {e}")))?;
+    // The layer an index blob reads (and roots by its GC edge) is the one `stage()` links, taken
+    // from the verified config, never from the manifest's unchecked layer annotation.
+    for blob in &mut blobs[1..] {
+        blob.layer_digest = config
+            .zran_indexes
+            .iter()
+            .find(|z| z.digest == blob.digest)
+            .map(|z| z.layer_digest.clone());
     }
 
     Ok(PeerSidecar {
@@ -672,6 +719,25 @@ fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
         .with_context(|| format!("rename {} into place at {}", tmp.display(), dst.display()))
 }
 
+/// `stage()` turns every blob digest of a sidecar config into a content-store path and a
+/// `backend/` entry, so each must be canonical.
+fn validate_manifest_digests(
+    manifest: &AutoAccelManifest,
+) -> std::result::Result<(), crate::source::trust::TrustError> {
+    let layers = manifest
+        .zran_indexes
+        .iter()
+        .flat_map(|l| [&l.layer_digest, &l.digest]);
+    let prefetch = manifest.prefetch_blob.iter().map(|p| &p.digest);
+    for digest in std::iter::once(&manifest.bootstrap.digest)
+        .chain(layers)
+        .chain(prefetch)
+    {
+        validate_digest(digest)?;
+    }
+    Ok(())
+}
+
 fn strip_sha256(digest: &str) -> &str {
     digest.strip_prefix("sha256:").unwrap_or(digest)
 }
@@ -725,10 +791,7 @@ fn labels_for_role(
     m.insert(LABEL_ROLE.to_string(), role.to_string());
     m.insert(LABEL_DISTRIBUTION_SOURCE.to_string(), "sidecar".to_string());
     if let Some(ld) = layer_digest {
-        m.insert(
-            "containerd.io/snapshot/nydus.auto-accel.layer-digest".to_string(),
-            ld,
-        );
+        insert_layer_labels(&mut m, &ld);
     }
     // The synthetic ref is also kept as an annotation hint so logs +
     // `ctr content ls` show which sidecar this blob belongs to.
@@ -800,13 +863,16 @@ fn split_synthetic_ref(synthetic_ref: &str) -> Option<(String, String, String)> 
     Some((host.to_string(), repo.to_string(), tag.to_string()))
 }
 
-/// Per-manifest slug for staging dirs. Uses the bare hex (no `sha256:`
-/// prefix) so the resulting path is short and `ls`-friendly.
-fn slug_for_digest(manifest_digest: &str) -> String {
+/// Per-manifest slug for staging dirs: the first 16 digits of the bare hex (no `sha256:`
+/// prefix), so the resulting path is short and `ls`-friendly. `None` unless the digest is a
+/// sha256 digest (64 lowercase hex digits, prefixed or not); sidecar record names come from any
+/// containerd client.
+pub(crate) fn slug_for_digest(manifest_digest: &str) -> Option<String> {
     let hex = strip_sha256(manifest_digest);
     // 16 chars is plenty for collision avoidance in the per-manifest scratch
     // namespace; the full digest already lives in the auto-accel manifest.
-    hex[..hex.len().min(16)].to_string()
+    (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| hex[..16].to_string())
 }
 
 /// Top-level "owns" wrapper for the sidecar locator + the result of one
@@ -840,12 +906,27 @@ impl AutoAccelDiscovery {
     /// still points at the manifest just found broken) and the sidecar is
     /// resolved again, which pulls it from a peer. Without a peer this is
     /// `Ok(None)`: the caller serves overlay and enqueues a conversion.
-    pub async fn resolve(&self, manifest_digest: &str) -> Result<Option<StagedSidecar>> {
+    ///
+    /// The record roots the blobs a live mount's daemon rebuild reopens, so it is kept while
+    /// `in_use` says a live mount serves the sidecar's work dir; the caller then serves overlay.
+    pub async fn resolve(
+        &self,
+        manifest_digest: &str,
+        in_use: impl AsyncFnOnce() -> bool,
+    ) -> Result<Option<StagedSidecar>> {
         let Some(manifest) = self.locator.resolve_or_pull(manifest_digest).await? else {
             return Ok(None);
         };
         match self.locator.stage(manifest_digest, &manifest).await {
             Err(e) if e.is::<MissingSidecarBlob>() => {
+                if in_use().await {
+                    warn!(
+                        subject = manifest_digest,
+                        error = %e,
+                        "auto-accel sidecar lost a blob; keeping its record, which a live mount uses"
+                    );
+                    return Ok(None);
+                }
                 warn!(
                     subject = manifest_digest,
                     error = %e,
@@ -909,11 +990,15 @@ mod tests {
 
     #[test]
     fn slug_for_digest_strips_prefix_and_truncates() {
-        assert_eq!(
-            slug_for_digest("sha256:abcdef1234567890abcdef1234567890"),
-            "abcdef1234567890"
-        );
-        assert_eq!(slug_for_digest("abc"), "abc");
+        let hex = format!("abcdef1234567890{}", "0".repeat(48));
+        let slug = Some("abcdef1234567890".to_string());
+        assert_eq!(slug_for_digest(&format!("sha256:{hex}")), slug);
+        assert_eq!(slug_for_digest(&hex), slug);
+        // Only a sha256 digest has a slug: short, upper-case or non-ASCII names do not, and
+        // never panic.
+        assert_eq!(slug_for_digest("abc"), None);
+        assert_eq!(slug_for_digest(&hex.to_uppercase()), None);
+        assert_eq!(slug_for_digest(&"é".repeat(32)), None);
     }
 
     /// `split_synthetic_ref` is the producer/consumer contract for the
@@ -965,10 +1050,6 @@ mod tests {
         }
     }
 
-    /// The GC-edge labels on the manifest blob are what keep the config
-    /// and layer blobs alive across containerd GC passes. A missing edge
-    /// here resurfaces as a peer-mirror 404 for a referenced blob on every
-    /// consumer node — pin the full shape.
     /// A peer-pulled bootstrap is labelled by `labels_for_role`, which never marks it as built
     /// here.
     #[test]
@@ -979,6 +1060,27 @@ mod tests {
         }
     }
 
+    /// A peer-pulled index blob roots its layer directly, beside the subject edge; a
+    /// non-canonical digest from the peer gets the plain label only.
+    #[test]
+    fn peer_pulled_index_blob_has_a_gc_edge_to_its_layer() {
+        let layer = format!("sha256:{}", "ab".repeat(32));
+        let labels = labels_for_role("sha256:s", "index", "r:t", Some(layer.clone()));
+        assert_eq!(labels.get(LABEL_LAYER_GC_REF), Some(&layer));
+        assert_eq!(labels.get(LABEL_LAYER_DIGEST), Some(&layer));
+        assert_eq!(labels.get(LABEL_SUBJECT).unwrap(), "sha256:s");
+
+        let labels = labels_for_role("sha256:s", "index", "r:t", Some("sha256:l".into()));
+        assert!(!labels.contains_key(LABEL_LAYER_GC_REF));
+        assert_eq!(labels.get(LABEL_LAYER_DIGEST).unwrap(), "sha256:l");
+        let labels = labels_for_role("sha256:s", "bootstrap", "r:t", None);
+        assert!(!labels.contains_key(LABEL_LAYER_GC_REF));
+    }
+
+    /// The GC-edge labels on the manifest blob are what keep the config
+    /// and layer blobs alive across containerd GC passes. A missing edge
+    /// here resurfaces as a peer-mirror 404 for a referenced blob on every
+    /// consumer node — pin the full shape.
     #[test]
     fn manifest_blob_labels_carry_gc_edges_for_all_references() {
         let oci = OciImageManifest {
@@ -1017,7 +1119,9 @@ mod tests {
 
     mod peer {
         use super::*;
-        use crate::auto_accel_oci::{OciManifestInputs, build_oci_manifest};
+        use crate::auto_accel_oci::{
+            AUTO_ACCEL_LAYER_DIGEST_ANNOTATION, OciManifestInputs, build_oci_manifest,
+        };
         use crate::auto_zran::{AutoAccelDescriptor, AutoAccelLayerDescriptor};
         use crate::peer_mirror::test_support::{self, Reply};
         use std::time::Duration;
@@ -1065,7 +1169,11 @@ mod tests {
                         "subject_manifest_digest": SUBJECT,
                         "image_ref": "example.com/app:1",
                         "bootstrap": {"digest": sha256(&bootstrap), "size": bootstrap.len()},
-                        "zran_indexes": [],
+                        "zran_indexes": [{
+                            "layer_digest": OTHER,
+                            "digest": sha256(&index),
+                            "size": index.len(),
+                        }],
                         "prefetch_blob": null,
                     }),
                     bootstrap,
@@ -1145,6 +1253,20 @@ mod tests {
             assert_eq!(got.blobs[2].layer_digest.as_deref(), Some(OTHER));
         }
 
+        /// An index blob's layer comes from the verified config: a manifest annotation naming
+        /// another layer does not decide its GC edge.
+        #[test]
+        fn index_layer_digest_comes_from_the_config_not_the_annotation() {
+            let mut sidecar = Sidecar::new();
+            let forged = format!("sha256:{}", "3".repeat(64));
+            sidecar.manifest.layers[1]
+                .annotations
+                .insert(AUTO_ACCEL_LAYER_DIGEST_ANNOTATION.to_string(), forged);
+            let got = fetch(&sidecar.serve(|_| {}), Duration::from_secs(5)).unwrap();
+            assert_eq!(got.blobs[2].layer_digest.as_deref(), Some(OTHER));
+            assert_eq!(got.blobs[1].layer_digest, None, "bootstrap");
+        }
+
         #[test]
         fn sidecar_for_another_image_is_rejected() {
             let mut sidecar = Sidecar::new();
@@ -1200,6 +1322,36 @@ mod tests {
             });
             let err = fetch_err(&url, Duration::from_millis(300));
             assert!(err.contains("timed out"), "unexpected error: {err}");
+        }
+
+        /// Every digest of a peer's config becomes a path in `stage()`, so a single
+        /// non-canonical one refuses the whole sidecar.
+        #[test]
+        fn config_with_a_non_canonical_digest_is_rejected() {
+            let index = sha256(b"zran index");
+            let upper = format!("sha256:{}", "AB".repeat(32));
+            let layer = |layer_digest: &str, digest: &str| serde_json::json!([{"layer_digest": layer_digest, "digest": digest, "size": 10}]);
+            let cases = [
+                ("zran_indexes", layer("/etc/passwd", &index)),
+                ("zran_indexes", layer(OTHER, "sha256:../../x")),
+                ("zran_indexes", layer(&upper, &index)),
+                (
+                    "bootstrap",
+                    serde_json::json!({"digest": "sha256:../../../etc/shadow", "size": 9}),
+                ),
+                (
+                    "prefetch_blob",
+                    serde_json::json!({"digest": "/etc/passwd", "size": 1}),
+                ),
+            ];
+            for (field, value) in cases {
+                let mut sidecar = Sidecar::new();
+                let mut config = sidecar.config.clone();
+                config[field] = value.clone();
+                sidecar.set_config(config);
+                let err = fetch_err(&sidecar.serve(|_| {}), Duration::from_secs(5));
+                assert!(err.contains("invalid digest"), "{field} = {value}: {err}");
+            }
         }
 
         /// `peer_pull` gets past verification to the content-store write
@@ -1299,9 +1451,9 @@ mod tests {
     }
 
     /// A sidecar record that lost a blob it roots is dropped on the first
-    /// resolve, so the image is pulled from a peer or converted again instead
-    /// of failing every Prepare. A dangling `backend/` link from an earlier
-    /// staging is replaced once the blobs are back.
+    /// resolve no live mount uses it, so the image is pulled from a peer or
+    /// converted again instead of failing every Prepare. A dangling `backend/`
+    /// link from an earlier staging is replaced once the blobs are back.
     #[test]
     fn resolve_drops_a_record_with_a_missing_blob_and_restages_later() {
         use crate::auto_zran::{
@@ -1351,14 +1503,23 @@ mod tests {
         let client = ContentStoreClient::new(&config(&socket, dir.path())).unwrap();
         std::fs::create_dir_all(dir.path().join("blobs/sha256")).unwrap();
         // The gzip layer is there; the zran index and the bootstrap are not.
-        std::fs::write(client.blob_path(&layer), b"layer").unwrap();
+        std::fs::write(client.blob_path(&layer).unwrap(), b"layer").unwrap();
         let discovery =
             AutoAccelDiscovery::new(client.clone(), dir.path(), &PeerMirrorConfig::default());
         let runtime = compio::runtime::Runtime::new().unwrap();
 
+        // While a live mount uses the sidecar, its record still roots that mount's blobs.
         assert!(
             runtime
-                .block_on(discovery.resolve(&subject))
+                .block_on(discovery.resolve(&subject, async || true))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(images.lock().unwrap().len(), 1, "a used record is dropped");
+
+        assert!(
+            runtime
+                .block_on(discovery.resolve(&subject, async || false))
                 .unwrap()
                 .is_none()
         );
@@ -1368,26 +1529,186 @@ mod tests {
         );
 
         // A peer pull or a conversion brings the record and its blobs back.
-        std::fs::write(client.blob_path(&index), b"index").unwrap();
-        std::fs::write(client.blob_path(&bootstrap), b"bootstrap").unwrap();
+        std::fs::write(client.blob_path(&index).unwrap(), b"index").unwrap();
+        std::fs::write(client.blob_path(&bootstrap).unwrap(), b"bootstrap").unwrap();
         images.lock().unwrap().push(record);
         let backend = dir
             .path()
             .join("auto-accel")
-            .join(slug_for_digest(&subject))
+            .join(slug_for_digest(&subject).unwrap())
             .join("backend");
         std::fs::create_dir_all(&backend).unwrap();
         let link = backend.join(strip_sha256(&index));
         std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
 
         let staged = runtime
-            .block_on(discovery.resolve(&subject))
+            .block_on(discovery.resolve(&subject, async || false))
             .unwrap()
             .unwrap();
         assert_eq!(staged.backend_dir, backend);
         assert_eq!(std::fs::read(&link).unwrap(), b"index");
         assert_eq!(std::fs::read(&staged.bootstrap).unwrap(), b"bootstrap");
         assert_eq!(images.lock().unwrap().len(), 1);
+    }
+
+    fn sidecar_manifest(
+        subject: &str,
+        bootstrap: &str,
+        zran_indexes: &[(&str, &str)],
+        prefetch: Option<&str>,
+    ) -> AutoAccelManifest {
+        use crate::auto_zran::{AutoAccelDescriptor, AutoAccelLayerDescriptor};
+        let desc = |digest: &str| AutoAccelDescriptor {
+            digest: digest.to_string(),
+            size: 1,
+        };
+        AutoAccelManifest {
+            version: AUTO_ACCEL_MANIFEST_VERSION,
+            subject_manifest_digest: subject.to_string(),
+            image_ref: "reg/app:1".to_string(),
+            bootstrap: desc(bootstrap),
+            zran_indexes: zran_indexes
+                .iter()
+                .map(|(layer, index)| AutoAccelLayerDescriptor {
+                    layer_digest: layer.to_string(),
+                    digest: index.to_string(),
+                    size: 1,
+                })
+                .collect(),
+            prefetch_blob: prefetch.map(desc),
+            architecture: "amd64".to_string(),
+            os: "linux".to_string(),
+            rootfs: crate::auto_zran::OciConfigRootfs {
+                kind: "layers".to_string(),
+                diff_ids: Vec::new(),
+            },
+        }
+    }
+
+    /// Every path under `root`, with whether it is a symlink.
+    fn tree(root: &Path) -> Vec<(PathBuf, bool)> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            out.push((path.clone(), meta.file_type().is_symlink()));
+            if meta.is_dir() {
+                out.extend(tree(&path));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// `stage()` also serves sidecars that never came through a peer pull, so it refuses
+    /// a non-canonical digest itself, before it creates or links anything.
+    #[test]
+    fn stage_refuses_non_canonical_digests_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = dir.path().join("content");
+        let blobs = content.join("blobs/sha256");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let digest = |n: u32| format!("sha256:{n:064x}");
+        for n in 1..=5 {
+            std::fs::write(blobs.join(&digest(n)[7..]), b"blob").unwrap();
+        }
+        let victim = dir.path().join("outside/victim");
+        std::fs::create_dir_all(victim.parent().unwrap()).unwrap();
+        std::fs::write(&victim, b"victim").unwrap();
+        let victim_abs = victim.to_str().unwrap().to_string();
+        // Relative to `content/blobs/sha256`, this names `outside/victim`.
+        let escape = "sha256:../../../outside/victim".to_string();
+        let upper = format!("sha256:{}", "AB".repeat(32));
+
+        let content_store = ContentStoreClient::new(&crate::config::ContainerdConfig {
+            address: Some(dir.path().join("containerd.sock")),
+            content_root: Some(content),
+            ..Default::default()
+        })
+        .unwrap();
+        let locator = SidecarLocator::new(
+            content_store,
+            &dir.path().join("snap"),
+            &PeerMirrorConfig::default(),
+        );
+        let (subject, bootstrap, layer, index, prefetch) =
+            (digest(9), digest(1), digest(2), digest(3), digest(4));
+        let cases = [
+            (
+                subject.clone(),
+                sidecar_manifest(&subject, &bootstrap, &[(&victim_abs, &index)], None),
+            ),
+            (
+                subject.clone(),
+                sidecar_manifest(&subject, &bootstrap, &[(&layer, &escape)], None),
+            ),
+            (
+                subject.clone(),
+                sidecar_manifest(&subject, &bootstrap, &[(&upper, &index)], None),
+            ),
+            (
+                subject.clone(),
+                sidecar_manifest(&subject, &escape, &[(&layer, &index)], None),
+            ),
+            (
+                subject.clone(),
+                sidecar_manifest(&subject, &bootstrap, &[(&layer, &index)], Some(&victim_abs)),
+            ),
+            (
+                "sha256:../../../x".to_string(),
+                sidecar_manifest(&subject, &bootstrap, &[(&layer, &index)], Some(&prefetch)),
+            ),
+        ];
+        let before = tree(dir.path());
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        for (subject, manifest) in cases {
+            let err = runtime
+                .block_on(locator.stage(&subject, &manifest))
+                .expect_err("non-canonical digest staged");
+            assert!(format!("{err:#}").contains("invalid digest"), "{err:#}");
+            assert_eq!(tree(dir.path()), before);
+            assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        }
+        // The same blobs under canonical digests stage.
+        let manifest = sidecar_manifest(&subject, &bootstrap, &[(&layer, &index)], Some(&prefetch));
+        runtime
+            .block_on(locator.stage(&subject, &manifest))
+            .unwrap();
+    }
+
+    /// A sidecar config already in the content store (an earlier peer pull) is not served
+    /// when it holds a non-canonical digest.
+    #[test]
+    fn resolve_ignores_a_stored_config_with_a_non_canonical_digest() {
+        use crate::auto_zran::auto_accel_image_name;
+        use crate::test_containerd::{FakeContainerd, config, image, serve};
+
+        let digest = |n: u32| format!("sha256:{n:064x}");
+        let (subject, wrapper, config_digest) = (digest(1), digest(2), digest(3));
+        let manifest = sidecar_manifest(&subject, "sha256:../../x", &[], None);
+        let mut fake = FakeContainerd::default();
+        fake.images.push(image(
+            &auto_accel_image_name(&subject),
+            OCI_MANIFEST_MEDIATYPE,
+            &wrapper,
+        ));
+        let oci = serde_json::json!({ "config": { "digest": config_digest } });
+        fake.blobs.insert(wrapper, Ok(oci.to_string().into_bytes()));
+        fake.blobs
+            .insert(config_digest, Ok(serde_json::to_vec(&manifest).unwrap()));
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("containerd.sock");
+        serve(&socket, fake);
+        let locator = SidecarLocator::new(
+            ContentStoreClient::new(&config(&socket, dir.path())).unwrap(),
+            dir.path(),
+            &PeerMirrorConfig::default(),
+        );
+        let resolved = compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(locator.resolve_or_pull(&subject))
+            .unwrap();
+        assert!(resolved.is_none());
     }
 
     #[test]

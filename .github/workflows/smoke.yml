@@ -279,7 +279,12 @@ jobs:
     - name: Unit Test
       run: |
         export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-        bash misc/sudo-env.sh PATH RUSTUP_HOME 'CARGO_*' -- make ut-nextest RUSTUP="$(command -v rustup)"
+        # nydusify's convert --reverse end-to-end tests run this nydus-image; with CI set, they
+        # fail instead of skipping when it is missing. Same toolchain as the tests, so the
+        # build is shared.
+        rustup run stable cargo build --bin nydus-image
+        export NYDUS_IMAGE="$PWD/target/debug/nydus-image"
+        bash misc/sudo-env.sh PATH RUSTUP_HOME 'CARGO_*' NYDUS_IMAGE CI -- make ut-nextest RUSTUP="$(command -v rustup)"
     # The vendored fuse-backend-rs is not a workspace member, so `make ut-nextest` skips its tests.
     # Root, because one of them mounts a FUSE session.
     - name: Unit Test (vendored fuse-backend-rs)
@@ -290,6 +295,36 @@ jobs:
             --manifest-path third_party/fuse-backend-rs/Cargo.toml \
             --target-dir target/fuse-backend-rs --lib --no-default-features --features "$features"
         done
+
+  # Hardened hosts set kernel.io_uring_disabled=2. compio then picks its polling driver at runtime
+  # instead of io_uring; this runs the crates on compio with that driver.
+  nydus-unit-test-io-uring-disabled:
+    runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+    - name: Rust Cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        cache-on-failure: true
+        shared-key: Linux-cargo-amd64
+        save-if: false
+    - name: Install cargo nextest
+      uses: taiki-e/install-action@nextest
+    - name: Install protoc
+      run: bash misc/install-protoc.sh
+    - name: Disable io_uring
+      run: |
+        sudo sysctl -w kernel.io_uring_disabled=2
+        bash misc/io-uring-disabled.sh
+    - name: Unit Test (storage, service, snapshotter)
+      run: |
+        export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+        bash misc/sudo-env.sh PATH RUSTUP_HOME 'CARGO_*' -- env TEST_WORKDIR_PREFIX=/tmp RUST_BACKTRACE=1 \
+          cargo nextest run --locked --no-fail-fast --filter-expr 'not test(integration)' \
+          -p nydus-storage -p nydus-service -p nydus-snapshotter
+        # Still off at the end: nothing turned it back on under the tests.
+        bash misc/io-uring-disabled.sh
 
   nydus-unit-test-coverage:
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
@@ -392,13 +427,13 @@ jobs:
         echo "  CARGO_LLVM_COV_TARGET_DIR=${CARGO_LLVM_COV_TARGET_DIR}"
         echo "  RUSTFLAGS=${RUSTFLAGS}"
         cargo llvm-cov clean --workspace
-        cargo build --release --features=virtiofs,block-uffd --bins
+        cargo build --locked --release --features=virtiofs,block-uffd --bins
         # The root crate's --bins covers nydusd/nydus-image/nydusctl only; build the Rust snapshotter
         # (a separate workspace member) explicitly so prepare.sh can install containerd-nydus.
-        cargo build --release -p nydus-snapshotter --bin containerd-nydus
+        cargo build --locked --release -p nydus-snapshotter --bin containerd-nydus
         # nydusify is now the Rust workspace crate; build it under the same llvm-cov
         # instrumentation so its smoke-time coverage lands in smoke-codecov.json.
-        cargo build --release -p nydusify
+        cargo build --locked --release -p nydusify
         echo "Built instrumented binaries:"
         ls -l target/release/nydusd target/release/nydus-image target/release/containerd-nydus target/release/nydusify
         target/release/nydusd --version || true
@@ -729,6 +764,15 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           rust-version: ${{ steps.set_toolchain_version.outputs.rust-version }}
+
+  # A dependency bump past a vendored version drops its [patch.crates-io] entry without an error.
+  vendored-patches:
+    runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Every vendored patch is in use
+        run: bash misc/check-vendored-patches.sh
 
   performance-test:
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}

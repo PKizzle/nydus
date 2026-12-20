@@ -26,5 +26,5 @@ reg=$!
 for _ in $(seq 50); do curl -fs "http://127.0.0.1:$PORT/v2/" >/dev/null && break; sleep 0.2; done
 
 REFERRER_E2E_REGISTRY="127.0.0.1:$PORT" NYDUS_IMAGE="$(realpath "$NI")" \
-  cargo test -p nydus-snapshotter --test referrer_trust_e2e -- --nocapture 2>&1 | tee "$work/test.log"
+  cargo test -p nydus-snapshotter --test referrer_trust_e2e -- --ignored --nocapture 2>&1 | tee "$work/test.log"
 grep -q REFERRER-TRUST-E2E-PASS "$work/test.log"

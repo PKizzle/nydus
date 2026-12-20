@@ -1062,6 +1062,34 @@ async fn resolve_accel_layers_via_grpc(
     })
 }
 
+/// The manifest digests an image target names: the target itself unless it is an index, else
+/// every manifest its index lists, nested indexes followed. Unlike [`ContainerdLookup::manifest_info`]
+/// it reads index documents only and matches no platform, so it answers for any image whose
+/// index content is there.
+pub(crate) async fn manifest_digests(
+    cs: &ContentStoreClient,
+    digest: &str,
+    media_type: &str,
+) -> Result<Vec<String>> {
+    if !media_type.is_empty() && !is_index_type(media_type) {
+        return Ok(vec![digest.to_string()]);
+    }
+    let bytes = cs
+        .fetch_bytes(digest)
+        .await
+        .with_context(|| format!("fetch index {digest}"))?;
+    match read_document(&bytes, media_type).with_context(|| format!("parse index {digest}"))? {
+        Document::Manifest(_) => Ok(vec![digest.to_string()]),
+        Document::Index(index) => {
+            let mut out = Vec::new();
+            for child in index.manifests {
+                out.extend(Box::pin(manifest_digests(cs, &child.digest, &child.media_type)).await?);
+            }
+            Ok(out)
+        }
+    }
+}
+
 /// Pick the index child matching the host architecture/OS. Pure so tests
 /// can pin the GOARCH translation.
 fn pick_host_arch_child(index: &OciIndexWithPlatforms) -> Option<&OciIndexEntry> {
@@ -1200,11 +1228,7 @@ fn accel_layers_from_manifest(
                 layer.media_type
             );
         }
-        let hex = layer
-            .digest
-            .strip_prefix("sha256:")
-            .unwrap_or(&layer.digest);
-        let path = content_root.join("blobs").join("sha256").join(hex);
+        let path = crate::content_store::content_blob_path(content_root, &layer.digest)?;
         if !path.is_file() {
             missing.push(layer.digest.clone());
             continue;
@@ -1424,6 +1448,11 @@ mod tests {
         );
     }
 
+    /// A canonical digest of 64 `c`s.
+    fn d(c: char) -> String {
+        format!("sha256:{}", c.to_string().repeat(64))
+    }
+
     fn diff_ids(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("sha256:d{i}")).collect()
     }
@@ -1436,12 +1465,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let blobs = root.path().join("blobs/sha256");
         std::fs::create_dir_all(&blobs).unwrap();
-        std::fs::write(blobs.join("aa"), b"a").unwrap();
-        std::fs::write(blobs.join("bb"), b"b").unwrap();
+        std::fs::write(blobs.join(&d('a')[7..]), b"a").unwrap();
+        std::fs::write(blobs.join(&d('b')[7..]), b"b").unwrap();
         let gzip = "application/vnd.oci.image.layer.v1.tar+gzip";
         let manifest: OciManifest = serde_json::from_value(serde_json::json!({ "layers": [
-            { "digest": "sha256:aa", "mediaType": gzip },
-            { "digest": "sha256:bb", "mediaType": "application/vnd.oci.image.layer.v1.tar" },
+            { "digest": d('a'), "mediaType": gzip },
+            { "digest": d('b'), "mediaType": "application/vnd.oci.image.layer.v1.tar" },
         ]}))
         .unwrap();
         let layers =
@@ -1459,14 +1488,21 @@ mod tests {
             assert!(format!("{err:#}").contains("diff IDs"), "{err:#}");
         }
         let nydus: OciManifest = serde_json::from_value(serde_json::json!({ "layers": [
-            { "digest": "sha256:aa", "mediaType": gzip },
-            { "digest": "sha256:bb", "mediaType": gzip,
+            { "digest": d('a'), "mediaType": gzip },
+            { "digest": d('b'), "mediaType": gzip,
               "annotations": { NYDUS_BOOTSTRAP_ANNOTATION: "true" } },
         ]}))
         .unwrap();
         let err =
             accel_layers_from_manifest(&nydus, "sha256:m", root.path(), &diff_ids(2)).unwrap_err();
         assert!(format!("{err:#}").contains("nydus layer"), "{err:#}");
+        let escaping: OciManifest = serde_json::from_value(serde_json::json!({ "layers": [
+            { "digest": "sha256:../../aa", "mediaType": gzip },
+        ]}))
+        .unwrap();
+        let err = accel_layers_from_manifest(&escaping, "sha256:m", root.path(), &diff_ids(1))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("invalid digest"), "{err:#}");
     }
 
     /// Image JSON reads as containerd's Go decoder reads it (the cases are
@@ -1574,12 +1610,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let blobs = root.path().join("blobs/sha256");
         std::fs::create_dir_all(&blobs).unwrap();
-        std::fs::write(blobs.join("bb"), b"present").unwrap();
+        std::fs::write(blobs.join(&d('b')[7..]), b"present").unwrap();
         let gzip = "application/vnd.oci.image.layer.v1.tar+gzip";
         let manifest: OciManifest = serde_json::from_value(serde_json::json!({ "layers": [
-            { "digest": "sha256:aa", "mediaType": gzip },
-            { "digest": "sha256:bb", "mediaType": gzip },
-            { "digest": "sha256:cc", "mediaType": gzip },
+            { "digest": d('a'), "mediaType": gzip },
+            { "digest": d('b'), "mediaType": gzip },
+            { "digest": d('c'), "mediaType": gzip },
         ]}))
         .unwrap();
         let err = accel_layers_from_manifest(&manifest, "sha256:m", root.path(), &diff_ids(3))
@@ -1590,7 +1626,7 @@ mod tests {
             err.downcast_ref::<MissingLayers>(),
             Some(&MissingLayers {
                 manifest: "sha256:m".to_string(),
-                digests: vec!["sha256:aa".to_string(), "sha256:cc".to_string()],
+                digests: vec![d('a'), d('c')],
             })
         );
     }
@@ -2308,6 +2344,7 @@ mod walk_failure_tests {
                 (GONE.to_string(), Err(Code::NotFound)),
                 (DOWN.to_string(), Err(Code::Unavailable)),
             ]),
+            ..Default::default()
         }
     }
 

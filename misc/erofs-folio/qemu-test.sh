@@ -62,7 +62,7 @@ if [ -n "${FANOTIFY_TESTS:-}" ]; then
   # The guest runs as root; the scripts' `sudo` is a pass-through.
   printf '#!/bin/sh\nexec "$@"\n' > "$ROOT/bin/sudo"
   chmod +x "$ROOT/bin/sudo"
-  for t in $FANOTIFY_TESTS; do cp "$(dirname "$0")/../fanotify/$t.sh" "$ROOT/tests/"; done
+  for t in $FANOTIFY_TESTS lib; do cp "$(dirname "$0")/../fanotify/$t.sh" "$ROOT/tests/"; done
   [ -z "${STORAGE_TEST_BIN:-}" ] || cp "$STORAGE_TEST_BIN" "$ROOT/bin/storage-tests"
   if [ -n "${SERVICE_TEST_BIN:-}" ]; then
     cp "$SERVICE_TEST_BIN" "$ROOT/bin/service-tests"

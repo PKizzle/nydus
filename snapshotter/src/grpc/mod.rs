@@ -763,7 +763,14 @@ impl NydusSnapshotter {
             );
             return Ok(None);
         }
-        let staged = match discovery.resolve(&info.manifest_digest).await {
+        // Held until the daemon is up or failed, so the sidecar sweep sees it starting.
+        let Some(slug) = crate::auto_accel_sidecar::slug_for_digest(&info.manifest_digest) else {
+            debug!(image_ref, manifest = %info.manifest_digest, "auto-accel needs a sha256 manifest digest; falling back to overlay");
+            return Ok(None);
+        };
+        let hold = self.supervisor.hold_accel_work_dir(&slug);
+        let in_use = async || self.supervisor.accel_work_dir_used_by_others(&hold).await;
+        let staged = match discovery.resolve(&info.manifest_digest, in_use).await {
             Ok(Some(s)) => s,
             Ok(None) => {
                 // No sidecar for this manifest. If the ref previously resolved
@@ -1863,7 +1870,7 @@ pub async fn serve_with_supervisor(
     // transport we mount it as an axum router and run it on the compio runtime
     // via cyper-axum's hyper-http2 server (CompioExecutor). No tokio runtime is
     // involved — the whole snapshotter runs thread-per-core on compio/io_uring.
-    let listener = compio::net::UnixListener::bind(&socket_path).await?;
+    let listener = crate::sysctl::bind_owner_only(&socket_path).await?;
     let grpc = snapshots::server(Arc::new(snapshotter));
 
     // Standard grpc.health.v1.Health service so containerd's proxy-plugin dialer
@@ -1911,6 +1918,17 @@ mod tests {
             let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
             assert_eq!(mode, 0o700, "{} has mode {mode:o}", dir.display());
         }
+    }
+
+    /// The gRPC socket is owner-only whatever the umask: the default 022 alone leaves it 0755.
+    #[compio::test]
+    async fn grpc_socket_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("grpc.sock");
+        let _listener = crate::sysctl::bind_owner_only(&socket).await.unwrap();
+        let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600, "socket mode {mode:o}");
     }
 
     use super::*;
