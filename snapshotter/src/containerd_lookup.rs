@@ -2308,6 +2308,7 @@ mod walk_failure_tests {
                 (GONE.to_string(), Err(Code::NotFound)),
                 (DOWN.to_string(), Err(Code::Unavailable)),
             ]),
+            ..Default::default()
         }
     }
 

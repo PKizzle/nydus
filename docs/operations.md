@@ -154,7 +154,11 @@ the auto-accel sidecar image records, and those carrying CRI's pin label, as of 
 last sidecar sweep. Both appear once a sweep has run. Sidecars are pinned so kubelet's image GC
 skips them, and the snapshotter removes one itself when its subject image goes; the sweep pins any
 record without the label and logs how many it pinned. A drop in the total that no
-`removed auto-accel sidecar record` log line explains means something else deleted them.
+`removed auto-accel sidecar record` log line explains means something else deleted them. The
+sweep keeps a sidecar record while a mount serves or starts on its `auto-accel/<slug>` work dir,
+even after its subject image is removed, logs `keeping auto-accel sidecar record a live mount
+uses` once, and deletes it on the first slow pass after the mount is gone. It deletes nothing in a
+pass where a daemon record cannot be read or decoded (see the record gauges above).
 
 A node whose sidecar blobs were collected anyway (before the pin, or by hand) keeps its
 accelerated mounts across a snapshotter restart: each daemon serves from the blob meta its cache

@@ -31,7 +31,12 @@ pub(crate) struct FakeContainerd {
     /// Content by digest: its bytes, or the status code Content.Read answers.
     /// A digest not listed answers NotFound.
     pub blobs: HashMap<String, Result<Vec<u8>, Code>>,
+    /// Called with the image name after each Images.Delete that removed a record.
+    pub on_delete: Option<DeleteHook>,
 }
+
+/// See [`FakeContainerd::on_delete`].
+pub(crate) type DeleteHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// An image record named `name` whose target is `digest` of `media_type`.
 pub(crate) fn image(name: &str, media_type: &str, digest: &str) -> Image {
@@ -117,7 +122,11 @@ fn update(images: &Images, request: UpdateImageRequest) -> Result<UpdateImageRes
     })
 }
 
-fn delete(images: &Images, request: DeleteImageRequest) -> Result<(), Status> {
+fn delete(
+    images: &Images,
+    on_delete: Option<&(dyn Fn(&str) + Send + Sync)>,
+    request: DeleteImageRequest,
+) -> Result<(), Status> {
     let mut images = images.lock().unwrap();
     let before = images.len();
     images.retain(|i| {
@@ -128,6 +137,10 @@ fn delete(images: &Images, request: DeleteImageRequest) -> Result<(), Status> {
     });
     if images.len() == before {
         return Err(Status::not_found(request.name));
+    }
+    drop(images);
+    if let Some(hook) = on_delete {
+        hook(&request.name);
     }
     Ok(())
 }
@@ -181,6 +194,7 @@ pub(crate) fn serve(socket: &Path, fake: FakeContainerd) -> Images {
 
     let images: Images = Arc::new(Mutex::new(fake.images.clone()));
     let served = images.clone();
+    let on_delete = fake.on_delete.clone();
     let fake = Arc::new(fake);
     let socket = socket.to_path_buf();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -210,10 +224,14 @@ pub(crate) fn serve(socket: &Path, fake: FakeContainerd) -> Images {
                         "/containerd.services.images.v1.Images/Update",
                         unary!(update),
                     )
-                    .route(
-                        "/containerd.services.images.v1.Images/Delete",
-                        unary!(delete),
-                    )
+                    .route("/containerd.services.images.v1.Images/Delete", {
+                        let images = images.clone();
+                        let service =
+                            Unary(move |request| delete(&images, on_delete.as_deref(), request));
+                        post(|req: HttpRequest| async move {
+                            Grpc::new(ProstCodec::default()).unary(service, req).await
+                        })
+                    })
                     .route(
                         "/containerd.services.content.v1.Content/List",
                         post(|req: HttpRequest| async move {

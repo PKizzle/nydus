@@ -312,7 +312,9 @@ impl SidecarLocator {
         };
         let _guard = stage_lock.lock().await;
 
-        let work_dir = self.stage_root.join(slug_for_digest(manifest_digest));
+        let slug = slug_for_digest(manifest_digest)
+            .ok_or_else(|| anyhow!("manifest digest {manifest_digest:?} is no sha256 digest"))?;
+        let work_dir = self.stage_root.join(slug);
         let backend_dir = work_dir.join("backend");
         let stage_dir = work_dir.join("stage");
         std::fs::create_dir_all(&backend_dir)
@@ -828,13 +830,16 @@ fn split_synthetic_ref(synthetic_ref: &str) -> Option<(String, String, String)> 
     Some((host.to_string(), repo.to_string(), tag.to_string()))
 }
 
-/// Per-manifest slug for staging dirs. Uses the bare hex (no `sha256:`
-/// prefix) so the resulting path is short and `ls`-friendly.
-fn slug_for_digest(manifest_digest: &str) -> String {
+/// Per-manifest slug for staging dirs: the first 16 digits of the bare hex (no `sha256:`
+/// prefix), so the resulting path is short and `ls`-friendly. `None` unless the digest is a
+/// sha256 digest (64 lowercase hex digits, prefixed or not); sidecar record names come from any
+/// containerd client.
+pub(crate) fn slug_for_digest(manifest_digest: &str) -> Option<String> {
     let hex = strip_sha256(manifest_digest);
     // 16 chars is plenty for collision avoidance in the per-manifest scratch
     // namespace; the full digest already lives in the auto-accel manifest.
-    hex[..hex.len().min(16)].to_string()
+    (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| hex[..16].to_string())
 }
 
 /// Top-level "owns" wrapper for the sidecar locator + the result of one
@@ -868,12 +873,27 @@ impl AutoAccelDiscovery {
     /// still points at the manifest just found broken) and the sidecar is
     /// resolved again, which pulls it from a peer. Without a peer this is
     /// `Ok(None)`: the caller serves overlay and enqueues a conversion.
-    pub async fn resolve(&self, manifest_digest: &str) -> Result<Option<StagedSidecar>> {
+    ///
+    /// The record roots the blobs a live mount's daemon rebuild reopens, so it is kept while
+    /// `in_use` says a live mount serves the sidecar's work dir; the caller then serves overlay.
+    pub async fn resolve(
+        &self,
+        manifest_digest: &str,
+        in_use: impl AsyncFnOnce() -> bool,
+    ) -> Result<Option<StagedSidecar>> {
         let Some(manifest) = self.locator.resolve_or_pull(manifest_digest).await? else {
             return Ok(None);
         };
         match self.locator.stage(manifest_digest, &manifest).await {
             Err(e) if e.is::<MissingSidecarBlob>() => {
+                if in_use().await {
+                    warn!(
+                        subject = manifest_digest,
+                        error = %e,
+                        "auto-accel sidecar lost a blob; keeping its record, which a live mount uses"
+                    );
+                    return Ok(None);
+                }
                 warn!(
                     subject = manifest_digest,
                     error = %e,
@@ -937,11 +957,15 @@ mod tests {
 
     #[test]
     fn slug_for_digest_strips_prefix_and_truncates() {
-        assert_eq!(
-            slug_for_digest("sha256:abcdef1234567890abcdef1234567890"),
-            "abcdef1234567890"
-        );
-        assert_eq!(slug_for_digest("abc"), "abc");
+        let hex = format!("abcdef1234567890{}", "0".repeat(48));
+        let slug = Some("abcdef1234567890".to_string());
+        assert_eq!(slug_for_digest(&format!("sha256:{hex}")), slug);
+        assert_eq!(slug_for_digest(&hex), slug);
+        // Only a sha256 digest has a slug: short, upper-case or non-ASCII names do not, and
+        // never panic.
+        assert_eq!(slug_for_digest("abc"), None);
+        assert_eq!(slug_for_digest(&hex.to_uppercase()), None);
+        assert_eq!(slug_for_digest(&"é".repeat(32)), None);
     }
 
     /// `split_synthetic_ref` is the producer/consumer contract for the
@@ -1364,9 +1388,9 @@ mod tests {
     }
 
     /// A sidecar record that lost a blob it roots is dropped on the first
-    /// resolve, so the image is pulled from a peer or converted again instead
-    /// of failing every Prepare. A dangling `backend/` link from an earlier
-    /// staging is replaced once the blobs are back.
+    /// resolve no live mount uses it, so the image is pulled from a peer or
+    /// converted again instead of failing every Prepare. A dangling `backend/`
+    /// link from an earlier staging is replaced once the blobs are back.
     #[test]
     fn resolve_drops_a_record_with_a_missing_blob_and_restages_later() {
         use crate::auto_zran::{
@@ -1421,9 +1445,18 @@ mod tests {
             AutoAccelDiscovery::new(client.clone(), dir.path(), &PeerMirrorConfig::default());
         let runtime = compio::runtime::Runtime::new().unwrap();
 
+        // While a live mount uses the sidecar, its record still roots that mount's blobs.
         assert!(
             runtime
-                .block_on(discovery.resolve(&subject))
+                .block_on(discovery.resolve(&subject, async || true))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(images.lock().unwrap().len(), 1, "a used record is dropped");
+
+        assert!(
+            runtime
+                .block_on(discovery.resolve(&subject, async || false))
                 .unwrap()
                 .is_none()
         );
@@ -1439,14 +1472,14 @@ mod tests {
         let backend = dir
             .path()
             .join("auto-accel")
-            .join(slug_for_digest(&subject))
+            .join(slug_for_digest(&subject).unwrap())
             .join("backend");
         std::fs::create_dir_all(&backend).unwrap();
         let link = backend.join(strip_sha256(&index));
         std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
 
         let staged = runtime
-            .block_on(discovery.resolve(&subject))
+            .block_on(discovery.resolve(&subject, async || false))
             .unwrap()
             .unwrap();
         assert_eq!(staged.backend_dir, backend);
