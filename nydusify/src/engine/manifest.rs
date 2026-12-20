@@ -251,7 +251,7 @@ pub fn find_bootstrap_layer(manifest: &Manifest) -> Option<&Descriptor> {
 
 /// Whether `layer` is a nydus data-blob layer (media type
 /// `...layer.nydus.blob.v1` or the `nydus-blob` annotation).
-fn is_nydus_data_layer(layer: &Descriptor) -> bool {
+pub(crate) fn is_nydus_data_layer(layer: &Descriptor) -> bool {
     layer.media_type == MEDIA_TYPE_NYDUS_BLOB
         || layer
             .annotations
