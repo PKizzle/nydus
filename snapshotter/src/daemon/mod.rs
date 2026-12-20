@@ -2436,12 +2436,13 @@ impl DaemonSupervisor {
                         fs::create_dir_all(&stage_dir)
                             .with_context(|| format!("failed to create {}", stage_dir.display()))?;
                         // A view staged and checked before is mounted as it is.
-                        let staged = source_digest(&source)
-                            .and_then(|digest| staged_view_is_current(&digest, &stage_dir))
-                            .with_context(|| {
+                        let digest = source_digest(&source)
+                            .with_context(|| format!("failed to read {}", source.display()))?;
+                        let staged =
+                            staged_view_is_current(&digest, &stage_dir).with_context(|| {
                                 format!("failed to check the view in {}", stage_dir.display())
                             })?;
-                        match (!staged).then(|| build_view(&viewer, &source, &stage_dir)) {
+                        match (!staged).then(|| build_view(&viewer, &source, digest, &stage_dir)) {
                             None => {}
                             Some(Ok(view)) => trial_view = Some(view),
                             Some(Err(NodeViewError::Refused(why))) => {
@@ -4017,17 +4018,18 @@ fn view_error(e: impl Into<anyhow::Error>, what: &str) -> NodeViewError {
     }
 }
 
-/// Build the node view of `src` with `viewer` in a scratch dir of `stage_dir`, the only place the
-/// subprocess may write (never the stage dir itself, which holds the caches), and check it here:
-/// the fingerprints it stores must be exactly those this process computes from its chunk table,
-/// and a kernel mount must read it exactly.
+/// Build the node view of `src`, whose SHA-256 is `source_digest`, with `viewer` in a scratch
+/// dir of `stage_dir`, the only place the subprocess may write (never the stage dir itself,
+/// which holds the caches), and check it here: the fingerprints it stores must be exactly those
+/// this process computes from its chunk table, and a kernel mount must read it exactly. These
+/// checks are the only ones: the subprocess is untrusted and does not check its own output.
 fn build_view(
     viewer: &crate::local_accel::LocalAccelConfig,
     src: &Path,
+    source_digest: String,
     stage_dir: &Path,
 ) -> std::result::Result<BuiltView, NodeViewError> {
-    let source_digest =
-        source_digest(src).with_context(|| format!("failed to read {}", src.display()))?;
+    let started = std::time::Instant::now();
     let scratch = tempfile::Builder::new()
         .prefix("view.")
         .tempdir_in(stage_dir)
@@ -4052,16 +4054,26 @@ fn build_view(
     let config = Arc::new(nydus_api::ConfigV2::default());
     let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(&path, config, false)
         .map_err(|e| view_error(e, "the node view does not load"))?;
-    nydus_rafs::metadata::kernel_layout::check_node_view(&rs, &path).map_err(|e| {
-        view_error(
-            e,
-            "the node view stores other fingerprints than its chunks give",
-        )
-    })?;
+    let fingerprinted =
+        nydus_rafs::metadata::kernel_layout::check_node_view(&rs, &path).map_err(|e| {
+            view_error(
+                e,
+                "the node view stores other fingerprints than its chunks give",
+            )
+        })?;
     match source_unfit(FsDriverType::Fanotify, &path, nydus_utils::host_page_size())
         .map_err(|e| view_error(e, "cannot check the node view"))?
     {
-        None => Ok(view),
+        None => {
+            info!(
+                source = %src.display(),
+                size,
+                fingerprinted,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "built and checked the node view"
+            );
+            Ok(view)
+        }
         Some(Unfit::Final(r) | Unfit::Layout(r)) => Err(NodeViewError::Refused(format!(
             "the node view is unfit for a kernel mount: {r}"
         ))),
@@ -4114,7 +4126,7 @@ fn stage_mount_source(
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    match trial.map_or_else(|| build_view(viewer, src, stage_dir), Ok) {
+    match trial.map_or_else(|| build_view(viewer, src, digest, stage_dir), Ok) {
         Ok(view) => {
             VIEW_STAGING[1].fetch_add(1, Ordering::Relaxed);
             nydus_service::erofs_folio::pad_to_page_size(&view.path())?;
@@ -5829,6 +5841,35 @@ mod tests {
         }
     }
 
+    /// The subprocess does not check what it writes, so this process must: a view whose inodes
+    /// store none of the fingerprints their chunks give (here the source copied as is) is
+    /// refused, and nothing of it is left in the stage dir.
+    #[test]
+    fn build_view_refuses_a_view_the_subprocess_did_not_fingerprint() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let texture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/texture/bootstrap");
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        fs::copy(texture.join("rafs-v6-2.2.boot"), &src).unwrap();
+        let stage = dir.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        // Called as `nydus-image node-view -B <target> <source>`.
+        let tool = dir.path().join("nydus-image");
+        fs::write(&tool, "#!/bin/sh\ncp \"$4\" \"$3\"\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let digest = source_digest(&src).unwrap();
+        match build_view(&viewer(&tool), &src, digest, &stage) {
+            Err(NodeViewError::Refused(why)) => {
+                assert!(why.contains("stores other fingerprints"), "{why}")
+            }
+            Err(NodeViewError::Failed(e)) => panic!("refused as an I/O error: {e:#}"),
+            Ok(_) => panic!("an unfingerprinted view was accepted"),
+        }
+        assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
+    }
+
     /// With sharing off, a fit image is staged as a padded copy and no view is built; one whose
     /// view cannot be built takes a copy too, unless it is unfit itself.
     #[test]
@@ -6165,7 +6206,8 @@ mod tests {
         assert!(!is_staged_from(&other, &stage).unwrap());
 
         // A view built for the eligibility decision is staged as it is.
-        let trial = build_view(&viewer(&nydus_image), &src, &stage).unwrap();
+        let digest = source_digest(&src).unwrap();
+        let trial = build_view(&viewer(&nydus_image), &src, digest, &stage).unwrap();
         let trial_path = trial.path();
         assert!(
             stage_mount_source(&viewer(&nydus_image), &src, &stage, true, Some(trial)).unwrap()
