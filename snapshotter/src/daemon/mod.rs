@@ -4050,14 +4050,19 @@ fn build_view(
     let path = view.path();
 
     let config = Arc::new(nydus_api::ConfigV2::default());
-    let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(&path, config, false)
-        .map_err(|e| view_error(e, "the node view does not load"))?;
-    nydus_rafs::metadata::kernel_layout::check_node_view(&rs, &path).map_err(|e| {
-        view_error(
-            e,
-            "the node view stores other fingerprints than its chunks give",
-        )
-    })?;
+    crate::source::contain_parse(
+        || {
+            let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(&path, config, false)
+                .map_err(|e| view_error(e, "the node view does not load"))?;
+            nydus_rafs::metadata::kernel_layout::check_node_view(&rs, &path).map_err(|e| {
+                view_error(
+                    e,
+                    "the node view stores other fingerprints than its chunks give",
+                )
+            })
+        },
+        || NodeViewError::Refused("the node view check panicked".to_string()),
+    )?;
     match source_unfit(FsDriverType::Fanotify, &path, nydus_utils::host_page_size())
         .map_err(|e| view_error(e, "cannot check the node view"))?
     {
@@ -5177,8 +5182,12 @@ fn source_unfit(
         ))));
     }
     let config = Arc::new(nydus_api::ConfigV2::default());
-    let (sb, _) = RafsSuper::load_from_file(bootstrap, config, false)
-        .with_context(|| format!("failed to load bootstrap {}", bootstrap.display()))?;
+    // A panic loading it is an error, not a reason: FUSE would load it the same way.
+    let (sb, _) = crate::source::contain_parse(
+        || RafsSuper::load_from_file(bootstrap, config, false).map_err(anyhow::Error::new),
+        || anyhow::anyhow!("the bootstrap parser panicked"),
+    )
+    .with_context(|| format!("failed to load bootstrap {}", bootstrap.display()))?;
     if !sb.meta.is_v6() {
         return Ok(Some(Unfit::Final("RAFS v5 bootstrap".to_string())));
     }
@@ -5193,12 +5202,16 @@ fn source_unfit(
             "bootstrap has no EROFS device table".to_string(),
         )));
     }
-    match sb.check_v6_block_addrs(bootstrap) {
-        Ok(()) => Ok(None),
-        Err(e @ RafsError::InvalidMetadata(_)) => Ok(Some(Unfit::Layout(format!(
+    // FUSE never runs this check, so a panic in it leaves FUSE to serve the image.
+    match crate::source::contain_parse(|| Ok(sb.check_v6_block_addrs(bootstrap)), || ()) {
+        Err(()) => Ok(Some(Unfit::Final(
+            "the chunk layout check panicked".to_string(),
+        ))),
+        Ok(Ok(())) => Ok(None),
+        Ok(Err(e @ RafsError::InvalidMetadata(_))) => Ok(Some(Unfit::Layout(format!(
             "chunk layout a kernel mount would misread: {e}"
         )))),
-        Err(e) => Err(anyhow::Error::new(e).context(format!(
+        Ok(Err(e)) => Err(anyhow::Error::new(e).context(format!(
             "failed to check the chunk layout of {}",
             bootstrap.display()
         ))),
@@ -6386,6 +6399,32 @@ mod tests {
         assert_eq!(
             supervisor.failover_state_path("abc-app"),
             PathBuf::from("/var/lib/nydus/daemons/abc-app/upgrade.state"),
+        );
+    }
+
+    /// A panic parsing an untrusted bootstrap fails that image instead of aborting the process:
+    /// loading it is an error, as FUSE would load it the same way, and a panic in the layout
+    /// check, which FUSE never runs, leaves the image to FUSE.
+    #[test]
+    fn a_bootstrap_parser_panic_fails_the_image_not_the_process() {
+        let v6 = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/texture/bootstrap/rafs-v6-2.2.boot");
+        crate::source::tests::panic_at_parse(1);
+        let loaded = source_unfit(FsDriverType::Fanotify, &v6, 4096);
+        assert!(
+            format!("{:#}", loaded.unwrap_err()).contains("panicked"),
+            "a load panic is an error"
+        );
+        crate::source::tests::panic_at_parse(2);
+        let checked = source_unfit(FsDriverType::Fanotify, &v6, 4096).unwrap();
+        assert!(
+            matches!(&checked, Some(Unfit::Final(r)) if r.contains("panicked")),
+            "{checked:?}"
+        );
+        // Nothing is left behind: the next check of the same image is unaffected.
+        assert_eq!(
+            source_unfit(FsDriverType::Fanotify, &v6, 4096).unwrap(),
+            None
         );
     }
 

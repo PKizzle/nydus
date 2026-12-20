@@ -88,6 +88,8 @@ pub enum TrustError {
     UnboundBlob(String),
     #[error("read the bootstrap blob table")]
     Bootstrap(#[source] nydus_rafs::RafsError),
+    #[error("the bootstrap parser panicked reading the blob table")]
+    BootstrapPanicked,
     #[error("fetch cosign signature")]
     Registry(#[source] RegistryError),
 }
@@ -315,9 +317,15 @@ pub async fn verify_referrer(
 /// nothing about blobs it does not name. zran blobs also fetch a separate
 /// index blob, named by its meta digest, which must be listed too.
 pub fn check_blob_binding(bootstrap: &Path, allowed: &HashSet<String>) -> Result<(), TrustError> {
-    let (rs, _) = RafsSuper::load_from_file(bootstrap, Arc::new(ConfigV2::default()), false)
-        .map_err(TrustError::Bootstrap)?;
-    for blob in rs.superblock.get_blob_infos() {
+    let blobs = super::contain_parse(
+        || {
+            RafsSuper::load_from_file(bootstrap, Arc::new(ConfigV2::default()), false)
+                .map(|(rs, _)| rs.superblock.get_blob_infos())
+                .map_err(TrustError::Bootstrap)
+        },
+        || TrustError::BootstrapPanicked,
+    )?;
+    for blob in blobs {
         let mut ids = vec![blob.raw_blob_id().to_string()];
         if blob.has_feature(BlobFeatures::SEPARATE)
             && !blob.has_feature(BlobFeatures::INLINED_FS_META)
@@ -492,6 +500,12 @@ mod tests {
         ));
         let allowed: HashSet<String> = [listed.to_string()].into();
         check_blob_binding(&fixture_bootstrap(), &allowed).expect("listed blob binds");
+        // A parser panic refuses the referrer instead of aborting the process.
+        crate::source::tests::panic_at_parse(1);
+        assert!(matches!(
+            check_blob_binding(&fixture_bootstrap(), &allowed),
+            Err(TrustError::BootstrapPanicked)
+        ));
     }
 
     /// A zran bootstrap reads the gzip layer and its separate index blob; both
