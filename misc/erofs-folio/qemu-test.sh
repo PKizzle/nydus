@@ -29,6 +29,8 @@
 #                (`cargo test --release --target aarch64-unknown-linux-musl -p <crate> --lib
 #                --no-run`); the service tests' fixtures are copied to the path of this checkout,
 #                which must be the one the binaries were built in
+#   BLOCK_SIZE   optional EROFS block size for the FANOTIFY_TESTS scripts that take one
+#                (default 4096); at most the guest's page size
 #   EXPECT_PAGE_SIZE  optional page size in KiB the guest kernel must use
 #   QEMU_TIMEOUT seconds the guest may run (default 300)
 #
@@ -81,6 +83,7 @@ if [ -n "${FANOTIFY_TESTS:-}" ]; then
     chmod +x "$ROOT/bin/cargo-prebuilt"
   fi
   echo "$FANOTIFY_TESTS" > "$ROOT/tests/list"
+  echo "${BLOCK_SIZE:-4096}" > "$ROOT/tests/block_size"
 fi
 if [ -n "${MODULES_TAR:-}" ]; then
   ko=$(tar tf "$MODULES_TAR" | grep '/kernel/fs/erofs/erofs\.ko')
@@ -129,7 +132,7 @@ for t in $(cat /tests/list 2>/dev/null); do
     borrow-test) pass="==== CACHE BORROWING: PASS ====" ;;
     *) pass="unknown test $t" ;;
   esac
-  ROOT=/ext/$t NYDUSD=/bin/nydusd NYDUS_IMAGE=/bin/nydus-image \
+  ROOT=/ext/$t NYDUSD=/bin/nydusd NYDUS_IMAGE=/bin/nydus-image BLOCK_SIZE=$(cat /tests/block_size) \
     MMAP_CAT=$([ -x /bin/mmap-cat ] && echo /bin/mmap-cat) \
     STORAGE_TEST_BIN=$([ -x /bin/storage-tests ] && echo /bin/storage-tests) \
     SERVICE_TEST_BIN=$([ -x /bin/service-tests ] && echo /bin/service-tests) \
