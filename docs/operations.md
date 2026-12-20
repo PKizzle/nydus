@@ -197,6 +197,13 @@ New containers of such an image get overlay until the sidecar is pulled from a p
 again. A daemon that never loaded a layer's blob meta, or whose gzip layer is gone too, is
 detached at restart, and its containers fail until kubelet restarts them.
 
+`nydus_snapshotter_zstd_decoder_starts_total` counts the zstd decoders started at the start of a
+context too large to decode in memory, which is a whole single-frame zstd layer: one per context's
+first read, plus one per read behind every decoder's position, which starts over from the frame
+start. `nydus_snapshotter_zstd_skipped_bytes_total` counts the bytes decoded and discarded on the
+way to a read's offset. Their rates show what single-frame layers cost in CPU; multi-frame zstd
+layers and gzip do not appear in them.
+
 ## Stage retention
 
 With `[snapshotter.cache] retention = true`, the node view and caches of a released fanotify image

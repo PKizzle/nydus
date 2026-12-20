@@ -1117,6 +1117,23 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
         push_metric(&mut body, name, value);
     }
 
+    let zstd = nydus_utils::compress::zstd_frames::cursor_counters();
+    for (name, help, value) in [
+        (
+            "nydus_snapshotter_zstd_decoder_starts_total",
+            "Decoders started at the start of a zstd context too large to decode in memory (a single-frame layer): first reads plus restarts for reads no decoder could continue.",
+            zstd.starts,
+        ),
+        (
+            "nydus_snapshotter_zstd_skipped_bytes_total",
+            "Bytes decoded and discarded to reach a read's offset inside such a zstd context.",
+            zstd.skipped_bytes,
+        ),
+    ] {
+        body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
+        push_metric(&mut body, name, value);
+    }
+
     body.push_str("# HELP nydusd_counts The counts of nydus daemon.\n");
     body.push_str("# TYPE nydusd_counts gauge\n");
     push_labeled_metric(

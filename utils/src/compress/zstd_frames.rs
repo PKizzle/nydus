@@ -16,6 +16,7 @@
 //! layer, which [`ZstdStreamCursor`] serves by decoding forward.
 
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
@@ -27,6 +28,27 @@ const INPUT_BUF_SIZE: usize = 64 * 1024;
 
 /// Largest window accepted, as `log2`: libzstd's default limit for streaming decoders.
 const WINDOW_LOG_MAX: u32 = 27;
+
+static DECODER_STARTS: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Process totals of [`ZstdStreamCursor`] decoding, for metrics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZstdCursorCounters {
+    /// Decoders started at a context start: one per first read of a context, plus one per read
+    /// that no existing decoder could continue.
+    pub starts: u64,
+    /// Bytes decoded and discarded to reach a read's offset.
+    pub skipped_bytes: u64,
+}
+
+/// The cursor decoding totals of this process.
+pub fn cursor_counters() -> ZstdCursorCounters {
+    ZstdCursorCounters {
+        starts: DECODER_STARTS.load(Ordering::Relaxed),
+        skipped_bytes: SKIPPED_BYTES.load(Ordering::Relaxed),
+    }
+}
 
 /// Whether `buf` starts with a zstd frame or a zstd skippable frame.
 pub fn is_zstd_magic(buf: &[u8]) -> bool {
@@ -374,6 +396,7 @@ impl ZstdStreamCursor {
                     "zstd context range overflows the blob offset space",
                 )
             })?;
+        DECODER_STARTS.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             ctx_in_offset: ctx.in_offset,
             ctx_in_end,
@@ -422,6 +445,9 @@ impl ZstdStreamCursor {
         while skipped.is_ok() && self.out_pos < offset {
             let want = ((offset - self.out_pos) as usize).min(scratch.len());
             skipped = self.decode_into(&mut scratch[..want], read_at);
+            if skipped.is_ok() {
+                SKIPPED_BYTES.fetch_add(want as u64, Ordering::Relaxed);
+            }
         }
         self.scratch = scratch;
         skipped?;
@@ -616,6 +642,7 @@ mod tests {
             io::Result::Ok(n)
         };
 
+        let before = cursor_counters();
         let mut cursor = None;
         let mut buf = vec![0u8; 4096];
         for offset in [2 * 1024 * 1024, 2 * 1024 * 1024 + 4096, 100, 2_500_000] {
@@ -625,6 +652,15 @@ mod tests {
         // Forward reads reuse the decoder: the first two reads fetch the input once, the
         // backward read restarts at the context start.
         assert!(reads.get() < 3 * stream.len() as u64);
+        // Other tests decode concurrently, so the process totals grow by at least this much.
+        let after = cursor_counters();
+        assert!(
+            after.starts - before.starts >= 2,
+            "first read and the backward read"
+        );
+        // Skips: to 2 MiB, none, to 100 after the restart, then from 100 + 4096 to 2_500_000.
+        let skipped = 2 * 1024 * 1024 + 100 + (2_500_000 - 4196);
+        assert!(after.skipped_bytes - before.skipped_bytes >= skipped);
 
         let mut past_end = vec![0u8; 4096];
         let end = plain.len() as u64 - 100;
