@@ -2743,21 +2743,40 @@ impl DaemonSupervisor {
         )
         .await;
         self.unswept.lock().unwrap().extend(unswept);
-        let records = self.read_persisted_records();
+        // A live mount whose record cannot be read looks recordless: its fd is not reclaimed.
+        let (records, complete) = match self.try_read_persisted_records() {
+            Ok(read) => {
+                let complete = read.complete();
+                (read.records, complete)
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to read daemon records directory");
+                (Vec::new(), false)
+            }
+        };
         let by_slug: HashMap<&str, &DaemonStatusRecord> = records
             .iter()
             .filter(|r| r.live)
             .map(|r| (r.slug.as_str(), r))
             .collect();
+        let reclaim = reclaimable_parked(stored.keys().map(String::as_str), &by_slug, complete);
 
         let mut restored = 0;
         for (slug, fds) in &stored {
             let Some(record) = by_slug.get(slug.as_str()) else {
-                warn!(
-                    slug,
-                    "preserved fd has no live daemon record; reclaiming the orphaned mount"
-                );
-                self.reclaim_unadoptable_fd(slug);
+                if reclaim.contains(&slug.as_str()) {
+                    warn!(
+                        slug,
+                        "preserved fd has no live daemon record; reclaiming the orphaned mount"
+                    );
+                    self.reclaim_unadoptable_fd(slug);
+                } else {
+                    warn!(
+                        slug,
+                        "preserved fd has no readable live daemon record, and some record cannot \
+                         be read or decoded; leaving it parked"
+                    );
+                }
                 continue;
             };
             // Newest parked generation wins: stores written by builds that
@@ -3697,6 +3716,19 @@ impl PersistedRecords {
     pub fn complete(&self) -> bool {
         self.unreadable == 0 && self.undecodable == 0
     }
+}
+
+/// The parked slugs without a live record whose fd and mount `restore_from_store` reclaims:
+/// none unless every record was read (`records_complete`), since one that was not may be theirs.
+fn reclaimable_parked<'a>(
+    parked: impl IntoIterator<Item = &'a str>,
+    live: &HashMap<&str, &DaemonStatusRecord>,
+    records_complete: bool,
+) -> Vec<&'a str> {
+    parked
+        .into_iter()
+        .filter(|slug| records_complete && !live.contains_key(slug))
+        .collect()
 }
 
 /// The start gap of a daemon of the image whose record is `previous`, starting at `now`: learned
@@ -8059,6 +8091,17 @@ mod tests {
         let record: DaemonStatusRecord = serde_json::from_value(value).unwrap();
         assert!(record.holder_keys.is_empty());
         assert_eq!(restored_holder_state(&record), (1, HashSet::new()));
+    }
+
+    /// A parked fd without a live record is reclaimed only when every record was read: a
+    /// record that cannot be read or decoded may be its live mount.
+    #[test]
+    fn parked_fds_without_a_record_are_kept_while_a_record_is_unreadable() {
+        let record = sample_record(PathBuf::from("/tmp/bootstrap"));
+        let live = HashMap::from([(record.slug.as_str(), &record)]);
+        let parked = [record.slug.as_str(), "lost"];
+        assert_eq!(reclaimable_parked(parked, &live, true), ["lost"]);
+        assert!(reclaimable_parked(parked, &live, false).is_empty());
     }
 
     #[test]

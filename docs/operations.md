@@ -136,9 +136,13 @@ tracked inside the sysctl controller and are unreachable from the TCP handler, s
 `nydus_snapshotter_daemon_records_unreadable` and `nydus_snapshotter_daemon_records_undecodable`
 count the files under `daemons/records/` that the last read could not read (`failed to read daemon
 record`, logged with the errno) and could not decode (`failed to decode daemon record`). Each such
-record may be a live mount, so while either is non-zero, cache GC and the stale daemon dir sweep
-do nothing and log why. Move the named file out of `daemons/records/` (or fix its permissions) to
-let them run again; a live mount whose record is moved away is no longer rebuilt after a restart.
+record may be a live mount, so while either is non-zero, cache GC and the stale daemon dir sweep do
+nothing and log why (retention eviction and record pruning still run on the records that decode),
+`snapshotter_cache_blobs_in_use` is left out of `/metrics`, and a restart leaves a parked fd
+without a readable record parked instead of reclaiming its mount. Repair the named file (fix its
+permissions, or restore it from a copy) to let them run again. Do not move it aside while its mount
+is live: the mount then has no record, so the next restart reclaims its parked fd and detaches the
+mount. If the record cannot be repaired, stop the pods using that mount first, then remove it.
 
 `snapshotter_auto_accel_sidecar_records` and `snapshotter_auto_accel_sidecar_records_pinned` count
 the auto-accel sidecar image records, and those carrying CRI's pin label, as of the reconciler's
