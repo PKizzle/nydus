@@ -278,6 +278,8 @@ impl SnapshotterMetrics {
         self.render_auto_zran(&mut out);
         render_containerd_reachable(&mut out, crate::containerd_grpc::containerd_reachable());
         render_cgroup_pressure(&mut out, Path::new("/"));
+        #[cfg(target_os = "linux")]
+        render_fanotify_responses(&mut out, nydus_service::fanotify::response_counts());
         out
     }
 
@@ -804,6 +806,37 @@ fn render_containerd_reachable(out: &mut String, reachable: Option<bool>) {
     }
 }
 
+/// Render the fanotify permission responses of every live daemon, summed per daemon slug (the
+/// directory above its mountpoint). Series that are still zero are left out.
+#[cfg(target_os = "linux")]
+fn render_fanotify_responses(out: &mut String, rows: Vec<nydus_service::fanotify::ResponseCount>) {
+    const NAME: &str = "nydus_snapshotter_fanotify_responses_total";
+    let mut by_slug: BTreeMap<(String, &str, &str), u64> = BTreeMap::new();
+    for (mountpoint, verdict, errno, count) in rows {
+        let slug = mountpoint
+            .parent()
+            .and_then(Path::file_name)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        *by_slug.entry((slug, verdict, errno)).or_default() += count;
+    }
+    let _ = writeln!(
+        out,
+        "# HELP {NAME} Fanotify pre-content events answered, by daemon slug, verdict (allow; deny; deny_failed, by a failed handler) and errno of a denial."
+    );
+    let _ = writeln!(out, "# TYPE {NAME} counter");
+    for ((slug, verdict, errno), count) in by_slug {
+        if count > 0 {
+            push_labeled_metric(
+                out,
+                NAME,
+                &[(&slug, "slug"), (verdict, "verdict"), (errno, "errno")],
+                count,
+            );
+        }
+    }
+}
+
 fn push_help_gauge(out: &mut String, name: &str, help: &str) {
     let _ = writeln!(out, "# HELP {name} {help}");
     let _ = writeln!(out, "# TYPE {name} gauge");
@@ -995,6 +1028,35 @@ mod tests {
         );
     }
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fanotify_responses_are_summed_per_slug_without_zero_series() {
+        let mnt = |slug: &str| std::path::PathBuf::from(format!("/r/daemons/{slug}/mnt"));
+        let mut out = String::new();
+        render_fanotify_responses(
+            &mut out,
+            vec![
+                (mnt("a"), "allow", "", 5),
+                (mnt("a"), "deny", "EIO", 2),
+                (mnt("a"), "deny", "ENOSPC", 0),
+                // A healed daemon's old and new handler, for a moment both live.
+                (mnt("a"), "deny", "EIO", 1),
+                (mnt("b"), "deny_failed", "EIO", 7),
+            ],
+        );
+        assert!(out.contains("# TYPE nydus_snapshotter_fanotify_responses_total counter"));
+        assert!(out.contains(
+            r#"nydus_snapshotter_fanotify_responses_total{slug="a",verdict="allow",errno=""} 5"#
+        ));
+        assert!(out.contains(
+            r#"nydus_snapshotter_fanotify_responses_total{slug="a",verdict="deny",errno="EIO"} 3"#
+        ));
+        assert!(out.contains(
+            r#"nydus_snapshotter_fanotify_responses_total{slug="b",verdict="deny_failed",errno="EIO"} 7"#
+        ));
+        assert!(!out.contains("ENOSPC"));
+    }
 
     #[test]
     fn tcp_metrics_body_reuses_render_prometheus() {

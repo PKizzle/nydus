@@ -221,6 +221,23 @@ The gauges appear once a retention pass has run. `GET /api/v1/daemons` lists the
 of retained (and evicted) stages with `live: false`; `updated_at` is the stop time, and
 `released_at` the time of the release, and `start_gap` the image's learned start gap in seconds.
 
+## Fanotify responses
+
+Every pre-content event a fanotify daemon answers is counted, on both `/metrics` endpoints:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `nydus_snapshotter_fanotify_responses_total{slug,verdict,errno}` | counter | events answered by the daemon of `daemons/<slug>`: `verdict="allow"`; `verdict="deny"` with the errno it denied with (`EIO`, `ENOSPC`, `EDQUOT`), for an event the daemon could not fill or that failed validation; `verdict="deny_failed"` (`EIO`) for every event of a failed handler waiting to be replaced |
+
+A series appears with its first count. The counts start at zero for each handler, so a restart, a
+takeover or a heal resets them; use `rate()` or `increase()`. A denied read is an `EIO` in a
+container (EROFS reports every denial as `EIO`), and an `mmap` reader of a page that cannot be
+filled gets `SIGBUS`, so any sustained denial rate is worth an alert, for example
+`sum by (verdict, errno) (rate(nydus_snapshotter_fanotify_responses_total{verdict!="allow"}[5m])) > 0`
+held for 10 minutes. A serving handler also logs each denial (`failed to serve pre-content event`), but a flood
+of them can exceed journald's per-unit rate limit, which then drops every other line of the unit
+too.
+
 ## Cache borrowing
 
 With `[snapshotter.cache] borrow = true`, a daemon fills a chunk its image misses from another

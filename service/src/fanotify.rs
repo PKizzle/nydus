@@ -28,8 +28,8 @@ use std::io::{ErrorKind, Result};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, LazyLock, Mutex, RwLock, Weak};
 
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token, Waker};
@@ -224,6 +224,73 @@ fn deny_errno_for(e: &std::io::Error) -> libc::c_int {
     }
 }
 
+/// The errnos a handler denies with, as [`ResponseCounts`] counts them; any other is counted as
+/// `EIO`, the errno the kernel falls back to.
+const DENY_ERRNOS: [(libc::c_int, &str); 3] = [
+    (libc::EIO, "EIO"),
+    (libc::ENOSPC, "ENOSPC"),
+    (libc::EDQUOT, "EDQUOT"),
+];
+
+/// How many permission events one handler answered, by verdict.
+#[derive(Default)]
+struct ResponseCounts {
+    allowed: AtomicU64,
+    /// Denied while serving, indexed like [`DENY_ERRNOS`].
+    denied: [AtomicU64; DENY_ERRNOS.len()],
+    /// Denied, with `EIO`, by a failed handler.
+    denied_failed: AtomicU64,
+}
+
+impl ResponseCounts {
+    fn record(&self, response: u32, failed: bool) {
+        let counter = if response == FAN_ALLOW {
+            &self.allowed
+        } else if failed {
+            &self.denied_failed
+        } else {
+            let errno = ((response >> 24) & 0xff) as libc::c_int;
+            let slot = DENY_ERRNOS.iter().position(|(e, _)| *e == errno);
+            &self.denied[slot.unwrap_or(0)]
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The response counts of every live handler, with its mountpoint.
+static RESPONSE_COUNTS: LazyLock<Mutex<Vec<(PathBuf, Weak<ResponseCounts>)>>> =
+    LazyLock::new(Default::default);
+
+/// One row of [`response_counts`]: the handler's mountpoint, the verdict (`allow`, `deny`, or
+/// `deny_failed` for a handler that failed and denies everything), the errno name of a denial
+/// (empty for `allow`), and how many events got that answer.
+pub type ResponseCount = (PathBuf, &'static str, &'static str, u64);
+
+/// How many permission events each live handler of this process answered, by verdict and
+/// errno. Counts start at zero for each handler, so a replaced handler starts over.
+pub fn response_counts() -> Vec<ResponseCount> {
+    let mut registry = RESPONSE_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    registry.retain(|(_, counts)| counts.strong_count() > 0);
+    let mut rows = Vec::new();
+    for (mountpoint, counts) in registry.iter() {
+        let Some(counts) = counts.upgrade() else {
+            continue;
+        };
+        let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        rows.push((mountpoint.clone(), "allow", "", load(&counts.allowed)));
+        for ((_, name), denied) in DENY_ERRNOS.iter().zip(&counts.denied) {
+            rows.push((mountpoint.clone(), "deny", *name, load(denied)));
+        }
+        rows.push((
+            mountpoint.clone(),
+            "deny_failed",
+            "EIO",
+            load(&counts.denied_failed),
+        ));
+    }
+    rows
+}
+
 /// Exactly-once owner of a permission event's fd between parse and answer.
 ///
 /// A pre-content permission event MUST be answered: an event that is dropped
@@ -323,6 +390,8 @@ pub struct FanotifyHandler {
     device_blobs: Vec<PathBuf>,
     /// EROFS `domain_id` to mount with `inode_share`, from the blobs' fanotify cache config.
     inode_share_domain: Option<String>,
+    /// Every answer this handler wrote, by verdict; listed by [`response_counts`].
+    responses: Arc<ResponseCounts>,
 }
 
 // Helper: open the blob directory and enumerate blob files.
@@ -962,7 +1031,14 @@ impl FanotifyHandler {
             device_blobs.push(device_path);
         }
 
+        let responses = Arc::new(ResponseCounts::default());
+        {
+            let mut registry = RESPONSE_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+            registry.retain(|(_, counts)| counts.strong_count() > 0);
+            registry.push((mp.to_path_buf(), Arc::downgrade(&responses)));
+        }
         Ok(FanotifyHandler {
+            responses,
             active: AtomicBool::new(true),
             failed: AtomicBool::new(false),
             #[cfg(test)]
@@ -1807,6 +1883,7 @@ impl FanotifyHandler {
 
     /// Answer `event_fd` on this handler's group; see [`write_response`].
     fn write_response(&self, event_fd: RawFd, response: u32) {
+        self.responses.record(response, self.is_failed());
         write_response(self.fan_fd.as_raw_fd(), event_fd, response);
     }
 
@@ -3383,6 +3460,45 @@ mod tests {
         h.handler.stop_and_seal();
         assert_eq!(h.response(), (fd, fan_deny_errno(libc::EIO)));
         h.stop();
+    }
+
+    /// Every answer is counted by verdict and errno, under the handler's mountpoint.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support copy_file_range")]
+    fn responses_are_counted_by_verdict_and_errno() {
+        let h = SocketHandler::start(1);
+        let counts = |verdict: &str, errno: &str| {
+            super::response_counts()
+                .into_iter()
+                .find(|(mnt, v, e, _)| {
+                    mnt == h.handler.mountpoint() && *v == verdict && *e == errno
+                })
+                .map(|(_, _, _, count)| count)
+        };
+        let allowed = event_fd();
+        h.send(&pre_access_event(allowed));
+        assert_eq!(h.response(), (allowed, FAN_ALLOW));
+        // An event that cannot be filled is denied, as a fill that fails validation is.
+        let denied = event_fd();
+        h.send(&event_header(denied, FAN_PRE_ACCESS, 0));
+        assert_eq!(h.response(), (denied, fan_deny_errno(libc::EIO)));
+        h.handler.fail(&"test");
+        let failed = event_fd();
+        h.send(&pre_access_event(failed));
+        assert_eq!(h.response(), (failed, fan_deny_errno(libc::EIO)));
+
+        assert_eq!(counts("allow", ""), Some(1));
+        assert_eq!(counts("deny", "EIO"), Some(1));
+        assert_eq!(counts("deny", "ENOSPC"), Some(0));
+        assert_eq!(counts("deny_failed", "EIO"), Some(1));
+        let mountpoint = h.handler.mountpoint().to_path_buf();
+        h.stop();
+        assert!(
+            super::response_counts()
+                .iter()
+                .all(|(mnt, ..)| *mnt != mountpoint),
+            "a dropped handler is no longer listed"
+        );
     }
 
     /// `FAN_Q_OVERFLOW` fails the whole handler: no worker serves the stream afterwards.
