@@ -245,6 +245,11 @@ pub trait RangeMap: Send + Sync {
         false
     }
 
+    /// How many chunks are not marked ready, if the map counts them.
+    fn not_ready_count(&self) -> Option<u32> {
+        None
+    }
+
     /// Record every ready chunk as checked against its digest with the data file at
     /// `data_stamp`, or with `None` that they are not.
     fn set_verified(&self, _data_stamp: Option<u64>) -> StorageResult<()> {

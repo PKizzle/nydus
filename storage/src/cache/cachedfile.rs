@@ -402,6 +402,8 @@ const DIGEST_MISMATCHES_TO_ESCALATE: u32 = 3;
 struct DigestTable {
     digests: Vec<Option<RafsDigest>>,
     extents: Vec<Option<(u64, u32)>>,
+    /// The chunks without an extent once `extents` is known: those no bootstrap references.
+    unreferenced: Vec<u32>,
 }
 
 impl BootstrapDigests {
@@ -493,6 +495,17 @@ impl BootstrapDigests {
                 .is_none_or(Option::is_none)
     }
 
+    /// Whether the `not_ready` chunks that are not ready are all unreferenced, telling with
+    /// `is_ready` whether a chunk is. `not_ready` must be counted first: a fill racing with
+    /// this only marks referenced chunks ready, which cannot make the answer wrong; a chunk
+    /// revoked meanwhile can, so callers hold revocations off.
+    fn only_unreferenced_unready(&self, not_ready: u32, is_ready: impl Fn(u32) -> bool) -> bool {
+        let table = self.table.read().unwrap();
+        !table.extents.is_empty()
+            && not_ready as usize <= table.unreferenced.len()
+            && table.unreferenced.iter().filter(|&&i| !is_ready(i)).count() == not_ready as usize
+    }
+
     /// Add `entries`, refusing all of them if one contradicts the digest or extent recorded for
     /// a chunk `is_ready` reports ready, and persist the digests before returning.
     fn merge(
@@ -519,6 +532,9 @@ impl BootstrapDigests {
             merged.digests[index] = Some(entry.digest);
             merged.extents[index] = Some(extent);
         }
+        merged.unreferenced = (0..merged.extents.len() as u32)
+            .filter(|&i| merged.extents[i as usize].is_none())
+            .collect();
         if merged == *table {
             return Ok(());
         }
@@ -1509,14 +1525,24 @@ impl BlobObject for FileCacheEntry {
         0
     }
 
+    /// Every chunk a bootstrap served from this cache references: the rest are never filled
+    /// (`fetch_range_uncompressed`) and never read as file data (`is_unreferenced`).
     fn is_all_data_ready(&self) -> bool {
         // Assume data from tar file is always ready.
         if self.is_tarfs {
-            true
-        } else if let Some(b) = self.chunk_map.as_range_map() {
-            b.is_range_all_ready()
-        } else {
-            false
+            return true;
+        }
+        let Some(map) = self.chunk_map.as_range_map() else {
+            return false;
+        };
+        if map.is_range_all_ready() {
+            return true;
+        }
+        match (&self.bootstrap_digests, map.not_ready_count()) {
+            (Some(table), Some(not_ready)) => table.only_unreferenced_unready(not_ready, |i| {
+                matches!(map.is_range_ready(i, 1), Ok(true))
+            }),
+            _ => false,
         }
     }
 

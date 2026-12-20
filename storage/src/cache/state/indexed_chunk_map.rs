@@ -88,6 +88,10 @@ impl RangeMap for IndexedChunkMap {
         self.map.ready_chunks() == 0
     }
 
+    fn not_ready_count(&self) -> Option<u32> {
+        Some(self.map.not_ready_count())
+    }
+
     fn set_verified(&self, data_stamp: Option<u64>) -> StorageResult<()> {
         self.map.set_verified(data_stamp)
     }
