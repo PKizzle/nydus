@@ -86,6 +86,11 @@ pub struct Reconciler {
     retained_sizes: std::sync::Mutex<HashMap<String, (i64, u64)>>,
     /// Sidecar records the last sweep kept for a live or starting mount, so each is logged once.
     kept_live_sidecars: std::sync::Mutex<HashSet<String>>,
+    /// (slug, blob id) of the live accel blobs the last pass found missing, so each one is
+    /// logged once when it goes missing rather than on every pass.
+    missing_live_blobs: std::sync::Mutex<HashSet<(String, String)>>,
+    /// Slugs of the live accel mounts whose bootstrap the last pass could not read, logged once.
+    unchecked_live_mounts: std::sync::Mutex<HashSet<String>>,
     /// Sidecar-named image records whose tag is no sha256 digest, each logged once.
     odd_sidecar_names: std::sync::Mutex<HashSet<String>>,
 }
@@ -112,6 +117,8 @@ impl Reconciler {
             dead_mounts: std::sync::Mutex::new(HashSet::new()),
             retained_sizes: std::sync::Mutex::new(HashMap::new()),
             kept_live_sidecars: std::sync::Mutex::new(HashSet::new()),
+            missing_live_blobs: std::sync::Mutex::new(HashSet::new()),
+            unchecked_live_mounts: std::sync::Mutex::new(HashSet::new()),
             odd_sidecar_names: std::sync::Mutex::new(HashSet::new()),
         }
     }
@@ -263,6 +270,9 @@ impl Reconciler {
             // 7. Sweep sidecar Image records whose subject image is gone.
             note("orphan sidecars", self.check_orphan_sidecars().await);
 
+            // 7a. Count live accel blobs a daemon rebuild could no longer open.
+            self.check_live_accel_blobs().await;
+
             // 7b. Sweep short links whose snapshot directory is gone.
             note("orphan short links", self.check_orphan_short_links().await);
 
@@ -391,10 +401,12 @@ impl Reconciler {
 
     /// Delete auto-accel sidecar Image records whose subject image no longer
     /// exists on the node (see [`Reconciler::with_sidecar_gc`]), or whose
-    /// manifest or blobs containerd no longer has. Best-effort
-    /// and conservative: any failure to enumerate or resolve images aborts the
-    /// pass without deleting anything, so a transient containerd hiccup can
-    /// never sweep a live sidecar.
+    /// manifest or blobs containerd no longer has. A failure to list the
+    /// images deletes nothing. An image whose manifests cannot be read keeps
+    /// every sidecar it may own ([`Subjects::may_own`]) and the sweep goes on
+    /// with the rest. Before each delete for a gone subject the images are
+    /// listed again, and before every delete the live and starting mounts are
+    /// read again: a sidecar either uses is kept.
     async fn check_orphan_sidecars(&self) -> Result<()> {
         let Some(deps) = &self.sidecar_gc else {
             return Ok(());
@@ -417,34 +429,9 @@ impl Reconciler {
             return Ok(());
         }
 
-        // Resolve every non-sidecar image to the platform-manifest digest that
-        // auto-accel uses as the sidecar subject (`manifest_info` performs the
-        // same tag → index → platform-manifest resolution the producer did).
-        let mut live_subjects = std::collections::HashSet::new();
-        for img in images
-            .iter()
-            .filter(|i| !i.name.starts_with(SIDECAR_PREFIX))
-        {
-            match deps
-                .lookup
-                .manifest_info(&img.name, &deps.content_root)
-                .await
-            {
-                Ok(info) => {
-                    live_subjects.insert(info.manifest_digest);
-                }
-                Err(e) => {
-                    // Unresolvable image ⇒ unknown subject ⇒ deleting anything
-                    // now could sweep a live sidecar. Try again next tick.
-                    debug!(
-                        image = %img.name,
-                        error = %e,
-                        "recon: image unresolvable; aborting sidecar sweep for this pass"
-                    );
-                    return Ok(());
-                }
-            }
-        }
+        // The manifests every non-sidecar image names, resolved once per target this pass.
+        let mut targets = HashMap::new();
+        let subjects = Subjects::of(&deps.content_store, &images, &mut targets).await;
 
         let mut removed = 0usize;
         let mut kept = HashSet::new();
@@ -466,7 +453,21 @@ impl Reconciler {
                 continue;
             };
             let subject = format!("sha256:{subject_hex}");
-            let reason = if !live_subjects.contains(&subject) {
+            let reason = if !subjects.may_own(sidecar, &subject) {
+                // Listed again right before the delete: an image pulled since keeps its sidecar.
+                let images = match deps.content_store.images_list().await {
+                    Ok(images) => images,
+                    Err(e) => {
+                        debug!(error = %e, "recon: images list failed; stopping sidecar sweep");
+                        break;
+                    }
+                };
+                if Subjects::of(&deps.content_store, &images, &mut targets)
+                    .await
+                    .may_own(sidecar, &subject)
+                {
+                    continue;
+                }
                 "subject image gone"
             } else {
                 // A record whose manifest or blobs are gone can never be served, and
@@ -544,6 +545,81 @@ impl Reconciler {
             info!(removed, "recon: orphan sidecar sweep completed");
         }
         Ok(())
+    }
+
+    /// Set `snapshotter_auto_accel_live_blobs_missing` to the (mount, blob) pairs of live accel
+    /// mounts whose blob a daemon rebuild could not open, and
+    /// `snapshotter_auto_accel_live_mounts_unchecked` to the mounts whose bootstrap could not be
+    /// read, warning once per blob and per mount. A running daemon keeps reading through its
+    /// open descriptors, but a rebuild (restart, takeover, heal, recovery) reopens each blob by
+    /// its link and fails. Not updated when the daemon records cannot be read completely.
+    async fn check_live_accel_blobs(&self) {
+        let Some(deps) = &self.sidecar_gc else {
+            return;
+        };
+        let Some(records) = self.supervisor.complete_daemon_records().await else {
+            warn!("recon: daemon records not fully readable; live accel blob gauges not updated");
+            return;
+        };
+        let live: Vec<(String, PathBuf)> = records
+            .into_iter()
+            .filter(|r| r.live)
+            .filter_map(|r| {
+                let work_dir = crate::layout::accel_work_dir(&r.bootstrap)?.to_path_buf();
+                Some((r.slug, work_dir))
+            })
+            .collect();
+        let daemons_root = self.supervisor.daemons_root();
+        let (missing, unchecked) = blocking::unblock(move || {
+            let mut missing = HashSet::new();
+            let mut unchecked = HashMap::new();
+            for (slug, work_dir) in live {
+                match unopenable_blobs(
+                    &work_dir.join("stage/bootstrap"),
+                    &work_dir.join("backend"),
+                    &daemons_root.join(&slug).join("stage"),
+                ) {
+                    Ok(blobs) => missing.extend(blobs.into_iter().map(|b| (slug.clone(), b))),
+                    Err(e) => {
+                        unchecked.insert(slug, format!("{e:#}"));
+                    }
+                }
+            }
+            (missing, unchecked)
+        })
+        .await;
+        deps.metrics
+            .set_live_accel_blobs(missing.len(), unchecked.len());
+        {
+            let mut seen = self.unchecked_live_mounts.lock().unwrap();
+            for (slug, error) in &unchecked {
+                if !seen.contains(slug) {
+                    warn!(
+                        slug = %slug,
+                        error = %error,
+                        "cannot read the blob table of a live auto-accel mount; its blobs are unchecked"
+                    );
+                }
+            }
+            *seen = unchecked.into_keys().collect();
+        }
+        let mut seen = self.missing_live_blobs.lock().unwrap();
+        for (slug, blob) in missing.difference(&seen) {
+            if is_bare_digest_hex(blob) {
+                warn!(
+                    slug = %slug,
+                    blob = %blob,
+                    "live auto-accel mount lost a blob; a daemon rebuild cannot serve it"
+                );
+            } else {
+                warn!(
+                    slug = %slug,
+                    blob = %blob,
+                    "live auto-accel mount names a blob id that is no plain digest; counted as missing"
+                );
+            }
+        }
+        *seen = missing;
     }
 
     /// Scan `/proc/mounts` for overlay or fuse mounts rooted under the
@@ -1271,6 +1347,144 @@ fn dead_mount_transitions<'a>(
     (newly_dead, recovered)
 }
 
+/// Ids of the blobs in `bootstrap`'s blob table whose link in `backend` a daemon rebuild opens
+/// and could not: every data blob, and the separate meta blob (zran index) of each blob whose
+/// blob meta is not cached in `cache_dir`, the fanotify work dir, since a cached blob meta serves
+/// without it. Anything the blob table does not name is not opened.
+fn unopenable_blobs(bootstrap: &Path, backend: &Path, cache_dir: &Path) -> Result<Vec<String>> {
+    use nydus_storage::device::BlobFeatures;
+    let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(
+        bootstrap,
+        Arc::new(nydus_api::ConfigV2::default()),
+        false,
+    )
+    .with_context(|| format!("load bootstrap {}", bootstrap.display()))?;
+    let mut ids = Vec::new();
+    for blob in rs.superblock.get_blob_infos() {
+        ids.push(blob.raw_blob_id().to_string());
+        // As `source::trust::check_blob_binding` names the separate meta blob.
+        if blob.has_feature(BlobFeatures::SEPARATE)
+            && !blob.has_feature(BlobFeatures::INLINED_FS_META)
+            && !blob_meta_cached(cache_dir, &blob)
+        {
+            ids.push(hex::encode(blob.blob_meta_digest()));
+        }
+    }
+    Ok(unresolved_links(backend, ids.iter().map(String::as_str)))
+}
+
+/// Whether `cache_dir` holds a blob meta of `blob` that loads, which a daemon rebuild serves the
+/// blob from without its meta blob. The meta loader checks it, read-only: a file that exists but
+/// was never filled (sized ahead of its download) does not count.
+fn blob_meta_cached(cache_dir: &Path, blob: &nydus_storage::device::BlobInfo) -> bool {
+    let id = blob.raw_blob_id();
+    is_bare_digest_hex(id)
+        && cache_dir.join(id).to_str().is_some_and(|path| {
+            nydus_storage::meta::BlobCompressionContextInfo::new(
+                path,
+                blob,
+                None,
+                false,
+                nydus_api::MetadataSource::default(),
+            )
+            .is_ok()
+        })
+}
+
+/// Whether `id` is a bare sha256 hex digest, the only blob id a backend link is looked up for.
+fn is_bare_digest_hex(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The `ids` whose link in `backend` is absent or dangling. An id that is no bare hex digest
+/// counts as missing without a lookup, so nothing outside `backend` is ever stat-ed.
+fn unresolved_links<'a>(backend: &Path, ids: impl Iterator<Item = &'a str>) -> Vec<String> {
+    ids.filter(|id| !is_bare_digest_hex(id) || !backend.join(id).exists())
+        .map(str::to_string)
+        .collect()
+}
+
+/// What the non-sidecar image records say about sidecar subjects.
+struct Subjects {
+    /// Every manifest digest an image names (see [`crate::containerd_lookup::manifest_digests`]).
+    present: HashSet<String>,
+    /// Names of the images whose manifests could not be read.
+    unresolved: Vec<String>,
+}
+
+impl Subjects {
+    /// Resolve `images`, reusing and filling `targets` (target digest to its manifests, `None`
+    /// when they could not be read).
+    async fn of(
+        cs: &crate::content_store::ContentStoreClient,
+        images: &[crate::containerd_lookup::ImageRecord],
+        targets: &mut HashMap<String, Option<Vec<String>>>,
+    ) -> Self {
+        let mut subjects = Subjects {
+            present: HashSet::new(),
+            unresolved: Vec::new(),
+        };
+        for img in images
+            .iter()
+            .filter(|i| !i.name.starts_with(SIDECAR_PREFIX))
+        {
+            if !targets.contains_key(&img.target_digest) {
+                let resolved = crate::containerd_lookup::manifest_digests(
+                    cs,
+                    &img.target_digest,
+                    &img.target_media_type,
+                )
+                .await
+                .inspect_err(|e| {
+                    debug!(
+                        image = %img.name,
+                        error = %format_args!("{e:#}"),
+                        "recon: image unresolvable; keeping the sidecars it may own"
+                    )
+                })
+                .ok();
+                targets.insert(img.target_digest.clone(), resolved);
+            }
+            match &targets[&img.target_digest] {
+                Some(manifests) => subjects.present.extend(manifests.iter().cloned()),
+                None => subjects.unresolved.push(img.name.clone()),
+            }
+        }
+        subjects
+    }
+
+    /// Whether an image may still have `subject`, the subject of `sidecar`: one names it, or
+    /// one that could not be resolved is in the repository of the sidecar's subject image. The
+    /// label names only the ref that triggered the conversion, while every ref of the same
+    /// manifest shares the sidecar, so any tag of that repository may own it. A sidecar that
+    /// does not name its subject image (a peer pull) may belong to any of them.
+    fn may_own(&self, sidecar: &crate::containerd_lookup::ImageRecord, subject: &str) -> bool {
+        if self.present.contains(subject) {
+            return true;
+        }
+        match sidecar.labels.get(SUBJECT_IMAGE_LABEL) {
+            None => !self.unresolved.is_empty(),
+            Some(image) => self
+                .unresolved
+                .iter()
+                .any(|name| repository(name) == repository(image)),
+        }
+    }
+}
+
+/// The repository of an image reference: without its `@digest` and its `:tag` (a `:` before the
+/// last `/` is a registry port).
+fn repository(image: &str) -> &str {
+    let name = image.split_once('@').map_or(image, |(name, _)| name);
+    match name.rsplit_once(':') {
+        Some((repo, tag)) if !tag.contains('/') => repo,
+        _ => name,
+    }
+}
+
+/// The label a locally converted sidecar record names its subject image by.
+const SUBJECT_IMAGE_LABEL: &str = "containerd.io/snapshot/nydus.auto-accel.subject-image";
+
 /// Name prefix of the auto-accel sidecar Image records.
 const SIDECAR_PREFIX: &str = "nydus.auto-accel.local/sidecar:";
 
@@ -1844,6 +2058,7 @@ proc /proc proc rw,nosuid 0 0
         _dir: tempfile::TempDir,
         root: PathBuf,
         images: crate::test_containerd::Images,
+        metrics: Arc<crate::metrics::SnapshotterMetrics>,
         reconciler: Reconciler,
     }
 
@@ -1855,30 +2070,44 @@ proc /proc proc rw,nosuid 0 0
         subjects: &[&str],
         on_delete: Option<crate::test_containerd::DeleteHook>,
     ) -> SweepFixture {
-        use crate::content_store::ContentStoreClient;
-        use crate::test_containerd::{FakeContainerd, config, image, serve};
-
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("containerd.sock");
-        let fake = FakeContainerd {
-            images: subjects
-                .iter()
-                .map(|s| {
-                    image(
-                        &sidecar_name(s),
-                        "application/vnd.oci.image.manifest.v1+json",
-                        "sha256:t",
-                    )
-                })
-                .collect(),
+        let fake = crate::test_containerd::FakeContainerd {
+            images: subjects.iter().map(|s| sidecar(s, None)).collect(),
             on_delete,
             ..Default::default()
         };
+        sweep_fixture_with(fake)
+    }
+
+    /// The sidecar record of `subject`, naming its subject image if `image` is given.
+    fn sidecar(
+        subject: &str,
+        image: Option<&str>,
+    ) -> crate::containerd_api::services::images::v1::Image {
+        let mut record =
+            crate::test_containerd::image(&sidecar_name(subject), MANIFEST_TYPE, "sha256:t");
+        if let Some(image) = image {
+            record
+                .labels
+                .insert(SUBJECT_IMAGE_LABEL.to_string(), image.to_string());
+        }
+        record
+    }
+
+    const MANIFEST_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+    const INDEX_TYPE: &str = "application/vnd.oci.image.index.v1+json";
+
+    fn sweep_fixture_with(fake: crate::test_containerd::FakeContainerd) -> SweepFixture {
+        use crate::content_store::ContentStoreClient;
+        use crate::test_containerd::{config, serve};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("containerd.sock");
         let images = serve(&socket, fake);
         let client = ContentStoreClient::new(&config(&socket, dir.path())).unwrap();
         let root = dir.path().join("root");
         let mut snapshotter: crate::config::SnapshotterConfig = toml::from_str("").unwrap();
         snapshotter.snapshotter.root = root.clone();
+        let metrics = Arc::new(crate::metrics::SnapshotterMetrics::new());
         let reconciler = Reconciler::new(
             Arc::new(DaemonSupervisor::new(snapshotter)),
             Arc::new(SnapshotStore::open(&root.join("metadata.fjall")).unwrap()),
@@ -1888,12 +2117,13 @@ proc /proc proc rw,nosuid 0 0
             content_store: client.clone(),
             lookup: Arc::new(crate::containerd_lookup::ContainerdLookup::new(client)),
             content_root: dir.path().to_path_buf(),
-            metrics: Arc::new(crate::metrics::SnapshotterMetrics::new()),
+            metrics: metrics.clone(),
         });
         SweepFixture {
             _dir: dir,
             root,
             images,
+            metrics,
             reconciler,
         }
     }
@@ -2029,17 +2259,7 @@ proc /proc proc rw,nosuid 0 0
         assert_eq!(names, [sidecar_name(&second)]);
     }
 
-    /// A sidecar-named record whose tag is no sha256 digest (non-ASCII, or short) is left alone
-    /// rather than panicking the sweep, and the sweep goes on with the others.
-    #[test]
-    fn orphan_sweep_leaves_records_with_odd_tags_alone() {
-        let gone = format!("sha256:{:064x}", 7);
-        let non_ascii = format!("sha256:a{}", "é".repeat(10));
-        let f = sweep_fixture(&[&gone, &non_ascii, "sha256:abc"], None);
-        compio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(f.reconciler.check_orphan_sidecars())
-            .unwrap();
+    fn sidecar_names(f: &SweepFixture) -> Vec<String> {
         let mut names: Vec<_> = f
             .images
             .lock()
@@ -2048,9 +2268,310 @@ proc /proc proc rw,nosuid 0 0
             .map(|i| i.name.clone())
             .collect();
         names.sort();
+        names
+    }
+
+    fn sweep(f: &SweepFixture) {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(f.reconciler.check_orphan_sidecars())
+            .unwrap();
+    }
+
+    /// A sidecar-named record whose tag is no sha256 digest (non-ASCII, or short) is left alone
+    /// rather than panicking the sweep, and the sweep goes on with the others.
+    #[test]
+    fn orphan_sweep_leaves_records_with_odd_tags_alone() {
+        let gone = format!("sha256:{:064x}", 7);
+        let non_ascii = format!("sha256:a{}", "é".repeat(10));
+        let f = sweep_fixture(&[&gone, &non_ascii, "sha256:abc"], None);
+        sweep(&f);
         let mut want = vec![sidecar_name(&non_ascii), sidecar_name("sha256:abc")];
         want.sort();
-        assert_eq!(names, want);
+        assert_eq!(sidecar_names(&f), want);
+    }
+
+    /// An image the sweep cannot resolve (its index is not in the content store) and an image
+    /// auto-accel cannot serve (its manifest is not there either) do not stop the sweep: the
+    /// sidecar of another image goes.
+    #[test]
+    fn orphan_sweep_is_not_stopped_by_an_image_it_cannot_resolve() {
+        use crate::test_containerd::{FakeContainerd, image};
+        let gone = format!("sha256:{:064x}", 7);
+        let fake = FakeContainerd {
+            images: vec![
+                image("reg/other:1", INDEX_TYPE, "sha256:missing-index"),
+                image("reg/nydus:1", MANIFEST_TYPE, "sha256:missing-manifest"),
+                sidecar(&gone, Some("reg/app:1")),
+            ],
+            ..Default::default()
+        };
+        let f = sweep_fixture_with(fake);
+        sweep(&f);
+        assert_eq!(sidecar_names(&f), ["reg/nydus:1", "reg/other:1"]);
+    }
+
+    /// An image that cannot be resolved keeps the sidecars it may own: those naming it as their
+    /// subject image and those naming none.
+    #[test]
+    fn an_unresolvable_image_keeps_the_sidecars_it_may_own() {
+        use crate::test_containerd::{FakeContainerd, image};
+        let subject = |n: u32| format!("sha256:{n:064x}");
+        let fake = FakeContainerd {
+            images: vec![
+                image("reg/app:1", INDEX_TYPE, "sha256:missing-index"),
+                sidecar(&subject(1), Some("reg/app:1")),
+                sidecar(&subject(2), None),
+                sidecar(&subject(3), Some("reg/other:2")),
+            ],
+            ..Default::default()
+        };
+        let f = sweep_fixture_with(fake);
+        sweep(&f);
+        let mut want = vec![
+            "reg/app:1".to_string(),
+            sidecar_name(&subject(1)),
+            sidecar_name(&subject(2)),
+        ];
+        want.sort();
+        assert_eq!(sidecar_names(&f), want);
+    }
+
+    /// An unresolvable image keeps the sidecar of another tag of its repository: the label names
+    /// only the tag that triggered the conversion, and every tag of the manifest shares it.
+    #[test]
+    fn an_unresolvable_image_keeps_the_sidecars_of_its_repository() {
+        use crate::test_containerd::{FakeContainerd, image};
+        let subject = |n: u32| format!("sha256:{n:064x}");
+        let fake = FakeContainerd {
+            images: vec![
+                image("reg:5000/app:latest", INDEX_TYPE, "sha256:missing-index"),
+                sidecar(&subject(1), Some("reg:5000/app:1")),
+                sidecar(&subject(2), Some("reg:5000/app@sha256:00")),
+                sidecar(&subject(3), Some("reg:5000/other:1")),
+            ],
+            ..Default::default()
+        };
+        let f = sweep_fixture_with(fake);
+        sweep(&f);
+        let mut want = vec![
+            "reg:5000/app:latest".to_string(),
+            sidecar_name(&subject(1)),
+            sidecar_name(&subject(2)),
+        ];
+        want.sort();
+        assert_eq!(sidecar_names(&f), want);
+    }
+
+    #[test]
+    fn repository_drops_the_tag_and_digest_but_not_the_port() {
+        assert_eq!(repository("reg:5000/app:1"), "reg:5000/app");
+        assert_eq!(repository("reg:5000/app@sha256:ab"), "reg:5000/app");
+        assert_eq!(repository("reg:5000/app"), "reg:5000/app");
+        assert_eq!(
+            repository("docker.io/library/nginx:1.25"),
+            "docker.io/library/nginx"
+        );
+    }
+
+    /// A subject listed by an image's index keeps its sidecar, whatever the platform; the
+    /// sidecar of a manifest no index lists goes.
+    #[test]
+    fn a_subject_an_index_lists_keeps_its_sidecar() {
+        use crate::test_containerd::{FakeContainerd, image};
+        let (listed, unlisted) = (format!("sha256:{:064x}", 1), format!("sha256:{:064x}", 2));
+        let index = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": INDEX_TYPE,
+            "manifests": [{
+                "mediaType": MANIFEST_TYPE,
+                "digest": listed,
+                "size": 1,
+                "platform": {"architecture": "s390x", "os": "linux"},
+            }],
+        });
+        let fake = FakeContainerd {
+            images: vec![
+                image("reg/app:1", INDEX_TYPE, "sha256:index"),
+                sidecar(&listed, Some("reg/app:1")),
+                sidecar(&unlisted, Some("reg/app:0")),
+            ],
+            blobs: HashMap::from([(
+                "sha256:index".to_string(),
+                Ok(index.to_string().into_bytes()),
+            )]),
+            ..Default::default()
+        };
+        let f = sweep_fixture_with(fake);
+        sweep(&f);
+        let mut want = vec!["reg/app:1".to_string(), sidecar_name(&listed)];
+        want.sort();
+        assert_eq!(sidecar_names(&f), want);
+    }
+
+    /// The images are listed again right before each delete: an image pulled during the sweep
+    /// keeps its sidecar.
+    #[test]
+    fn orphan_sweep_lists_images_again_before_a_delete() {
+        use crate::test_containerd::{FakeContainerd, image};
+        let (first, second) = (format!("sha256:{:064x}", 7), format!("sha256:{:064x}", 8));
+        let served = Arc::new(std::sync::OnceLock::<crate::test_containerd::Images>::new());
+        let hook_served = served.clone();
+        let pulled = second.clone();
+        let fake = FakeContainerd {
+            images: vec![sidecar(&first, None), sidecar(&second, None)],
+            on_delete: Some(Arc::new(move |_| {
+                hook_served.get().unwrap().lock().unwrap().push(image(
+                    "reg/late:1",
+                    MANIFEST_TYPE,
+                    &pulled,
+                ));
+            })),
+            ..Default::default()
+        };
+        let f = sweep_fixture_with(fake);
+        served.set(f.images.clone()).unwrap();
+        sweep(&f);
+        let mut want = vec!["reg/late:1".to_string(), sidecar_name(&second)];
+        want.sort();
+        assert_eq!(sidecar_names(&f), want);
+    }
+
+    fn render(metrics: &crate::metrics::SnapshotterMetrics) -> String {
+        metrics.render_prometheus(crate::metrics::CacheMetricSnapshot::default())
+    }
+
+    fn fixture_bootstrap() -> Vec<u8> {
+        std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/texture/bootstrap/rafs-v6-2.2.boot"),
+        )
+        .unwrap()
+    }
+
+    /// The one blob `rafs-v6-2.2.boot`'s blob table names.
+    const FIXTURE_BLOB: &str = "be7d77eeb719f70884758d1aa800ed0fb09d701aaec469964e9d54325f0d5fef";
+
+    /// Every blob of a live mount whose `backend/` is gone counts as missing, once per
+    /// (mount, blob).
+    #[test]
+    fn live_accel_gauge_counts_every_blob_of_a_mount_without_backend() {
+        let subject = format!("sha256:{:064x}", 7);
+        let f = sweep_fixture(&[], None);
+        let work_dir = accel_work_dir_with(&f.root, &subject, &fixture_bootstrap(), false);
+        write_live_record(&f.root, "app", &work_dir);
+        write_live_record(&f.root, "app2", &work_dir);
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(f.reconciler.check_live_accel_blobs());
+        let body = render(&f.metrics);
+        assert!(
+            body.contains("snapshotter_auto_accel_live_blobs_missing 2\n"),
+            "{body}"
+        );
+        assert!(body.contains("snapshotter_auto_accel_live_mounts_unchecked 0\n"));
+    }
+
+    /// A live mount whose bootstrap cannot be read is counted as unchecked, not as fine.
+    #[test]
+    fn live_accel_gauge_counts_an_unreadable_bootstrap_as_unchecked() {
+        let subject = format!("sha256:{:064x}", 7);
+        let f = sweep_fixture(&[], None);
+        let work_dir = accel_work_dir_with(&f.root, &subject, b"not a bootstrap", true);
+        write_live_record(&f.root, "app", &work_dir);
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(f.reconciler.check_live_accel_blobs());
+        let body = render(&f.metrics);
+        assert!(
+            body.contains("snapshotter_auto_accel_live_blobs_missing 0\n"),
+            "{body}"
+        );
+        assert!(body.contains("snapshotter_auto_accel_live_mounts_unchecked 1\n"));
+    }
+
+    /// The blob table of a real bootstrap: an empty backend misses its blob, a link to an
+    /// existing file serves it, and a bootstrap that is not there is an error.
+    #[cfg(unix)]
+    #[test]
+    fn unopenable_blobs_reads_the_blob_table_of_a_bootstrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let bootstrap = dir.path().join("bootstrap");
+        std::fs::write(&bootstrap, fixture_bootstrap()).unwrap();
+        let (backend, cache) = (dir.path().join("backend"), dir.path().join("cache"));
+        std::fs::create_dir(&backend).unwrap();
+
+        assert_eq!(
+            unopenable_blobs(&bootstrap, &backend, &cache).unwrap(),
+            [FIXTURE_BLOB]
+        );
+        let blob = dir.path().join("blob");
+        std::fs::write(&blob, b"x").unwrap();
+        std::os::unix::fs::symlink(&blob, backend.join(FIXTURE_BLOB)).unwrap();
+        assert!(
+            unopenable_blobs(&bootstrap, &backend, &cache)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(unopenable_blobs(&dir.path().join("gone"), &backend, &cache).is_err());
+    }
+
+    /// Only a blob meta that loads counts as cached: a file sized ahead of its download, or of
+    /// another size, does not.
+    #[test]
+    fn blob_meta_cached_takes_only_a_blob_meta_that_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let bootstrap = dir.path().join("bootstrap");
+        std::fs::write(&bootstrap, fixture_bootstrap()).unwrap();
+        let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(
+            &bootstrap,
+            Arc::new(nydus_api::ConfigV2::default()),
+            false,
+        )
+        .unwrap();
+        let blob = rs.superblock.get_blob_infos().pop().unwrap();
+        let cache = dir.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let meta = cache.join(format!("{FIXTURE_BLOB}.blob.meta"));
+        let valid = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../tests/texture/blobs/{FIXTURE_BLOB}.blob.meta")),
+        )
+        .unwrap();
+
+        assert!(!blob_meta_cached(&cache, &blob), "no file");
+        std::fs::File::create(&meta)
+            .unwrap()
+            .set_len(valid.len() as u64)
+            .unwrap();
+        assert!(!blob_meta_cached(&cache, &blob), "sized, never filled");
+        std::fs::write(&meta, b"meta").unwrap();
+        assert!(!blob_meta_cached(&cache, &blob), "wrong size");
+        std::fs::write(&meta, &valid).unwrap();
+        assert!(blob_meta_cached(&cache, &blob));
+    }
+
+    /// Only absent and dangling links count as missing; a link to an existing blob does not, and
+    /// an id that is no bare hex digest counts as missing without a lookup.
+    #[cfg(unix)]
+    #[test]
+    fn unresolved_links_counts_absent_and_dangling_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = dir.path().join("blob");
+        std::fs::write(&blob, b"x").unwrap();
+        let backend = dir.path().join("backend");
+        std::fs::create_dir(&backend).unwrap();
+        let (present, dangling, absent) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        std::os::unix::fs::symlink(&blob, backend.join(&present)).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), backend.join(&dangling)).unwrap();
+        // Resolves from `backend/`, but is no blob id.
+        let escape = "../blob";
+
+        let ids = [present.as_str(), &dangling, &absent, escape];
+        assert_eq!(
+            unresolved_links(&backend, ids.into_iter()),
+            [dangling.as_str(), &absent, escape]
+        );
     }
 
     /// A sidecar whose work dir a Prepare holds, staging it or starting its daemon, is kept

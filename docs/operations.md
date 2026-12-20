@@ -144,6 +144,29 @@ permissions, or restore it from a copy) to let them run again. Do not move it as
 is live: the mount then has no record, so the next restart reclaims its parked fd and detaches the
 mount. If the record cannot be repaired, stop the pods using that mount first, then remove it.
 
+`snapshotter_auto_accel_live_blobs_missing` counts, per (mount, blob), the blobs a daemon rebuild
+of a live auto-accel mount would fail to open from `auto-accel/<slug>/backend`: each data blob the
+bootstrap's blob table names, and each zran index blob whose blob meta is not cached in
+`daemons/<slug>/stage/` (a cached blob meta serves without its index; a `.blob.meta` that exists
+but does not load, such as one sized ahead of its download, does not count as cached). Links the
+rebuild does not open are not counted. `snapshotter_auto_accel_live_mounts_unchecked` counts the
+live auto-accel mounts whose bootstrap could not be read, so their blobs are not in the first
+gauge. Both are set on the reconciler's slow passes when auto-accel is enabled, appear once a pass
+has counted, and hold the values of the last pass that could read every daemon record: a pass in
+which a record cannot be read or decoded leaves them unchanged (see the record gauges above). The
+first pass that finds a blob missing logs `live auto-accel mount lost a blob` with the daemon slug
+and the blob id; the first that cannot read a mount's bootstrap logs `cannot read the blob table of
+a live auto-accel mount`. Such a mount keeps serving, since its daemon holds the blob open, but its
+next daemon rebuild fails: a snapshotter restart, a takeover, an in-place heal or a recovery all
+fail the same way. When either gauge is non-zero, do not restart the snapshotter on that node until
+the blob is back or the mount is gone. Fetch the original image's content again by digest, in the
+snapshotter's containerd namespace (`ctr -n <namespace> content fetch <repo>@<manifest digest>`,
+`k8s.io` by default; on k3s `k3s ctr`; add `--user` or `--hosts-dir` as the registry needs). Do
+not fetch by tag: if the tag has moved, the fetch repoints the image record and brings the wrong
+layers. A plain pull skips layers whose snapshot exists. Or restart the pods that use the image so
+the mount is released. A lost zran index blob cannot be fetched back: restart the pods, after
+which the sweep deletes the incomplete sidecar and the image is converted again.
+
 Auto-accel assumes CRI's default `discard_unpacked_layers = false`. With it set to true, the subject
 manifest carries no layer labels, and a sidecar keeps its gzip layers only through the
 `containerd.io/gc.ref.content.layer` label on each zran index blob. Sidecars converted or
