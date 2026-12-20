@@ -3003,6 +3003,12 @@ impl DaemonSupervisor {
                     break;
                 }
             }
+            // Every record runs before READY; without this, enough of them
+            // outlast systemd's start timeout and the unit restarts forever.
+            if let Err(e) = crate::fdstore::notify_extend_timeout(rebuild_budget(&record.bootstrap))
+            {
+                warn!(error = %e, "sd_notify EXTEND_TIMEOUT_USEC failed");
+            }
             // Auto-accel sidecars are served from the node-local content
             // store, not a registry: their bootstrap lives in
             // `auto-accel/<id>/stage/` with the localfs backend dir beside it.
@@ -3966,6 +3972,14 @@ fn source_digest(src: &Path) -> io::Result<String> {
 /// image's first mount, and does a few passes over metadata only: well under a second per MiB.
 fn view_timeout(size: u64) -> Duration {
     Duration::from_secs(30 + size / (1 << 20))
+}
+
+/// Start time `rebuild_from_records` asks systemd for before rebuilding the record of
+/// `bootstrap`: the node-view build's own timeout (the one step that scales with the image)
+/// plus a minute for hashing, the mount and the fanotify setup.
+fn rebuild_budget(bootstrap: &Path) -> Duration {
+    let size = fs::metadata(bootstrap).map_or(0, |m| m.len());
+    view_timeout(size) + Duration::from_secs(60)
 }
 
 /// A node view checked in this process, in a file of the stage dir only this process wrote.
@@ -5673,6 +5687,24 @@ mod tests {
     #[cfg(target_os = "linux")]
     pub(super) static TAKEOVER_GAP_HOOK: StdMutex<Option<Box<dyn FnOnce() + Send>>> =
         StdMutex::new(None);
+
+    #[test]
+    fn rebuild_budget_covers_the_view_build_of_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let bootstrap = dir.path().join("bootstrap");
+        fs::File::create(&bootstrap)
+            .unwrap()
+            .set_len(200 << 20)
+            .unwrap();
+        let budget = rebuild_budget(&bootstrap);
+        assert!(budget > view_timeout(200 << 20), "{budget:?}");
+        assert_eq!(budget, Duration::from_secs(30 + 200 + 60));
+        // A record whose bootstrap is gone still gets the fixed part; its start fails fast.
+        assert_eq!(
+            rebuild_budget(&dir.path().join("missing")),
+            Duration::from_secs(90)
+        );
+    }
 
     #[test]
     fn atomic_write_survives_concurrent_writers() {
