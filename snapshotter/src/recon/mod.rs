@@ -628,16 +628,20 @@ impl Reconciler {
     /// of stopped daemon records are kept within the retention limits instead
     /// (see [`Self::check_retention`]); `slow` is whether this is a slow pass.
     /// When the records cannot be read, nothing is swept: a retained stage
-    /// would look like a dir without a record.
+    /// would look like a dir without a record. When some record cannot be
+    /// read or decoded, retention and record pruning still run on the others
+    /// (each acts on one known record's own dir), and only the sweep is skipped.
     async fn check_stale_daemon_dirs(&self, slow: bool) -> Result<()> {
         let daemons_root = self.supervisor.daemons_root();
         let mut keep = self.supervisor.active_slugs().await;
         let mut result = Ok(());
+        let mut incomplete = None;
         if let Some(policy) = self.supervisor.retention_policy() {
-            let records = self
+            let (records, bad) = self
                 .read_daemon_records(&daemons_root)
                 .await
                 .context("failed to read the daemon records; not sweeping daemon dirs")?;
+            incomplete = bad;
             let retained: Vec<_> = records
                 .iter()
                 .filter(|r| !r.record.live && r.has_stage && !keep.contains(&r.record.slug))
@@ -668,6 +672,10 @@ impl Reconciler {
                 info!(pruned, "recon: pruned stopped daemon records");
             }
         }
+        if let Some(bad) = incomplete {
+            // A dir whose record did not decode would look recordless.
+            return result.and(Err(anyhow::anyhow!("{bad}; not sweeping daemon dirs")));
+        }
         // Without the mount table a dir with a mount under it looks sweepable: sweep nothing.
         let busy = match read_proc_mounts() {
             Ok(mounts) => mounts
@@ -688,19 +696,22 @@ impl Reconciler {
 
     /// The persisted daemon records, each with whether its daemon dir and its stage dir exist,
     /// read in one go on the blocking pool.
-    async fn read_daemon_records(&self, daemons_root: &Path) -> std::io::Result<Vec<RecordDirs>> {
+    /// With them, why the read is incomplete when a record could not be read or decoded.
+    async fn read_daemon_records(
+        &self,
+        daemons_root: &Path,
+    ) -> std::io::Result<(Vec<RecordDirs>, Option<String>)> {
         let supervisor = self.supervisor.clone();
         let root = daemons_root.to_path_buf();
         blocking::unblock(move || {
             let read = supervisor.try_read_persisted_records()?;
-            if !read.complete() {
-                // A dir whose record did not decode would look recordless.
-                return Err(std::io::Error::other(format!(
+            let bad = (!read.complete()).then(|| {
+                format!(
                     "{} daemon records cannot be read and {} cannot be decoded",
                     read.unreadable, read.undecodable
-                )));
-            }
-            Ok(read
+                )
+            });
+            let records = read
                 .records
                 .into_iter()
                 .map(|record| {
@@ -712,7 +723,8 @@ impl Reconciler {
                         record,
                     }
                 })
-                .collect())
+                .collect();
+            Ok((records, bad))
         })
         .await
     }
@@ -1730,6 +1742,38 @@ proc /proc proc rw,nosuid 0 0
         let err = reconciler.run_once().await.unwrap_err();
         assert!(format!("{err:#}").contains("cannot be decoded"), "{err:#}");
         assert!(stage.join("stage/bootstrap").exists());
+    }
+
+    /// An undecodable record stops only the sweep: retention still evicts a known stopped
+    /// record's idle stage, and the stage of the record that does not decode stays.
+    #[compio::test]
+    async fn an_undecodable_record_keeps_retention_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config: crate::config::SnapshotterConfig = toml::from_str(
+            "[snapshotter.cache]\nretention = true\nretention_idle_limit = \"1h\"\n\
+             retention_min_free = \"0%\"\n",
+        )
+        .unwrap();
+        config.snapshotter.root = tmp.path().to_path_buf();
+        let now = unix_now();
+        let idle = retained_stage(tmp.path(), "idle", now - 7200);
+        let unknown = retained_stage(tmp.path(), "unknown", now - 7200);
+        let slug = unknown.file_name().unwrap().to_str().unwrap();
+        std::fs::write(
+            tmp.path().join(format!("daemons/records/{slug}.json")),
+            b"{ not a record",
+        )
+        .unwrap();
+        let reconciler = Reconciler::new(
+            Arc::new(DaemonSupervisor::new(config)),
+            Arc::new(SnapshotStore::open(&tmp.path().join("metadata.fjall")).unwrap()),
+            Duration::from_secs(3600),
+        );
+
+        let err = reconciler.run_once().await.unwrap_err();
+        assert!(format!("{err:#}").contains("cannot be decoded"), "{err:#}");
+        assert!(!idle.exists(), "retention stopped");
+        assert!(unknown.join("stage/bootstrap").exists());
     }
 
     /// A retained stage idle past its limit is evicted, its record kept. On the slow pass with
