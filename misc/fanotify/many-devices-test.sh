@@ -70,13 +70,13 @@ head -c 4096 /dev/urandom > "$X/b/a-pad.bin"
   || { echo "create cross layer B failed"; P=0; }
 BA=$(ls "$X/oa" | grep -v '^bootstrap'); BB=$(ls "$X/ob" | grep -v '^bootstrap')
 cp "$X/oa/$BA" "$X/ob/$BB" "$X/backend/" 2>/dev/null
-# The dedup put cross.bin's chunk 0 in A: built without the dict, B's blob is one block larger.
-mkdir -p "$X/ob0"
-"$NI" create --fs-version 6 --compressor none --block-size 4096 --chunk-size 0x1000 \
-  -B "$X/ob0/bootstrap" -D "$X/ob0" "$X/b" >/dev/null 2>&1
-B0=$(ls "$X/ob0" | grep -v '^bootstrap')
-[ $(($(stat -c%s "$X/ob0/$B0") - $(stat -c%s "$X/backend/$BB"))) = 4096 ] \
-  || { echo "cross layer B did not take chunk 0 from A"; P=0; }
+# The layout the case is about: B's blob holds a-pad.bin at block 0 and cross.bin's chunk 1 at
+# block 1, and the dedup left chunk 0 (shared.bin) in A only.
+blk() { dd if="$1" bs=4096 skip="$2" count=1 2>/dev/null | sha256sum | awk '{print $1}'; }
+[ "$(blk "$X/backend/$BB" 0)" = "$(blk "$X/b/a-pad.bin" 0)" ] \
+  && [ "$(blk "$X/backend/$BB" 1)" = "$(blk "$X/b/b-cross.bin" 1)" ] \
+  && [ "$(blk "$X/backend/$BB" 2)" != "$(blk "$X/a/shared.bin" 0)" ] \
+  || { echo "cross layer B's blob is not laid out as pad, chunk 1 ($(stat -c%s "$X/backend/$BB") bytes)"; P=0; }
 "$NI" merge -B "$X/stage/bootstrap" --chunk-dict "bootstrap=$X/oa/bootstrap" --original-blob-ids "$BA,$BB" \
   "$X/oa/bootstrap" "$X/ob/bootstrap" >/dev/null 2>&1 || { echo "cross merge failed"; P=0; }
 "$NI" check -B "$X/stage/bootstrap" --blob-dir "$X/backend" > "$X/check.log" 2>&1 \
