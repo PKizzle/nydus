@@ -276,6 +276,19 @@ async fn run(nofile: std::io::Result<(u64, u64)>) -> Result<()> {
         );
     }
 
+    // After the cgroup controls above, so the default budget sees them.
+    let zstd_budget = match config.snapshotter.cache.zstd_cursor_memory()? {
+        Some(bytes) => bytes,
+        None => nydus_utils::compress::zstd_frames::default_cursor_budget(
+            nydus_snapshotter::cgroup::memory_limit(),
+        ),
+    };
+    nydus_utils::compress::zstd_frames::set_cursor_budget(zstd_budget);
+    info!(
+        zstd_cursor_memory = zstd_budget,
+        "zstd decoder memory budget"
+    );
+
     // Probe filesystem drivers and promote the selected one to the front of
     // `fs_drivers` — same call convention as `grpc::serve` (grpc/mod.rs)
     // — so the config we hand to `DaemonSupervisor` and `serve_with_supervisor`

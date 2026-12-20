@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use nydus_api::{CacheConfigV2, MetadataSource};
@@ -501,7 +501,7 @@ impl FileCacheEntry {
             is_tarfs,
             is_batch,
             is_zran,
-            zstd_stream_cursor: Mutex::new(None),
+            zstd_cursors: Default::default(),
             dio_enabled: false,
             need_validation,
             bootstrap_digests,
@@ -509,7 +509,7 @@ impl FileCacheEntry {
             lenders,
             backend_served: AtomicBool::new(false),
             #[cfg(test)]
-            after_failed_borrow: Mutex::new(None),
+            after_failed_borrow: std::sync::Mutex::new(None),
             own_ctime: AtomicU64::new(0),
             user_io_batch_size: mgr.user_io_batch_size,
             prefetch_config,

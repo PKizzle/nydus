@@ -1133,6 +1133,22 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
         body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
         push_metric(&mut body, name, value);
     }
+    let (held, budget) = nydus_utils::compress::zstd_frames::cursor_memory();
+    for (name, help, value) in [
+        (
+            "nydus_snapshotter_zstd_cursor_bytes",
+            "Memory held by the decoders of single-frame zstd layers.",
+            held,
+        ),
+        (
+            "nydus_snapshotter_zstd_cursor_budget_bytes",
+            "Memory those decoders may hold before blobs stop getting decoders beyond their first.",
+            budget,
+        ),
+    ] {
+        body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+        push_metric(&mut body, name, value);
+    }
 
     body.push_str("# HELP nydusd_counts The counts of nydus daemon.\n");
     body.push_str("# TYPE nydusd_counts gauge\n");

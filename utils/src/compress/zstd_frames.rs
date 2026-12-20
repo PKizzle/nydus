@@ -13,11 +13,13 @@
 //! where the current frame started, and [`ZstdFrameGenerator`] turns chunk boundaries into
 //! [`ZranContext`] records whose dictionary is empty. Multi-frame layers (zstd:chunked, the
 //! seekable format) get small contexts; a single-frame layer gets one context spanning the
-//! layer, which [`ZstdStreamCursor`] serves by decoding forward.
+//! layer, which [`ZstdStreamCursor`] serves by decoding forward, and a [`ZstdCursorPool`] keeps
+//! several such cursors per blob so readers at different offsets do not restart each other.
 
 use std::io::{self, Read};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use zstd::zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer, get_error_name};
@@ -40,6 +42,85 @@ pub struct ZstdCursorCounters {
     pub starts: u64,
     /// Bytes decoded and discarded to reach a read's offset.
     pub skipped_bytes: u64,
+}
+
+/// Bytes held by the cursors of this process.
+static CURSOR_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Most bytes cursors may hold before a pool stops adding cursors beyond its first.
+static CURSOR_BUDGET: OnceLock<usize> = OnceLock::new();
+/// Every live pool, so a pool short of budget can free another pool's least recently used one.
+static POOLS: Mutex<Vec<Weak<PoolInner>>> = Mutex::new(Vec::new());
+
+/// The share of memory, `1 / MEMORY_SHARE`, the default cursor budget takes: 16 MiB of a 512 MiB
+/// cgroup, a few level-3 decoders (2 MiB window) beside the blob's first.
+const MEMORY_SHARE: u64 = 32;
+
+/// The default cursor budget: `1 / 32` of physical memory or of `memory_limit` (the process's
+/// cgroup limit), whichever is smaller.
+pub fn default_cursor_budget(memory_limit: Option<u64>) -> u64 {
+    // SAFETY: sysconf only reads system configuration.
+    let (pages, page) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    let physical = (pages.max(0) as u64).saturating_mul(page.max(0) as u64);
+    memory_limit.map_or(physical, |l| l.min(physical)) / MEMORY_SHARE
+}
+
+/// Set the process's cursor budget; only the first call has an effect, and it must come before
+/// the first read. Returns whether it took effect.
+pub fn set_cursor_budget(bytes: u64) -> bool {
+    CURSOR_BUDGET
+        .set(usize::try_from(bytes).unwrap_or(usize::MAX))
+        .is_ok()
+}
+
+fn cursor_budget() -> usize {
+    *CURSOR_BUDGET
+        .get_or_init(|| usize::try_from(default_cursor_budget(None)).unwrap_or(usize::MAX))
+}
+
+/// The bytes the process's cursors hold, and the budget for them.
+pub fn cursor_memory() -> (u64, u64) {
+    (
+        CURSOR_BYTES.load(Ordering::Relaxed) as u64,
+        cursor_budget() as u64,
+    )
+}
+
+/// A cursor's share of [`CURSOR_BYTES`], returned when dropped.
+struct Charge(usize);
+
+impl Charge {
+    /// Charge `bytes` whatever the budget.
+    fn force(bytes: usize) -> Self {
+        CURSOR_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        Charge(bytes)
+    }
+
+    /// Charge `bytes` if `budget` has room for them.
+    fn within_budget(bytes: usize, budget: usize) -> Option<Self> {
+        CURSOR_BYTES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&total| total <= budget)
+            })
+            .ok()
+            .map(|_| Charge(bytes))
+    }
+
+    fn set(&mut self, bytes: usize) {
+        CURSOR_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        CURSOR_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+        self.0 = bytes;
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        CURSOR_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+    }
 }
 
 /// The cursor decoding totals of this process.
@@ -379,13 +460,18 @@ pub struct ZstdStreamCursor {
     input: Vec<u8>,
     in_start: usize,
     in_end: usize,
-    scratch: Vec<u8>,
+    /// This cursor's share of the process's cursor memory, measured after its first decode step,
+    /// when libzstd has allocated the window the frame header asks for.
+    charge: Charge,
+    measured: bool,
+    /// Where the measured size is published, for the pool's budget checks.
+    size: Arc<AtomicUsize>,
 }
 
 impl ZstdStreamCursor {
     const READ_SIZE: usize = 1024 * 1024;
 
-    fn new(ctx: &ZranContext) -> io::Result<Self> {
+    fn new(ctx: &ZranContext, charge: Charge, size: Arc<AtomicUsize>) -> io::Result<Self> {
         // The context comes from blob metadata, which is not validated before it gets here.
         let ctx_in_end = ctx
             .in_offset
@@ -406,7 +492,9 @@ impl ZstdStreamCursor {
             input: vec![0u8; Self::READ_SIZE],
             in_start: 0,
             in_end: 0,
-            scratch: vec![0u8; Self::READ_SIZE],
+            charge,
+            measured: false,
+            size,
         })
     }
 
@@ -423,7 +511,7 @@ impl ZstdStreamCursor {
             .as_ref()
             .is_some_and(|c| c.ctx_in_offset == ctx.in_offset && c.out_pos <= offset);
         if !reusable {
-            *cursor = Some(Self::new(ctx)?);
+            *cursor = Some(Self::new(ctx, Charge::force(0), Arc::default())?);
         }
         let this = cursor.as_mut().unwrap();
         let result = this.read_forward(offset, output, &mut read_at);
@@ -440,17 +528,15 @@ impl ZstdStreamCursor {
         output: &mut [u8],
         read_at: &mut impl FnMut(&mut [u8], u64) -> io::Result<usize>,
     ) -> io::Result<()> {
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let mut skipped = Ok(());
-        while skipped.is_ok() && self.out_pos < offset {
-            let want = ((offset - self.out_pos) as usize).min(scratch.len());
-            skipped = self.decode_into(&mut scratch[..want], read_at);
-            if skipped.is_ok() {
+        if self.out_pos < offset {
+            // Allocated per skip rather than held, so an idle cursor does not keep it.
+            let mut scratch = vec![0u8; ((offset - self.out_pos) as usize).min(Self::READ_SIZE)];
+            while self.out_pos < offset {
+                let want = ((offset - self.out_pos) as usize).min(scratch.len());
+                self.decode_into(&mut scratch[..want], read_at)?;
                 SKIPPED_BYTES.fetch_add(want as u64, Ordering::Relaxed);
             }
         }
-        self.scratch = scratch;
-        skipped?;
         self.decode_into(output, read_at)
     }
 
@@ -489,9 +575,218 @@ impl ZstdStreamCursor {
             self.in_start += consumed;
             filled += produced;
             self.out_pos += produced as u64;
+            if !self.measured {
+                self.measured = true;
+                let bytes = self.dctx.sizeof() + self.input.capacity();
+                self.charge.set(bytes);
+                self.size.store(bytes, Ordering::Relaxed);
+            }
         }
         Ok(())
     }
+}
+
+/// The [`ZstdStreamCursor`]s of one blob. A read continues the free cursor nearest below its
+/// offset; without one it starts a new cursor while the process's cursor budget allows, and
+/// otherwise restarts the pool's least recently used one. A blob's first cursor is created
+/// whatever the budget, so a pool never holds less than the single cursor it replaces. Each
+/// cursor has one reader at a time; readers of different offsets decode in parallel.
+pub struct ZstdCursorPool(Arc<PoolInner>);
+
+struct PoolInner {
+    state: Mutex<PoolState>,
+    returned: Condvar,
+    /// Memory of one cursor of this blob, once one has been measured; 0 before.
+    cursor_size: Arc<AtomicUsize>,
+    /// A budget of its own instead of the process's, for tests.
+    budget: Option<usize>,
+    /// Listed in [`POOLS`]: frees other listed pools' cursors and may lose its own to them.
+    registered: bool,
+}
+
+#[derive(Default)]
+struct PoolState {
+    free: Vec<(ZstdStreamCursor, Instant)>,
+    checked_out: usize,
+}
+
+impl PoolState {
+    fn len(&self) -> usize {
+        self.free.len() + self.checked_out
+    }
+
+    fn least_recently_used(&self) -> Option<usize> {
+        (0..self.free.len()).min_by_key(|&i| self.free[i].1)
+    }
+}
+
+impl Default for ZstdCursorPool {
+    fn default() -> Self {
+        Self::new(None, true)
+    }
+}
+
+/// A checked-out cursor, returned to its pool when dropped; dropped instead if `keep` is unset.
+struct Lease<'a> {
+    pool: &'a PoolInner,
+    cursor: Option<ZstdStreamCursor>,
+    keep: bool,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let mut state = self.pool.state.lock().unwrap();
+        state.checked_out -= 1;
+        if let Some(cursor) = self.cursor.take().filter(|_| self.keep) {
+            state.free.push((cursor, Instant::now()));
+        }
+        drop(state);
+        self.pool.returned.notify_all();
+    }
+}
+
+impl ZstdCursorPool {
+    /// Fill `output` with the decompressed bytes of `ctx` at `offset` (relative to the context
+    /// start), reading compressed bytes with `read_at(buf, blob_offset)`.
+    pub fn read(
+        &self,
+        ctx: &ZranContext,
+        offset: u64,
+        output: &mut [u8],
+        mut read_at: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        let mut lease = self.checkout(ctx, offset)?;
+        let cursor = lease.cursor.as_mut().unwrap();
+        let result = cursor.read_forward(offset, output, &mut read_at);
+        // The decoder state is unknown after a failure.
+        lease.keep = result.is_ok();
+        result
+    }
+
+    /// A pool; `registered` lets pools short of budget free its cursors.
+    fn new(budget: Option<usize>, registered: bool) -> Self {
+        let inner = Arc::new(PoolInner {
+            state: Default::default(),
+            returned: Condvar::new(),
+            cursor_size: Default::default(),
+            budget,
+            registered,
+        });
+        if registered {
+            let mut pools = POOLS.lock().unwrap();
+            pools.retain(|p| p.strong_count() > 0);
+            pools.push(Arc::downgrade(&inner));
+        }
+        Self(inner)
+    }
+
+    fn checkout(&self, ctx: &ZranContext, offset: u64) -> io::Result<Lease<'_>> {
+        let inner = &*self.0;
+        let mut freed_elsewhere = false;
+        let mut state = inner.state.lock().unwrap();
+        loop {
+            let nearest = (0..state.free.len())
+                .filter(|&i| {
+                    let c = &state.free[i].0;
+                    c.ctx_in_offset == ctx.in_offset && c.out_pos <= offset
+                })
+                .max_by_key(|&i| state.free[i].0.out_pos);
+            if let Some(i) = nearest {
+                let (cursor, _) = state.free.swap_remove(i);
+                return Ok(self.lease(state, Some(cursor)));
+            }
+            let size = inner.cursor_size.load(Ordering::Relaxed);
+            let charge = if state.len() == 0 {
+                Some(Charge::force(0))
+            } else if size > 0 {
+                // Unmeasured (0): the first cursor has not decoded yet, so wait for it.
+                Charge::within_budget(size, inner.budget.unwrap_or_else(cursor_budget))
+            } else {
+                None
+            };
+            if let Some(charge) = charge {
+                return self.start(state, ctx, charge);
+            }
+            if !freed_elsewhere && inner.registered {
+                freed_elsewhere = true;
+                drop(state);
+                let freed = free_one_elsewhere(inner);
+                state = inner.state.lock().unwrap();
+                if freed {
+                    continue;
+                }
+            }
+            if let Some(i) = state.least_recently_used() {
+                let (old, _) = state.free.swap_remove(i);
+                drop(old);
+                return self.start(state, ctx, Charge::force(size));
+            }
+            state = inner.returned.wait(state).unwrap();
+            freed_elsewhere = false;
+        }
+    }
+
+    fn lease<'a>(
+        &'a self,
+        mut state: std::sync::MutexGuard<'_, PoolState>,
+        cursor: Option<ZstdStreamCursor>,
+    ) -> Lease<'a> {
+        state.checked_out += 1;
+        Lease {
+            pool: &self.0,
+            cursor,
+            keep: false,
+        }
+    }
+
+    /// Check out a new cursor at the context start, built outside the pool's lock.
+    fn start(
+        &self,
+        state: std::sync::MutexGuard<'_, PoolState>,
+        ctx: &ZranContext,
+        charge: Charge,
+    ) -> io::Result<Lease<'_>> {
+        let mut lease = self.lease(state, None);
+        lease.cursor = Some(ZstdStreamCursor::new(
+            ctx,
+            charge,
+            self.0.cursor_size.clone(),
+        )?);
+        Ok(lease)
+    }
+}
+
+/// Drop the least recently used free cursor of another pool holding more than one cursor.
+fn free_one_elsewhere(own: &PoolInner) -> bool {
+    let pools: Vec<Arc<PoolInner>> = POOLS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|p| !std::ptr::eq(&**p, own))
+        .collect();
+    let mut oldest: Option<(Instant, &Arc<PoolInner>)> = None;
+    for pool in &pools {
+        let state = pool.state.lock().unwrap();
+        if state.len() > 1
+            && let Some(i) = state.least_recently_used()
+            && oldest.is_none_or(|(t, _)| state.free[i].1 < t)
+        {
+            oldest = Some((state.free[i].1, pool));
+        }
+    }
+    let Some((_, pool)) = oldest else {
+        return false;
+    };
+    let mut state = pool.state.lock().unwrap();
+    // The pool may have changed since it was looked at.
+    let victim = match state.least_recently_used() {
+        Some(i) if state.len() > 1 => state.free.swap_remove(i),
+        _ => return false,
+    };
+    drop(state);
+    drop(victim);
+    true
 }
 
 #[cfg(test)]
@@ -666,6 +961,206 @@ mod tests {
         let end = plain.len() as u64 - 100;
         assert!(ZstdStreamCursor::read(&mut cursor, &ctx, end, &mut past_end, read_at).is_err());
         assert!(cursor.is_none(), "a failed read drops the decoder state");
+    }
+
+    /// A single-frame stream of `len` bytes and its context. The frame compresses to well under
+    /// one cursor read, so each decoder start reads the backend exactly once.
+    fn single_frame(len: usize) -> (Vec<u8>, Vec<u8>, ZranContext) {
+        let plain = pattern(len, 11);
+        let stream = frame(&plain);
+        let ctx = ZranContext {
+            in_offset: 0,
+            out_offset: 0,
+            in_len: stream.len() as u32,
+            out_len: plain.len() as u32,
+            ctx_byte: 0,
+            ctx_bits: 0,
+            dict: Vec::new(),
+        };
+        assert!(stream.len() < ZstdStreamCursor::READ_SIZE);
+        (plain, stream, ctx)
+    }
+
+    struct Source {
+        stream: Vec<u8>,
+        ctx: ZranContext,
+        reads: AtomicUsize,
+    }
+
+    impl Source {
+        fn new(stream: Vec<u8>, ctx: ZranContext) -> Self {
+            Self {
+                stream,
+                ctx,
+                reads: AtomicUsize::new(0),
+            }
+        }
+
+        fn read(&self, pool: &ZstdCursorPool, offset: usize, len: usize) -> io::Result<Vec<u8>> {
+            let mut out = vec![0u8; len];
+            pool.read(&self.ctx, offset as u64, &mut out, |buf, off| {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                let off = off as usize;
+                let n = buf.len().min(self.stream.len() - off);
+                buf[..n].copy_from_slice(&self.stream[off..off + n]);
+                Ok(n)
+            })?;
+            Ok(out)
+        }
+
+        fn starts(&self) -> usize {
+            self.reads.load(Ordering::Relaxed)
+        }
+    }
+
+    fn positions(pool: &ZstdCursorPool) -> Vec<u64> {
+        let mut out: Vec<u64> = pool
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .free
+            .iter()
+            .map(|c| c.0.out_pos)
+            .collect();
+        out.sort();
+        out
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pool_keeps_interleaved_readers_apart() {
+        for (budget, starts, cursors) in [(usize::MAX, 2, 2), (0, 8, 1)] {
+            let (plain, stream, ctx) = single_frame(3 * MIB);
+            let src = Source::new(stream, ctx);
+            let pool = ZstdCursorPool::new(Some(budget), false);
+            for i in 0..8 {
+                for offset in [i * 4096, MIB + i * 4096] {
+                    let got = src.read(&pool, offset, 4096).unwrap();
+                    assert_eq!(got, plain[offset..offset + 4096]);
+                }
+            }
+            // With no budget the pool keeps one cursor, and every read of the lower reader
+            // after the first restarts it.
+            assert_eq!(src.starts(), starts, "budget {budget}");
+            assert_eq!(pool.0.state.lock().unwrap().len(), cursors);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pool_continues_the_nearest_cursor_below() {
+        let (plain, stream, ctx) = single_frame(3 * MIB);
+        let src = Source::new(stream, ctx);
+        let pool = ZstdCursorPool::new(Some(usize::MAX), false);
+        src.read(&pool, 2 * MIB, 4096).unwrap();
+        src.read(&pool, 0, 4096).unwrap();
+        assert_eq!(positions(&pool), [4096, 2 * MIB as u64 + 4096]);
+        // Both cursors are below; the nearer one continues, and the other stays where it was.
+        let got = src.read(&pool, 2 * MIB + 8192, 4096).unwrap();
+        assert_eq!(got, plain[2 * MIB + 8192..2 * MIB + 12288]);
+        assert_eq!(positions(&pool), [4096, 2 * MIB as u64 + 12288]);
+        src.read(&pool, MIB, 4096).unwrap();
+        assert_eq!(
+            positions(&pool),
+            [MIB as u64 + 4096, 2 * MIB as u64 + 12288]
+        );
+        assert_eq!(src.starts(), 2);
+        // The measured size covers the input buffer and the decoder's window.
+        assert!(pool.0.cursor_size.load(Ordering::Relaxed) > ZstdStreamCursor::READ_SIZE + MIB);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pool_drops_a_cursor_whose_read_failed() {
+        let (plain, stream, ctx) = single_frame(MIB);
+        let src = Source::new(stream, ctx);
+        let pool = ZstdCursorPool::new(Some(usize::MAX), false);
+        src.read(&pool, 0, 4096).unwrap();
+        assert!(src.read(&pool, MIB - 100, 4096).is_err());
+        assert!(positions(&pool).is_empty(), "the failed cursor is gone");
+        assert_eq!(src.read(&pool, 8192, 100).unwrap(), plain[8192..8292]);
+        assert_eq!(pool.0.state.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pool_serves_concurrent_readers() {
+        let (plain, stream, ctx) = single_frame(3 * MIB);
+        let src = Source::new(stream, ctx);
+        let pool = ZstdCursorPool::new(Some(usize::MAX), false);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            for base in [0, 2 * MIB] {
+                let (src, pool, barrier, plain) = (&src, &pool, &barrier, &plain);
+                s.spawn(move || {
+                    for i in 0..16 {
+                        barrier.wait();
+                        let offset = base + i * 8192;
+                        let got = src.read(pool, offset, 8192).unwrap();
+                        assert_eq!(got, plain[offset..offset + 8192]);
+                    }
+                });
+            }
+        });
+        assert!(pool.0.state.lock().unwrap().len() <= 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pool_reads_match_the_plain_data_in_any_order() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % bound
+        };
+        for budget in [usize::MAX, 0] {
+            let (plain, stream, ctx) = single_frame(2 * MIB);
+            let src = Source::new(stream, ctx);
+            let pool = ZstdCursorPool::new(Some(budget), false);
+            for _ in 0..64 {
+                let offset = next(plain.len());
+                let len = 1 + next((plain.len() - offset).min(64 * 1024));
+                let got = src.read(&pool, offset, len).unwrap();
+                assert_eq!(got, plain[offset..offset + len], "{offset}+{len}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pool_short_of_budget_frees_another_pools_idle_cursor() {
+        let (_, stream, ctx) = single_frame(3 * MIB);
+        let src = Source::new(stream, ctx);
+        let rich = ZstdCursorPool::new(Some(usize::MAX), true);
+        src.read(&rich, 2 * MIB, 4096).unwrap();
+        src.read(&rich, 0, 4096).unwrap();
+        assert_eq!(rich.0.state.lock().unwrap().len(), 2);
+
+        let poor = ZstdCursorPool::new(Some(0), true);
+        src.read(&poor, 2 * MIB, 4096).unwrap();
+        src.read(&poor, 0, 4096).unwrap();
+        // The other pool's least recently used cursor goes; it keeps its last one.
+        assert_eq!(positions(&rich), [4096]);
+        assert_eq!(positions(&poor), [4096]);
+        src.read(&poor, 2 * MIB, 4096).unwrap();
+        assert_eq!(positions(&rich), [4096]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sysconf(_SC_PHYS_PAGES) is not emulated")]
+    fn default_budget_is_a_share_of_the_smaller_memory_limit() {
+        let physical = default_cursor_budget(None) * MEMORY_SHARE;
+        assert!(physical > 0);
+        assert_eq!(
+            default_cursor_budget(Some(u64::MAX)),
+            physical / MEMORY_SHARE
+        );
+        assert_eq!(default_cursor_budget(Some(512 << 20)), 16 << 20);
     }
 
     #[test]

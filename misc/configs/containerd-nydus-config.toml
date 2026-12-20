@@ -59,6 +59,10 @@ borrow = false
 # fails (1-3600, default 120). Raise it on slow links; on the fanotify path a
 # reader stays blocked in the kernel this long when the backend stalls.
 # pending_fill_timeout_secs = 120
+# Memory the decoders of single-frame zstd layers may hold together; more
+# decoders spare readers at different offsets a decode from the frame start.
+# Default: 1/32 of physical memory or of the cgroup memory limit, if smaller.
+# zstd_cursor_memory = "64Mi"
 
 # Optional cgroup v2 memory controls for the snapshotter and its in-process
 # daemons. The process remains in its systemd service cgroup. memory_high is

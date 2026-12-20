@@ -24,7 +24,7 @@ use fuse_backend_rs::file_buf::FileVolatileSlice;
 use nix::sys::uio;
 use nydus_api::MetadataSource;
 use nydus_utils::compress::Decoder;
-use nydus_utils::compress::zstd_frames::ZstdStreamCursor;
+use nydus_utils::compress::zstd_frames::ZstdCursorPool;
 use nydus_utils::crypt::{self, Cipher, CipherContext};
 use nydus_utils::digest::{self, RafsDigest};
 use nydus_utils::metrics::{BlobcacheMetrics, Metric};
@@ -305,8 +305,8 @@ pub(crate) struct FileCacheEntry {
     pub(crate) is_batch: bool,
     // The blob is based on ZRan decompression algorithm.
     pub(crate) is_zran: bool,
-    // Forward decoder for zstd contexts too large to decode in memory.
-    pub(crate) zstd_stream_cursor: Mutex<Option<ZstdStreamCursor>>,
+    // Forward decoders for zstd contexts too large to decode in memory.
+    pub(crate) zstd_cursors: ZstdCursorPool,
     // True if direct IO is enabled for the `self.file`, supported for fscache only.
     pub(crate) dio_enabled: bool,
     // Data from the file cache should be validated before use.
@@ -1091,8 +1091,8 @@ impl BlobCache for FileCacheEntry {
         self.is_zran
     }
 
-    fn zstd_stream_cursor(&self) -> Option<&Mutex<Option<ZstdStreamCursor>>> {
-        Some(&self.zstd_stream_cursor)
+    fn zstd_cursors(&self) -> Option<&ZstdCursorPool> {
+        Some(&self.zstd_cursors)
     }
 
     fn need_validation(&self) -> bool {

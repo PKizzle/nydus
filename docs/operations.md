@@ -204,6 +204,17 @@ start. `nydus_snapshotter_zstd_skipped_bytes_total` counts the bytes decoded and
 way to a read's offset. Their rates show what single-frame layers cost in CPU; multi-frame zstd
 layers and gzip do not appear in them.
 
+Each blob keeps a pool of such decoders. A read continues the idle decoder nearest below its
+offset; without one it starts another decoder while `nydus_snapshotter_zstd_cursor_bytes` (the
+memory the decoders hold) stays within `nydus_snapshotter_zstd_cursor_budget_bytes`, first freeing
+the least recently used idle decoder of another blob that has more than one, and otherwise starts
+its own least recently used decoder over. Each blob gets its first decoder regardless of the
+budget. A decoder holds about its frame's window (2 MiB at zstd level 3, 8 MiB at level 19, up to
+128 MiB) plus a 1 MiB input buffer. The budget is `[snapshotter.cache] zstd_cursor_memory`
+(`"64Mi"`, or `"max"`); unset, it is 1/32 of the smaller of physical memory and the snapshotter
+cgroup's `memory.high`/`memory.max` at startup, which is 16 MiB under a 512 MiB `MemoryHigh=`.
+Raise it when `zstd_decoder_starts_total` grows while the decoder bytes sit at the budget.
+
 ## Stage retention
 
 With `[snapshotter.cache] retention = true`, the node view and caches of a released fanotify image
