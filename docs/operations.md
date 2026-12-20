@@ -167,6 +167,11 @@ layers. A plain pull skips layers whose snapshot exists. Or restart the pods tha
 the mount is released. A lost zran index blob cannot be fetched back: restart the pods, after
 which the sweep deletes the incomplete sidecar and the image is converted again.
 
+Auto-accel assumes CRI's default `discard_unpacked_layers = false`. With it set to true, the subject
+manifest carries no layer labels, and a sidecar keeps its gzip layers only through the
+`containerd.io/gc.ref.content.layer` label on each zran index blob. Sidecars converted or
+peer-pulled by a snapshotter without that label lack it until they are created again.
+
 `snapshotter_auto_accel_sidecar_records` and `snapshotter_auto_accel_sidecar_records_pinned` count
 the auto-accel sidecar image records, and those carrying CRI's pin label, as of the reconciler's
 last sidecar sweep. Both appear once a sweep has run. Sidecars are pinned so kubelet's image GC
