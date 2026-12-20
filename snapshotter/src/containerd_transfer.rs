@@ -113,7 +113,8 @@ impl LayerBackfill {
             duration: started.elapsed(),
         };
         for digest in &missing.digests {
-            if let Ok(meta) = std::fs::metadata(self.content_store.blob_path(digest)) {
+            let path = self.content_store.blob_path(digest);
+            if let Some(meta) = path.ok().and_then(|p| std::fs::metadata(p).ok()) {
                 report.blobs += 1;
                 report.bytes += meta.len();
             }

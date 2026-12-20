@@ -1228,11 +1228,7 @@ fn accel_layers_from_manifest(
                 layer.media_type
             );
         }
-        let hex = layer
-            .digest
-            .strip_prefix("sha256:")
-            .unwrap_or(&layer.digest);
-        let path = content_root.join("blobs").join("sha256").join(hex);
+        let path = crate::content_store::content_blob_path(content_root, &layer.digest)?;
         if !path.is_file() {
             missing.push(layer.digest.clone());
             continue;
@@ -1452,6 +1448,11 @@ mod tests {
         );
     }
 
+    /// A canonical digest of 64 `c`s.
+    fn d(c: char) -> String {
+        format!("sha256:{}", c.to_string().repeat(64))
+    }
+
     fn diff_ids(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("sha256:d{i}")).collect()
     }
@@ -1464,12 +1465,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let blobs = root.path().join("blobs/sha256");
         std::fs::create_dir_all(&blobs).unwrap();
-        std::fs::write(blobs.join("aa"), b"a").unwrap();
-        std::fs::write(blobs.join("bb"), b"b").unwrap();
+        std::fs::write(blobs.join(&d('a')[7..]), b"a").unwrap();
+        std::fs::write(blobs.join(&d('b')[7..]), b"b").unwrap();
         let gzip = "application/vnd.oci.image.layer.v1.tar+gzip";
         let manifest: OciManifest = serde_json::from_value(serde_json::json!({ "layers": [
-            { "digest": "sha256:aa", "mediaType": gzip },
-            { "digest": "sha256:bb", "mediaType": "application/vnd.oci.image.layer.v1.tar" },
+            { "digest": d('a'), "mediaType": gzip },
+            { "digest": d('b'), "mediaType": "application/vnd.oci.image.layer.v1.tar" },
         ]}))
         .unwrap();
         let layers =
@@ -1487,14 +1488,21 @@ mod tests {
             assert!(format!("{err:#}").contains("diff IDs"), "{err:#}");
         }
         let nydus: OciManifest = serde_json::from_value(serde_json::json!({ "layers": [
-            { "digest": "sha256:aa", "mediaType": gzip },
-            { "digest": "sha256:bb", "mediaType": gzip,
+            { "digest": d('a'), "mediaType": gzip },
+            { "digest": d('b'), "mediaType": gzip,
               "annotations": { NYDUS_BOOTSTRAP_ANNOTATION: "true" } },
         ]}))
         .unwrap();
         let err =
             accel_layers_from_manifest(&nydus, "sha256:m", root.path(), &diff_ids(2)).unwrap_err();
         assert!(format!("{err:#}").contains("nydus layer"), "{err:#}");
+        let escaping: OciManifest = serde_json::from_value(serde_json::json!({ "layers": [
+            { "digest": "sha256:../../aa", "mediaType": gzip },
+        ]}))
+        .unwrap();
+        let err = accel_layers_from_manifest(&escaping, "sha256:m", root.path(), &diff_ids(1))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("invalid digest"), "{err:#}");
     }
 
     /// Image JSON reads as containerd's Go decoder reads it (the cases are
@@ -1602,12 +1610,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let blobs = root.path().join("blobs/sha256");
         std::fs::create_dir_all(&blobs).unwrap();
-        std::fs::write(blobs.join("bb"), b"present").unwrap();
+        std::fs::write(blobs.join(&d('b')[7..]), b"present").unwrap();
         let gzip = "application/vnd.oci.image.layer.v1.tar+gzip";
         let manifest: OciManifest = serde_json::from_value(serde_json::json!({ "layers": [
-            { "digest": "sha256:aa", "mediaType": gzip },
-            { "digest": "sha256:bb", "mediaType": gzip },
-            { "digest": "sha256:cc", "mediaType": gzip },
+            { "digest": d('a'), "mediaType": gzip },
+            { "digest": d('b'), "mediaType": gzip },
+            { "digest": d('c'), "mediaType": gzip },
         ]}))
         .unwrap();
         let err = accel_layers_from_manifest(&manifest, "sha256:m", root.path(), &diff_ids(3))
@@ -1618,7 +1626,7 @@ mod tests {
             err.downcast_ref::<MissingLayers>(),
             Some(&MissingLayers {
                 manifest: "sha256:m".to_string(),
-                digests: vec!["sha256:aa".to_string(), "sha256:cc".to_string()],
+                digests: vec![d('a'), d('c')],
             })
         );
     }
