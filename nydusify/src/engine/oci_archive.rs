@@ -104,6 +104,21 @@ impl ImportedImage {
 ///
 /// `dest` is expected to be an empty staging directory owned by the caller.
 pub fn import(archive: &Path, dest: &Path, platform: &str) -> Result<ImportedImage> {
+    import_with(archive, dest, platform, select_platform)
+}
+
+/// How an index entry is picked for a platform: [`select_platform`], or
+/// [`crate::engine::oci::select_nydus_platform`] to read a dual-manifest
+/// image through its nydus half.
+pub type SelectPlatform = for<'a> fn(&'a Index, &str) -> Result<&'a Descriptor>;
+
+/// [`import`], picking index entries with `select`.
+pub fn import_with(
+    archive: &Path,
+    dest: &Path,
+    platform: &str,
+    select: SelectPlatform,
+) -> Result<ImportedImage> {
     let file = std::fs::File::open(archive)
         .with_context(|| format!("open archive {}", archive.display()))?;
     // Accept a gzip'd archive too: `docker save | gzip` is a common shape and
@@ -114,6 +129,7 @@ pub fn import(archive: &Path, dest: &Path, platform: &str) -> Result<ImportedIma
         let mut f = std::fs::File::open(archive)?;
         f.read_exact(&mut probe).is_ok() && probe == [0x1f, 0x8b]
     };
+    let file = crate::signal::CancelOnSignal(file);
     if gzipped {
         let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(file));
         unpack_sanitized(&mut ar, dest)?;
@@ -128,7 +144,7 @@ pub fn import(archive: &Path, dest: &Path, platform: &str) -> Result<ImportedIma
         .with_context(|| format!("parse {INDEX_FILE} in {}", archive.display()))?;
 
     let blobs_dir = dest.join("blobs");
-    let top = pick_entry(&index, platform)
+    let top = pick_entry(&index, platform, select)
         .with_context(|| format!("select an image from archive {}", archive.display()))?;
     // The name is recorded on the top-level entry, also when that entry is an
     // index (what `ctr images export` writes for a multi-platform image).
@@ -142,7 +158,7 @@ pub fn import(archive: &Path, dest: &Path, platform: &str) -> Result<ImportedIma
     if is_index(Some(&descriptor.media_type), &manifest_bytes) {
         let nested: Index = serde_json::from_slice(&manifest_bytes)
             .with_context(|| format!("parse index {}", descriptor.digest))?;
-        descriptor = select_platform(&nested, platform)
+        descriptor = select(&nested, platform)
             .with_context(|| format!("select {platform} from index {}", descriptor.digest))?
             .clone();
         manifest_bytes = read_manifest_blob(&blobs_dir, &descriptor)?;
@@ -163,11 +179,15 @@ pub fn import(archive: &Path, dest: &Path, platform: &str) -> Result<ImportedIma
 }
 
 /// The `index.json` entry to import: the only one, or the one for `platform`.
-fn pick_entry<'a>(index: &'a Index, platform: &str) -> Result<&'a Descriptor> {
+fn pick_entry<'a>(
+    index: &'a Index,
+    platform: &str,
+    select: SelectPlatform,
+) -> Result<&'a Descriptor> {
     match index.manifests.as_slice() {
         [] => bail!("the archive lists no manifests"),
         [only] => Ok(only),
-        _ => select_platform(index, platform),
+        _ => select(index, platform),
     }
 }
 
@@ -246,14 +266,21 @@ pub fn export(
     ref_name: &str,
     blobs: &[ArchiveBlob],
 ) -> Result<()> {
-    if let Some(parent) = out.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create archive directory {}", parent.display()))?;
-    }
-    let file =
-        std::fs::File::create(out).with_context(|| format!("create archive {}", out.display()))?;
+    let parent = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create archive directory {}", parent.display()))?;
+    // Written beside `out` and renamed over it once complete, so a failed or
+    // interrupted export leaves no partial archive and keeps a previous one.
+    // A temporary file is private (0600); an archive is not.
+    let permissions = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+    let file = tempfile::Builder::new()
+        .prefix(".archive")
+        .permissions(permissions)
+        .tempfile_in(parent)
+        .with_context(|| format!("create a temporary archive in {}", parent.display()))?;
     let mut builder = tar::Builder::new(file);
 
     let layout = format!("{{\"imageLayoutVersion\":\"{OCI_LAYOUT_VERSION}\"}}");
@@ -290,8 +317,10 @@ pub fn export(
             continue;
         }
         let name = blob_entry_path(&blob.digest)?;
-        let mut f = std::fs::File::open(&blob.path)
-            .with_context(|| format!("open blob {} for archiving", blob.path.display()))?;
+        let mut f = crate::signal::CancelOnSignal(
+            std::fs::File::open(&blob.path)
+                .with_context(|| format!("open blob {} for archiving", blob.path.display()))?,
+        );
         let mut header = tar::Header::new_gnu();
         header.set_size(blob.size);
         header.set_mode(0o644);
@@ -303,7 +332,10 @@ pub fn export(
             .with_context(|| format!("append blob {} to the archive", blob.digest))?;
     }
 
-    builder.into_inner().context("finish archive")?.flush()?;
+    let mut file = builder.into_inner().context("finish archive")?;
+    file.flush()?;
+    file.persist(out)
+        .with_context(|| format!("move the archive into place at {}", out.display()))?;
     Ok(())
 }
 
@@ -382,6 +414,33 @@ mod tests {
             entry["platform"] = serde_json::json!({"os": "linux", "architecture": arch});
         }
         entry
+    }
+
+    #[test]
+    fn a_failed_export_keeps_the_previous_archive_and_leaves_nothing_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.tar");
+        std::fs::write(&out, b"the previous archive").unwrap();
+        let missing = ArchiveBlob {
+            digest: sha256_digest(b"layer"),
+            size: 5,
+            path: dir.path().join("no-such-blob"),
+        };
+        let manifest = br#"{"schemaVersion":2}"#;
+        let mt = registry_client::types::MEDIA_TYPE_OCI_MANIFEST;
+        assert!(export(&out, manifest, mt, "localhost/app:v1", &[missing]).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), b"the previous archive");
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["out.tar"], "a partial archive was left behind");
+
+        export(&out, manifest, mt, "localhost/app:v1", &[]).unwrap();
+        let md = std::fs::metadata(&out).unwrap();
+        assert_eq!(md.permissions().mode() & 0o777, 0o644);
+        assert!(md.len() > 1024);
     }
 
     #[test]

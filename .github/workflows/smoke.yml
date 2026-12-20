@@ -279,7 +279,12 @@ jobs:
     - name: Unit Test
       run: |
         export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-        bash misc/sudo-env.sh PATH RUSTUP_HOME 'CARGO_*' -- make ut-nextest RUSTUP="$(command -v rustup)"
+        # nydusify's convert --reverse end-to-end tests run this nydus-image; with CI set, they
+        # fail instead of skipping when it is missing. Same toolchain as the tests, so the
+        # build is shared.
+        rustup run stable cargo build --bin nydus-image
+        export NYDUS_IMAGE="$PWD/target/debug/nydus-image"
+        bash misc/sudo-env.sh PATH RUSTUP_HOME 'CARGO_*' NYDUS_IMAGE CI -- make ut-nextest RUSTUP="$(command -v rustup)"
     # The vendored fuse-backend-rs is not a workspace member, so `make ut-nextest` skips its tests.
     # Root, because one of them mounts a FUSE session.
     - name: Unit Test (vendored fuse-backend-rs)

@@ -144,6 +144,11 @@ permissions, or restore it from a copy) to let them run again. Do not move it as
 is live: the mount then has no record, so the next restart reclaims its parked fd and detaches the
 mount. If the record cannot be repaired, stop the pods using that mount first, then remove it.
 
+Auto-accel assumes CRI's default `discard_unpacked_layers = false`. With it set to true, the subject
+manifest carries no layer labels, and a sidecar keeps its gzip layers only through the
+`containerd.io/gc.ref.content.layer` label on each zran index blob. Sidecars converted or
+peer-pulled by a snapshotter without that label lack it until they are created again.
+
 `snapshotter_auto_accel_sidecar_records` and `snapshotter_auto_accel_sidecar_records_pinned` count
 the auto-accel sidecar image records, and those carrying CRI's pin label, as of the reconciler's
 last sidecar sweep. Both appear once a sweep has run. Sidecars are pinned so kubelet's image GC
