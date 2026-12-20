@@ -326,6 +326,17 @@ write fails the job. A `Write` that ends in `AlreadyExists` counts as stored onc
 the blob, as in containerd's own client. Files stream to containerd in 1 MiB reads after one
 hashing pass, never held in memory whole.
 
+**Layer roots.** Every sidecar blob carries `containerd.io/gc.ref.content.subject` = the original
+platform manifest, whose `gc.ref.content.l.<n>` labels root the gzip layers. Each zran index blob
+also carries `containerd.io/gc.ref.content.layer` = its own gzip layer, written by the auto-zran
+upload and by the peer pull, so a sidecar roots its layers even when the subject manifest has no
+layer labels (CRI's `discard_unpacked_layers = true`). The peer pull takes that layer from the
+verified sidecar config (`zran_indexes[].layer_digest`, the layer `stage()` links), never from the
+manifest's layer annotation, and a non-canonical digest gets no edge. containerd's GC ignores an
+edge to content it does not have. Spegel does not follow gc.ref labels, so the edge does not change
+what it advertises. A sidecar created without the edge keeps its old labels until its record is
+deleted and the image is converted or pulled from a peer again.
+
 **Sidecar record lifecycle.** A sidecar Image record lives in the configured containerd namespace
 (Spegel advertises only image records there), so CRI lists it as an image. No container ever uses
 it, and kubelet's age-based image GC would delete it under a running subject image, after which
@@ -333,10 +344,33 @@ containerd's GC collects the zran indexes and bootstrap it roots. Every sidecar 
 carries CRI's pin label `io.cri-containerd.pinned=pinned`, which kubelet's image GC skips: the
 auto-zran upsert and the peer pull write it, and the reconciler's sidecar sweep
 (`check_orphan_sidecars`) adds it to any record without it. That sweep owns the record's lifecycle:
-it deletes a sidecar record once its subject image is gone or its content is incomplete. Only
-kubelet's image GC honours the pin. A sidecar whose record lost a blob it roots is repaired by the next `Prepare` of its image: `AutoAccelDiscovery::resolve`
-deletes the record (only while it still points at the broken manifest) and resolves the sidecar
-again, which pulls it from a peer or, without one, falls back to overlay and a fresh conversion.
+it deletes a sidecar record once its subject image is gone or its content is incomplete. The
+subject is gone when no image record names it: neither as its target nor as a manifest of its
+index, nested indexes followed and no platform matched (`containerd_lookup::manifest_digests`).
+An image whose index cannot be read keeps the sidecars it may own, those whose
+`nydus.auto-accel.subject-image` label names an image of its repository (the label names only the
+tag that triggered the conversion, and every tag of the manifest shares the sidecar) and those
+without the label (peer pulls), and the sweep goes on with the rest. The images are listed again right before each such delete, so
+an image pulled during the sweep keeps its sidecar. Only kubelet's image GC honours the pin. The record roots the blobs a live mount's daemon rebuild
+(restart, takeover, heal, `recover()`) reopens by their `auto-accel/<slug>/backend/` links, so
+neither the sweep nor `resolve` deletes it while a mount serves or starts on that work dir. A
+mount serves it when a live daemon record or in-memory instance has the bootstrap
+`auto-accel/<slug>/stage/bootstrap` (`layout::accel_work_dir`, from the path alone), and starts
+on it while a `Prepare` holds `DaemonSupervisor::hold_accel_work_dir`, from before staging until
+its daemon is recorded live or has failed. The sweep reads that set again on the blocking pool
+before each delete, holds first, and deletes nothing in a pass where a daemon record cannot be
+read or decoded. A sidecar whose record lost a blob it roots is repaired by the next `Prepare` of
+its image: `AutoAccelDiscovery::resolve` deletes the record (only while it still points at the
+broken manifest and no live mount uses it) and resolves the sidecar again, which pulls it from a
+peer or, without one, falls back to overlay and a fresh conversion. The same slow pass counts, per
+(mount, blob), the links a rebuild of a live accel mount would fail to open as
+`snapshotter_auto_accel_live_blobs_missing`: each data blob in the bootstrap's blob table, and each
+zran index (separate meta blob) whose blob meta in `daemons/<slug>/stage/` does not load through
+the meta loader (`BlobCompressionContextInfo::new`, read-only). A mount whose bootstrap cannot be
+read counts in `snapshotter_auto_accel_live_mounts_unchecked` instead. After the record deletes, the sweep removes
+each `auto-accel/<slug>` stage dir whose sidecar record is gone, under the same live and starting
+checks, read again before each removal (`sweep_accel_dirs`). A stage dir is only a staging of its
+sidecar, so a later `Prepare` stages it again; dirs whose name is not a 16-hex slug are left alone.
 A daemon that has served needs none of the sidecar's own blobs to restart: the staged bootstrap is
 a copy, and a zran index is only the source of the blob meta file the cache keeps next to its
 layer's data file (`<blob_id>.blob.meta`). A cache entry whose meta blob the backend cannot open

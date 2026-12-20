@@ -133,12 +133,62 @@ Caveat: the TCP endpoint emits the process and snapshot-operation metrics plus
 tracked inside the sysctl controller and are unreachable from the TCP handler, so they render as
 `0`/absent there. Scrape the UDS `/metrics` if you need the GC counters.
 
+`nydus_snapshotter_daemon_records_unreadable` and `nydus_snapshotter_daemon_records_undecodable`
+count the files under `daemons/records/` that the last read could not read (`failed to read daemon
+record`, logged with the errno) and could not decode (`failed to decode daemon record`). Each such
+record may be a live mount, so while either is non-zero, cache GC and the stale daemon dir sweep do
+nothing and log why (retention eviction and record pruning still run on the records that decode),
+`snapshotter_cache_blobs_in_use` is left out of `/metrics`, and a restart leaves a parked fd
+without a readable record parked instead of reclaiming its mount. Repair the named file (fix its
+permissions, or restore it from a copy) to let them run again. Do not move it aside while its mount
+is live: the mount then has no record, so the next restart reclaims its parked fd and detaches the
+mount. If the record cannot be repaired, stop the pods using that mount first, then remove it.
+
+`snapshotter_auto_accel_live_blobs_missing` counts, per (mount, blob), the blobs a daemon rebuild
+of a live auto-accel mount would fail to open from `auto-accel/<slug>/backend`: each data blob the
+bootstrap's blob table names, and each zran index blob whose blob meta is not cached in
+`daemons/<slug>/stage/` (a cached blob meta serves without its index; a `.blob.meta` that exists
+but does not load, such as one sized ahead of its download, does not count as cached). Links the
+rebuild does not open are not counted. `snapshotter_auto_accel_live_mounts_unchecked` counts the
+live auto-accel mounts whose bootstrap could not be read, so their blobs are not in the first
+gauge. Both are set on the reconciler's slow passes when auto-accel is enabled, appear once a pass
+has counted, and hold the values of the last pass that could read every daemon record: a pass in
+which a record cannot be read or decoded leaves them unchanged (see the record gauges above). The
+first pass that finds a blob missing logs `live auto-accel mount lost a blob` with the daemon slug
+and the blob id; the first that cannot read a mount's bootstrap logs `cannot read the blob table of
+a live auto-accel mount`. Such a mount keeps serving, since its daemon holds the blob open, but its
+next daemon rebuild fails: a snapshotter restart, a takeover, an in-place heal or a recovery all
+fail the same way. When either gauge is non-zero, do not restart the snapshotter on that node until
+the blob is back or the mount is gone. Fetch the original image's content again by digest, in the
+snapshotter's containerd namespace (`ctr -n <namespace> content fetch <repo>@<manifest digest>`,
+`k8s.io` by default; on k3s `k3s ctr`; add `--user` or `--hosts-dir` as the registry needs). Do
+not fetch by tag: if the tag has moved, the fetch repoints the image record and brings the wrong
+layers. A plain pull skips layers whose snapshot exists. Or restart the pods that use the image so
+the mount is released. A lost zran index blob cannot be fetched back: restart the pods, after
+which the sweep deletes the incomplete sidecar and the image is converted again.
+
+Auto-accel assumes CRI's default `discard_unpacked_layers = false`. With it set to true, the subject
+manifest carries no layer labels, and a sidecar keeps its gzip layers only through the
+`containerd.io/gc.ref.content.layer` label on each zran index blob. Sidecars converted or
+peer-pulled by a snapshotter without that label lack it until they are created again.
+
 `snapshotter_auto_accel_sidecar_records` and `snapshotter_auto_accel_sidecar_records_pinned` count
 the auto-accel sidecar image records, and those carrying CRI's pin label, as of the reconciler's
 last sidecar sweep. Both appear once a sweep has run. Sidecars are pinned so kubelet's image GC
 skips them, and the snapshotter removes one itself when its subject image goes; the sweep pins any
 record without the label and logs how many it pinned. A drop in the total that no
-`removed auto-accel sidecar record` log line explains means something else deleted them.
+`removed auto-accel sidecar record` log line explains means something else deleted them. The
+sweep keeps a sidecar record while a mount serves or starts on its `auto-accel/<slug>` work dir,
+even after its subject image is removed, logs `keeping auto-accel sidecar record a live mount
+uses` once, and deletes it on the first slow pass after the mount is gone. It deletes nothing in a
+pass where a daemon record cannot be read or decoded (see the record gauges above). After the record
+deletes it removes the `auto-accel/<slug>` stage dir (a bootstrap copy and a backend symlink farm)
+of every sidecar whose record is gone and that no live or starting mount uses. It renames the
+dir to `auto-accel/.detached-<slug>-<time>` before removing it; a `.detached-*` dir left by a
+crash goes on the next slow pass.
+`snapshotter_auto_accel_stage_dirs_removed_total` and
+`snapshotter_auto_accel_stage_dir_bytes_removed_total` count the dirs it removed and the bytes
+they allocated.
 
 A node whose sidecar blobs were collected anyway (before the pin, or by hand) keeps its
 accelerated mounts across a snapshotter restart: each daemon serves from the blob meta its cache

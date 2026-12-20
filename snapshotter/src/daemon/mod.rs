@@ -593,6 +593,31 @@ pub struct DaemonSupervisor {
     /// Slugs whose parked group the startup sweep could not finish. The events-answered token
     /// never lists them, so the next process sweeps them again.
     unswept: StdMutex<HashSet<String>>,
+    /// Daemon records the last read of the records dir could not read, and could not decode.
+    records_unreadable: AtomicUsize,
+    records_undecodable: AtomicUsize,
+    /// Slugs of the `auto-accel/<slug>` work dirs a Prepare is staging or starting a daemon on,
+    /// with how many Prepares hold each (see [`Self::hold_accel_work_dir`]).
+    accel_holds: Arc<StdMutex<HashMap<String, usize>>>,
+}
+
+/// Marks an `auto-accel/<slug>` work dir in use while held (see
+/// [`DaemonSupervisor::hold_accel_work_dir`]).
+pub struct AccelWorkDirHold {
+    holds: Arc<StdMutex<HashMap<String, usize>>>,
+    slug: String,
+}
+
+impl Drop for AccelWorkDirHold {
+    fn drop(&mut self) {
+        let mut holds = self.holds.lock().unwrap();
+        if let Some(n) = holds.get_mut(&self.slug) {
+            *n -= 1;
+            if *n == 0 {
+                holds.remove(&self.slug);
+            }
+        }
+    }
 }
 
 /// A stopped daemon record whose stage is gone is deleted after this long idle. It outlives its
@@ -643,6 +668,9 @@ impl DaemonSupervisor {
                     .finish()
             },
             unswept: StdMutex::new(HashSet::new()),
+            records_unreadable: AtomicUsize::new(0),
+            records_undecodable: AtomicUsize::new(0),
+            accel_holds: Arc::default(),
         }
     }
 
@@ -1426,7 +1454,11 @@ impl DaemonSupervisor {
     /// records are read after the locks. Callers run the GC pass without
     /// awaiting after this returns, so no start begins in between on the
     /// supervisor's runtime thread.
-    pub async fn protected_cache_slugs(&self) -> HashSet<String> {
+    ///
+    /// An error when the records cannot all be read: the cache file of a daemon
+    /// known only by its record is its EROFS device, so a GC pass must not run
+    /// without that record.
+    pub async fn protected_cache_slugs(&self) -> Result<HashSet<String>> {
         let mut protected: HashSet<String> = {
             let instances = self.instances.read().await;
             instances
@@ -1439,12 +1471,104 @@ impl DaemonSupervisor {
                 protected.insert(slug_for(image_ref));
             }
         }
-        for record in self.read_persisted_records() {
+        let read = self
+            .try_read_persisted_records()
+            .context("failed to read the daemon records")?;
+        if !read.complete() {
+            bail!(
+                "{} daemon records cannot be read and {} cannot be decoded; \
+                 the cache slugs they protect are unknown",
+                read.unreadable,
+                read.undecodable
+            );
+        }
+        for record in read.records {
             if record.live {
                 protected.insert(record.slug);
             }
         }
-        protected
+        Ok(protected)
+    }
+
+    /// Mark the `auto-accel/<slug>` work dir in use until the returned hold drops. A Prepare
+    /// takes it before staging the sidecar and keeps it until its daemon is inserted and
+    /// recorded live (or failed to start), so the sidecar sweep sees a daemon still starting.
+    pub fn hold_accel_work_dir(&self, slug: &str) -> AccelWorkDirHold {
+        *self
+            .accel_holds
+            .lock()
+            .unwrap()
+            .entry(slug.to_string())
+            .or_default() += 1;
+        AccelWorkDirHold {
+            holds: self.accel_holds.clone(),
+            slug: slug.to_string(),
+        }
+    }
+
+    /// Rename the `auto-accel/<slug>` work dir `dir` to `trash` unless a Prepare holds it or an
+    /// in-memory instance serves it. Decided and renamed under the holds lock, which
+    /// [`Self::hold_accel_work_dir`] takes before a Prepare stages, so a Prepare either holds it
+    /// first and keeps it, or stages a fresh dir after the rename. Returns whether it was renamed.
+    pub fn detach_accel_work_dir(&self, slug: &str, dir: &Path, trash: &Path) -> io::Result<bool> {
+        let holds = self.accel_holds.lock().unwrap();
+        if holds.contains_key(slug) {
+            return Ok(false);
+        }
+        // A start drops its hold only after inserting its instance.
+        let Some(instances) = self.instances.try_read() else {
+            return Ok(false);
+        };
+        if instances
+            .values()
+            .any(|i| crate::layout::accel_slug(&i.bootstrap) == Some(slug))
+        {
+            return Ok(false);
+        }
+        fs::rename(dir, trash)?;
+        drop(instances);
+        drop(holds);
+        Ok(true)
+    }
+
+    /// Whether a mount other than `hold`'s own Prepare uses its work dir: another Prepare holds
+    /// it too, or a live daemon serves it. True when the records cannot all be read.
+    pub async fn accel_work_dir_used_by_others(&self, hold: &AccelWorkDirHold) -> bool {
+        if self
+            .accel_holds
+            .lock()
+            .unwrap()
+            .get(&hold.slug)
+            .is_some_and(|&n| n > 1)
+        {
+            return true;
+        }
+        self.live_accel_slugs(false)
+            .await
+            .is_none_or(|live| live.contains(&hold.slug))
+    }
+
+    /// Slugs of the `auto-accel/<slug>` work dirs a live daemon serves (an in-memory instance or
+    /// a live record), plus with `starting` the held ones ([`Self::hold_accel_work_dir`]).
+    /// `None` when the records cannot all be read: any of them may be such a daemon.
+    ///
+    /// The holds are read first, then the records and instances: a Prepare inserts and records
+    /// its daemon before it drops its hold, so one that finishes meanwhile is seen.
+    pub async fn live_accel_slugs(&self, starting: bool) -> Option<HashSet<String>> {
+        let mut slugs: HashSet<String> = if starting {
+            self.accel_holds.lock().unwrap().keys().cloned().collect()
+        } else {
+            HashSet::new()
+        };
+        let records = self.complete_daemon_records().await?;
+        slugs.extend(
+            records
+                .iter()
+                .filter(|r| r.live)
+                .filter_map(|r| crate::layout::accel_slug(&r.bootstrap))
+                .map(str::to_string),
+        );
+        Some(slugs)
     }
 
     /// Probe every live daemon instance's mountpoint and report which mounts
@@ -1708,16 +1832,14 @@ impl DaemonSupervisor {
         Ok(backend)
     }
 
-    /// The auto-accel backend dir for `bootstrap`, when the bootstrap is an
-    /// auto-accel stage bootstrap (`auto-accel/<id>/stage/bootstrap` with the
-    /// localfs backend dir beside it). `None` means a registry-shaped
-    /// bootstrap.
+    /// The auto-accel backend dir for `bootstrap`, when the bootstrap is a
+    /// stage bootstrap (`<id>/stage/bootstrap`) with the localfs backend dir
+    /// beside it. `None` means a registry-shaped bootstrap. Any `<id>` is
+    /// taken, not only `auto-accel/<id>`: the root-only fanotify tests lay a
+    /// sidecar out elsewhere and rely on this routing.
     fn accel_backend_for(bootstrap: &Path) -> Option<PathBuf> {
-        bootstrap
-            .parent()
-            .filter(|p| p.file_name().is_some_and(|n| n == "stage"))
-            .and_then(|p| p.parent())
-            .map(|p| p.join("backend"))
+        crate::layout::stage_work_dir(bootstrap)
+            .map(|work_dir| work_dir.join("backend"))
             .filter(|b| b.is_dir())
     }
 
@@ -2050,7 +2172,31 @@ impl DaemonSupervisor {
     /// Return live and persisted daemon records. Live records take precedence
     /// over older persisted records with the same slug.
     pub async fn daemon_records(&self) -> Vec<DaemonStatusRecord> {
-        let mut records = self.read_persisted_records();
+        self.with_live_records(self.read_persisted_records()).await
+    }
+
+    /// [`Self::daemon_records`] with the persisted records read on the blocking pool, or `None`
+    /// when one of them cannot be read or decoded.
+    pub(crate) async fn complete_daemon_records(&self) -> Option<Vec<DaemonStatusRecord>> {
+        let dir = self.record_dir();
+        let read = match blocking::unblock(move || read_record_dir(&dir)).await {
+            Ok(read) => read,
+            Err(e) => {
+                warn!(error = %e, "failed to read daemon records directory");
+                return None;
+            }
+        };
+        self.note_record_read(&read);
+        if !read.complete() {
+            return None;
+        }
+        Some(self.with_live_records(read.records).await)
+    }
+
+    async fn with_live_records(
+        &self,
+        mut records: Vec<DaemonStatusRecord>,
+    ) -> Vec<DaemonStatusRecord> {
         let instances = self.instances.read().await;
         for inst in instances.values() {
             let live = self.record_for_instance(inst, true);
@@ -2723,21 +2869,40 @@ impl DaemonSupervisor {
         )
         .await;
         self.unswept.lock().unwrap().extend(unswept);
-        let records = self.read_persisted_records();
+        // A live mount whose record cannot be read looks recordless: its fd is not reclaimed.
+        let (records, complete) = match self.try_read_persisted_records() {
+            Ok(read) => {
+                let complete = read.complete();
+                (read.records, complete)
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to read daemon records directory");
+                (Vec::new(), false)
+            }
+        };
         let by_slug: HashMap<&str, &DaemonStatusRecord> = records
             .iter()
             .filter(|r| r.live)
             .map(|r| (r.slug.as_str(), r))
             .collect();
+        let reclaim = reclaimable_parked(stored.keys().map(String::as_str), &by_slug, complete);
 
         let mut restored = 0;
         for (slug, fds) in &stored {
             let Some(record) = by_slug.get(slug.as_str()) else {
-                warn!(
-                    slug,
-                    "preserved fd has no live daemon record; reclaiming the orphaned mount"
-                );
-                self.reclaim_unadoptable_fd(slug);
+                if reclaim.contains(&slug.as_str()) {
+                    warn!(
+                        slug,
+                        "preserved fd has no live daemon record; reclaiming the orphaned mount"
+                    );
+                    self.reclaim_unadoptable_fd(slug);
+                } else {
+                    warn!(
+                        slug,
+                        "preserved fd has no readable live daemon record, and some record cannot \
+                         be read or decoded; leaving it parked"
+                    );
+                }
                 continue;
             };
             // Newest parked generation wins: stores written by builds that
@@ -3575,37 +3740,121 @@ impl DaemonSupervisor {
         .await
     }
 
+    /// The persisted daemon records, or none when the records dir cannot be read. Records that
+    /// cannot be read or decoded are left out: callers that must not act on a partial set use
+    /// [`Self::try_read_persisted_records`] and check [`PersistedRecords::complete`].
     pub(crate) fn read_persisted_records(&self) -> Vec<DaemonStatusRecord> {
-        self.try_read_persisted_records().unwrap_or_else(|e| {
-            warn!(error = %e, "failed to read daemon records directory");
-            Vec::new()
-        })
+        match self.try_read_persisted_records() {
+            Ok(read) => read.records,
+            Err(e) => {
+                warn!(error = %e, "failed to read daemon records directory");
+                Vec::new()
+            }
+        }
     }
 
     /// The persisted daemon records; an unreadable records dir is an error, a missing one empty.
-    /// An undecodable record is skipped with a warning.
-    pub(crate) fn try_read_persisted_records(&self) -> io::Result<Vec<DaemonStatusRecord>> {
-        let entries = match fs::read_dir(self.record_dir()) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
-        let mut out = Vec::new();
-        for entry in entries.flatten() {
-            // Skip tmp files left behind by a crash inside `atomic_write`.
-            if entry.path().extension().is_some_and(|e| e == "tmp") {
+    /// A record that cannot be read or decoded is counted and logged, and the counts of the last
+    /// read feed the `nydus_snapshotter_daemon_records_{unreadable,undecodable}` gauges.
+    pub(crate) fn try_read_persisted_records(&self) -> io::Result<PersistedRecords> {
+        let read = read_record_dir(&self.record_dir())?;
+        self.note_record_read(&read);
+        Ok(read)
+    }
+
+    fn note_record_read(&self, read: &PersistedRecords) {
+        self.records_unreadable
+            .store(read.unreadable, Ordering::Relaxed);
+        self.records_undecodable
+            .store(read.undecodable, Ordering::Relaxed);
+    }
+
+    /// (unreadable, undecodable) daemon records as of the last read of the records dir.
+    pub fn bad_record_counts(&self) -> (usize, usize) {
+        (
+            self.records_unreadable.load(Ordering::Relaxed),
+            self.records_undecodable.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Read every record in `dir` (see [`DaemonSupervisor::try_read_persisted_records`]).
+fn read_record_dir(dir: &Path) -> io::Result<PersistedRecords> {
+    let mut out = PersistedRecords::default();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                warn!(error = %e, errno = ?e.raw_os_error(), "failed to list a daemon record");
+                out.unreadable += 1;
                 continue;
             }
-            match fs::read(entry.path())
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<DaemonStatusRecord>(&bytes).ok())
-            {
-                Some(record) => out.push(record),
-                None => warn!(path = %entry.path().display(), "failed to decode daemon record"),
+        };
+        let path = entry.path();
+        // Skip tmp files left behind by a crash inside `atomic_write`.
+        if path.extension().is_some_and(|e| e == "tmp") {
+            continue;
+        }
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            // Removed since the listing.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                warn!(
+                    path = %path.display(),
+                    error = %e,
+                    errno = ?e.raw_os_error(),
+                    "failed to read daemon record"
+                );
+                out.unreadable += 1;
+                continue;
+            }
+        };
+        match serde_json::from_slice::<DaemonStatusRecord>(&bytes) {
+            Ok(record) => out.records.push(record),
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "failed to decode daemon record");
+                out.undecodable += 1;
             }
         }
-        Ok(out)
     }
+    Ok(out)
+}
+
+/// One read of the persisted daemon records.
+#[derive(Debug, Default)]
+pub(crate) struct PersistedRecords {
+    pub records: Vec<DaemonStatusRecord>,
+    /// Records that could not be listed or read (one removed since the listing is not counted).
+    pub unreadable: usize,
+    /// Records that were read but do not decode.
+    pub undecodable: usize,
+}
+
+impl PersistedRecords {
+    /// Whether every record was read and decoded, so that a record missing from `records` is a
+    /// daemon that has none.
+    pub fn complete(&self) -> bool {
+        self.unreadable == 0 && self.undecodable == 0
+    }
+}
+
+/// The parked slugs without a live record whose fd and mount `restore_from_store` reclaims:
+/// none unless every record was read (`records_complete`), since one that was not may be theirs.
+fn reclaimable_parked<'a>(
+    parked: impl IntoIterator<Item = &'a str>,
+    live: &HashMap<&str, &DaemonStatusRecord>,
+    records_complete: bool,
+) -> Vec<&'a str> {
+    parked
+        .into_iter()
+        .filter(|slug| records_complete && !live.contains_key(slug))
+        .collect()
 }
 
 /// The start gap of a daemon of the image whose record is `previous`, starting at `now`: learned
@@ -7548,9 +7797,124 @@ mod tests {
 
         let start_lock = supervisor.start_lock(image_ref).await;
         let starting = start_lock.lock().await;
-        assert!(supervisor.protected_cache_slugs().await.contains(&slug));
+        assert!(
+            supervisor
+                .protected_cache_slugs()
+                .await
+                .unwrap()
+                .contains(&slug)
+        );
         drop(starting);
-        assert!(!supervisor.protected_cache_slugs().await.contains(&slug));
+        assert!(
+            !supervisor
+                .protected_cache_slugs()
+                .await
+                .unwrap()
+                .contains(&slug)
+        );
+    }
+
+    /// A stage dir is detached only while no Prepare holds it: a hold taken after the sweep read
+    /// the live set still keeps it.
+    #[test]
+    fn an_accel_work_dir_is_detached_only_while_unheld() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SnapshotterConfig::default();
+        config.snapshotter.root = tmp.path().to_path_buf();
+        let supervisor = DaemonSupervisor::new(config);
+        let slug = "0123456789abcdef";
+        let dir = tmp.path().join("auto-accel").join(slug);
+        let trash = tmp.path().join("auto-accel/.detached-x");
+        fs::create_dir_all(dir.join("stage")).unwrap();
+
+        let hold = supervisor.hold_accel_work_dir(slug);
+        assert!(
+            !supervisor
+                .detach_accel_work_dir(slug, &dir, &trash)
+                .unwrap()
+        );
+        assert!(dir.exists());
+        drop(hold);
+        assert!(
+            supervisor
+                .detach_accel_work_dir(slug, &dir, &trash)
+                .unwrap()
+        );
+        assert!(!dir.exists() && trash.join("stage").exists());
+    }
+
+    /// A Prepare's own hold does not make its work dir used by others; a second Prepare's hold,
+    /// a live record serving it, or a record that cannot be decoded does.
+    #[compio::test]
+    async fn an_accel_work_dir_is_used_by_others_beyond_the_own_hold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SnapshotterConfig::default();
+        config.snapshotter.root = tmp.path().to_path_buf();
+        let supervisor = DaemonSupervisor::new(config);
+        let slug = "0123456789abcdef";
+        let own = supervisor.hold_accel_work_dir(slug);
+        assert!(!supervisor.accel_work_dir_used_by_others(&own).await);
+
+        let other = supervisor.hold_accel_work_dir(slug);
+        assert!(supervisor.accel_work_dir_used_by_others(&own).await);
+        drop(other);
+        assert!(!supervisor.accel_work_dir_used_by_others(&own).await);
+
+        fs::create_dir_all(supervisor.record_dir()).unwrap();
+        let record = sample_record(
+            tmp.path()
+                .join(format!("auto-accel/{slug}/stage/bootstrap")),
+        );
+        fs::write(
+            supervisor.record_path(&record.slug),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        assert!(supervisor.accel_work_dir_used_by_others(&own).await);
+        fs::write(supervisor.record_path(&record.slug), b"{ not a record").unwrap();
+        assert!(supervisor.accel_work_dir_used_by_others(&own).await);
+        fs::remove_file(supervisor.record_path(&record.slug)).unwrap();
+        assert!(!supervisor.accel_work_dir_used_by_others(&own).await);
+    }
+
+    /// A live mount known only by its record keeps its cache protected: a record that cannot be
+    /// read or decoded might be that mount, so the protection set is an error rather than one
+    /// without it.
+    #[compio::test]
+    async fn cache_gc_protection_fails_while_a_record_is_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SnapshotterConfig::default();
+        config.snapshotter.root = tmp.path().to_path_buf();
+        let supervisor = DaemonSupervisor::new(config);
+        fs::create_dir_all(supervisor.record_dir()).unwrap();
+        let record = sample_record(PathBuf::from("/tmp/bootstrap"));
+        fs::write(
+            supervisor.record_path(&record.slug),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            supervisor
+                .protected_cache_slugs()
+                .await
+                .unwrap()
+                .contains(&record.slug)
+        );
+
+        let bad = supervisor.record_path("other-app");
+        fs::write(&bad, b"{ not a record").unwrap();
+        assert!(supervisor.protected_cache_slugs().await.is_err());
+        assert_eq!(supervisor.bad_record_counts(), (0, 1));
+
+        fs::remove_file(&bad).unwrap();
+        // A record that is no readable file (EISDIR here) is unreadable, not undecodable.
+        fs::create_dir(&bad).unwrap();
+        assert!(supervisor.protected_cache_slugs().await.is_err());
+        assert_eq!(supervisor.bad_record_counts(), (1, 0));
+
+        fs::remove_dir(&bad).unwrap();
+        assert!(supervisor.protected_cache_slugs().await.is_ok());
+        assert_eq!(supervisor.bad_record_counts(), (0, 0));
     }
 
     /// An explicit spawn waits for the image's start lock, so it cannot stage or mount while an
@@ -7916,6 +8280,17 @@ mod tests {
         let record: DaemonStatusRecord = serde_json::from_value(value).unwrap();
         assert!(record.holder_keys.is_empty());
         assert_eq!(restored_holder_state(&record), (1, HashSet::new()));
+    }
+
+    /// A parked fd without a live record is reclaimed only when every record was read: a
+    /// record that cannot be read or decoded may be its live mount.
+    #[test]
+    fn parked_fds_without_a_record_are_kept_while_a_record_is_unreadable() {
+        let record = sample_record(PathBuf::from("/tmp/bootstrap"));
+        let live = HashMap::from([(record.slug.as_str(), &record)]);
+        let parked = [record.slug.as_str(), "lost"];
+        assert_eq!(reclaimable_parked(parked, &live, true), ["lost"]);
+        assert!(reclaimable_parked(parked, &live, false).is_empty());
     }
 
     #[test]

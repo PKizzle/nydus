@@ -1062,6 +1062,34 @@ async fn resolve_accel_layers_via_grpc(
     })
 }
 
+/// The manifest digests an image target names: the target itself unless it is an index, else
+/// every manifest its index lists, nested indexes followed. Unlike [`ContainerdLookup::manifest_info`]
+/// it reads index documents only and matches no platform, so it answers for any image whose
+/// index content is there.
+pub(crate) async fn manifest_digests(
+    cs: &ContentStoreClient,
+    digest: &str,
+    media_type: &str,
+) -> Result<Vec<String>> {
+    if !media_type.is_empty() && !is_index_type(media_type) {
+        return Ok(vec![digest.to_string()]);
+    }
+    let bytes = cs
+        .fetch_bytes(digest)
+        .await
+        .with_context(|| format!("fetch index {digest}"))?;
+    match read_document(&bytes, media_type).with_context(|| format!("parse index {digest}"))? {
+        Document::Manifest(_) => Ok(vec![digest.to_string()]),
+        Document::Index(index) => {
+            let mut out = Vec::new();
+            for child in index.manifests {
+                out.extend(Box::pin(manifest_digests(cs, &child.digest, &child.media_type)).await?);
+            }
+            Ok(out)
+        }
+    }
+}
+
 /// Pick the index child matching the host architecture/OS. Pure so tests
 /// can pin the GOARCH translation.
 fn pick_host_arch_child(index: &OciIndexWithPlatforms) -> Option<&OciIndexEntry> {
@@ -2316,6 +2344,7 @@ mod walk_failure_tests {
                 (GONE.to_string(), Err(Code::NotFound)),
                 (DOWN.to_string(), Err(Code::Unavailable)),
             ]),
+            ..Default::default()
         }
     }
 
