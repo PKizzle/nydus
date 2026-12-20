@@ -1506,6 +1506,31 @@ impl DaemonSupervisor {
         }
     }
 
+    /// Rename the `auto-accel/<slug>` work dir `dir` to `trash` unless a Prepare holds it or an
+    /// in-memory instance serves it. Decided and renamed under the holds lock, which
+    /// [`Self::hold_accel_work_dir`] takes before a Prepare stages, so a Prepare either holds it
+    /// first and keeps it, or stages a fresh dir after the rename. Returns whether it was renamed.
+    pub fn detach_accel_work_dir(&self, slug: &str, dir: &Path, trash: &Path) -> io::Result<bool> {
+        let holds = self.accel_holds.lock().unwrap();
+        if holds.contains_key(slug) {
+            return Ok(false);
+        }
+        // A start drops its hold only after inserting its instance.
+        let Some(instances) = self.instances.try_read() else {
+            return Ok(false);
+        };
+        if instances
+            .values()
+            .any(|i| crate::layout::accel_slug(&i.bootstrap) == Some(slug))
+        {
+            return Ok(false);
+        }
+        fs::rename(dir, trash)?;
+        drop(instances);
+        drop(holds);
+        Ok(true)
+    }
+
     /// Whether a mount other than `hold`'s own Prepare uses its work dir: another Prepare holds
     /// it too, or a live daemon serves it. True when the records cannot all be read.
     pub async fn accel_work_dir_used_by_others(&self, hold: &AccelWorkDirHold) -> bool {
@@ -7787,6 +7812,35 @@ mod tests {
                 .unwrap()
                 .contains(&slug)
         );
+    }
+
+    /// A stage dir is detached only while no Prepare holds it: a hold taken after the sweep read
+    /// the live set still keeps it.
+    #[test]
+    fn an_accel_work_dir_is_detached_only_while_unheld() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = SnapshotterConfig::default();
+        config.snapshotter.root = tmp.path().to_path_buf();
+        let supervisor = DaemonSupervisor::new(config);
+        let slug = "0123456789abcdef";
+        let dir = tmp.path().join("auto-accel").join(slug);
+        let trash = tmp.path().join("auto-accel/.detached-x");
+        fs::create_dir_all(dir.join("stage")).unwrap();
+
+        let hold = supervisor.hold_accel_work_dir(slug);
+        assert!(
+            !supervisor
+                .detach_accel_work_dir(slug, &dir, &trash)
+                .unwrap()
+        );
+        assert!(dir.exists());
+        drop(hold);
+        assert!(
+            supervisor
+                .detach_accel_work_dir(slug, &dir, &trash)
+                .unwrap()
+        );
+        assert!(!dir.exists() && trash.join("stage").exists());
     }
 
     /// A Prepare's own hold does not make its work dir used by others; a second Prepare's hold,

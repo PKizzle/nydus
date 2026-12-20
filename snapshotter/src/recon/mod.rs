@@ -551,7 +551,9 @@ impl Reconciler {
         let records: HashSet<String> = sidecars
             .iter()
             .filter(|s| !removed.contains(s.name.as_str()))
-            .map(|s| crate::auto_accel_sidecar::slug_for_digest(&s.name[SIDECAR_PREFIX.len()..]))
+            .filter_map(|s| {
+                crate::auto_accel_sidecar::slug_for_digest(&s.name[SIDECAR_PREFIX.len()..])
+            })
             .collect();
         self.sweep_accel_dirs(deps, &records).await;
         Ok(())
@@ -561,7 +563,10 @@ impl Reconciler {
     /// the slugs of the records that remain) and that no live or starting mount uses. A dir is
     /// only a staging of its sidecar: a later `Prepare` stages it again. The live set is read
     /// again right before each removal, under the same rules as the sidecar deletes, and nothing
-    /// is removed while a daemon record cannot be read or decoded.
+    /// is removed while a daemon record cannot be read or decoded. The dir is then renamed away
+    /// under the holds lock ([`DaemonSupervisor::detach_accel_work_dir`]), so a Prepare that
+    /// takes a hold after the check stages a fresh dir, and removed outside it; a detached dir a
+    /// crash left behind goes on the next pass.
     async fn sweep_accel_dirs(&self, deps: &SidecarGcDeps, records: &HashSet<String>) {
         let Some(root) = self
             .supervisor
@@ -572,7 +577,17 @@ impl Reconciler {
             return;
         };
         let records = records.clone();
-        let candidates = blocking::unblock(move || accel_dir_candidates(&root, &records)).await;
+        let list_root = root.clone();
+        let candidates = blocking::unblock(move || {
+            // Left by a removal a crash cut short; nothing uses a detached dir.
+            for (_, trash) in accel_trash_dirs(&list_root) {
+                if let Err(e) = remove_measured(&trash) {
+                    warn!(dir = %trash.display(), error = %e, "recon: failed to remove a detached auto-accel stage dir");
+                }
+            }
+            accel_dir_candidates(&list_root, &records)
+        })
+        .await;
         let mut removed = 0usize;
         for (slug, dir) in candidates {
             let Some(live) = self.supervisor.live_accel_slugs(true).await else {
@@ -582,7 +597,23 @@ impl Reconciler {
             if live.contains(&slug) {
                 continue;
             }
-            match blocking::unblock(move || remove_measured(&dir).map_err(|e| (dir, e))).await {
+            let trash = root.join(format!("{ACCEL_TRASH_PREFIX}{slug}-{}", unix_now()));
+            let supervisor = self.supervisor.clone();
+            let detach = (dir.clone(), trash.clone());
+            match blocking::unblock(move || {
+                supervisor.detach_accel_work_dir(&slug, &detach.0, &detach.1)
+            })
+            .await
+            {
+                Ok(true) => {}
+                // A Prepare took it, or a daemon serves it, since the live set was read.
+                Ok(false) => continue,
+                Err(e) => {
+                    warn!(dir = %dir.display(), error = %e, "recon: failed to detach an auto-accel stage dir");
+                    continue;
+                }
+            }
+            match blocking::unblock(move || remove_measured(&trash).map_err(|e| (trash, e))).await {
                 Ok(bytes) => {
                     removed += 1;
                     deps.metrics.record_accel_dir_removed(bytes);
@@ -1477,6 +1508,25 @@ fn accel_dir_candidates(root: &Path, records: &HashSet<String>) -> Vec<(String, 
             let slug = e.file_name().into_string().ok()?;
             (crate::layout::is_accel_slug(&slug) && !records.contains(&slug))
                 .then(|| (slug, e.path()))
+        })
+        .collect()
+}
+
+/// Name prefix of the `auto-accel/` entries a removal detaches a stage dir to: no slug has it.
+const ACCEL_TRASH_PREFIX: &str = ".detached-";
+
+/// The `(name, dir)` of each detached stage dir under `root` (see [`ACCEL_TRASH_PREFIX`]).
+fn accel_trash_dirs(root: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            name.starts_with(ACCEL_TRASH_PREFIX)
+                .then(|| (name, e.path()))
         })
         .collect()
 }
@@ -2696,7 +2746,11 @@ proc /proc proc rw,nosuid 0 0
         let kept_dir = accel_work_dir_with(&f.root, &kept, b"", true);
         let other = f.root.join("auto-accel/not-a-slug");
         std::fs::create_dir_all(&other).unwrap();
+        // Detached by a removal a crash cut short.
+        let detached = f.root.join("auto-accel/.detached-0123456789abcdef-1");
+        std::fs::create_dir_all(detached.join("stage")).unwrap();
         sweep(&f);
+        assert!(!detached.exists(), "a detached dir was left behind");
         assert!(
             !gone_dir.exists(),
             "the stage dir of a gone sidecar was kept"
@@ -2725,7 +2779,7 @@ proc /proc proc rw,nosuid 0 0
         let hold = f
             .reconciler
             .supervisor
-            .hold_accel_work_dir(&crate::auto_accel_sidecar::slug_for_digest(&subject));
+            .hold_accel_work_dir(&crate::auto_accel_sidecar::slug_for_digest(&subject).unwrap());
         sweep(&f);
         assert!(work_dir.exists(), "removed under a starting mount");
 
