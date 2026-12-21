@@ -12,7 +12,10 @@
 #
 # Needs root, network access to GitHub and the registry, and a kernel with idmapped overlay
 # lowers (5.19+). The snapshotter root is a loop-mounted ext4: overlay cannot use an overlayfs
-# upper, which is what a container's own root usually is.
+# upper, which is what a container's own root usually is. In a privileged Docker container, first
+# move its processes out of the cgroup v2 root, or runc cannot place the test container:
+#   mkdir -p /sys/fs/cgroup/init && xargs -rn1 < /sys/fs/cgroup/cgroup.procs > /sys/fs/cgroup/init/cgroup.procs
+#   sed 's/ / +/g; s/^/+/' /sys/fs/cgroup/cgroup.controllers > /sys/fs/cgroup/cgroup.subtree_control
 set -euo pipefail
 : "${CONTAINERD_NYDUS:?}"
 CONTAINERD_VERSION=${CONTAINERD_VERSION:-2.3.8}
@@ -72,6 +75,9 @@ state = "$WORK/run/state"
   type = "snapshot"
   address = "$WORK/run/nydus.sock"
   capabilities = ["remap-ids"]
+[[plugins."io.containerd.transfer.v1.local".unpack_config]]
+  platform = "linux/$ARCH"
+  snapshotter = "nydus"
 EOF
 
 "$CONTAINERD_NYDUS" --config "$WORK/nydus.toml" > "$WORK/nydus.log" 2>&1 &

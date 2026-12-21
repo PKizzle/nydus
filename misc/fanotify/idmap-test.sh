@@ -13,7 +13,7 @@
 #      the relative `l/<hash>` short links fail through a clone of `l/`, which is why idmapped
 #      chains keep the long paths.
 #
-# Requirements: Linux >= 6.14, root, python3, util-linux unshare with --map-users (2.38+), and
+# Requirements: Linux >= 6.14, root, python3, nsenter, and
 # ROOT on ext4 (not tmpfs). NYDUS_IMAGE and NYDUSD as in runtime-test.sh.
 set -u
 NI="${NYDUS_IMAGE:-$(command -v nydus-image || echo ./target/release/nydus-image)}"
@@ -77,12 +77,14 @@ mkdir -p "$ROOT"/{src/user,out,backend,stage,daemon/mnt,clone,upper,work,ovl}
 command -v python3 >/dev/null || fail "python3 is required"
 
 step "user namespace holder (0:$HOST_UID:65536 / 0:$HOST_GID:65536)"
-unshare --user --map-users=0:$HOST_UID:65536 --map-groups=0:$HOST_GID:65536 sleep infinity &
+# ctypes rather than `unshare --map-users`, whose syntax differs between util-linux releases.
+python3 -I -c 'import ctypes, time; ctypes.CDLL(None).unshare(0x10000000); time.sleep(1e9)' &
 HOLDER=$!
 for _ in $(seq 50); do
-  grep -q "$HOST_UID" "/proc/$HOLDER/uid_map" 2>/dev/null && break; sleep 0.1
+  [ "$(readlink "/proc/$HOLDER/ns/user")" != "$(readlink /proc/self/ns/user)" ] && break; sleep 0.1
 done
-grep -q "$HOST_UID" "/proc/$HOLDER/uid_map" || fail "unshare --map-users is not supported here"
+echo "0 $HOST_UID 65536" > "/proc/$HOLDER/uid_map" && echo "0 $HOST_GID 65536" > "/proc/$HOLDER/gid_map" \
+  || fail "cannot map the holder's user namespace"
 cat "/proc/$HOLDER/uid_map"
 
 step "image with root-, user- and setuid-owned files"
