@@ -56,7 +56,8 @@ jobs:
   fanotify-vm:
     name: fanotify-vm (${{ matrix.kernel }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # The 7.3.y leg also builds and runs the containerd end-to-end test.
+    timeout-minutes: ${{ (startsWith(matrix.kernel, '7.3.') && matrix.erofs_folio == 'unaffected') && 90 || 45 }}
     # Per leg, so the two kernels never cancel each other.
     concurrency:
       group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}-${{ matrix.kernel }}
