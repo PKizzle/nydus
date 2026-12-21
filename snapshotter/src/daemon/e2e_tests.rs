@@ -538,6 +538,18 @@ fn pre_access_marked(path: &Path) -> bool {
     })
 }
 
+/// The superblock options of the top mount at `mountpoint`.
+fn super_options_at(mountpoint: &Path) -> String {
+    let target = mountpoint.display().to_string();
+    fs::read_to_string("/proc/self/mountinfo")
+        .unwrap()
+        .lines()
+        .rfind(|line| line.split_whitespace().nth(4) == Some(target.as_str()))
+        .and_then(|line| line.rsplit(' ').next())
+        .unwrap_or_else(|| panic!("nothing mounted at {target}"))
+        .to_string()
+}
+
 fn drop_page_cache() {
     nix::unistd::sync();
     fs::write("/proc/sys/vm/drop_caches", "3").unwrap();
@@ -546,11 +558,11 @@ fn drop_page_cache() {
 /// Three images share a lower layer blob and each leaves other chunks of it unreferenced
 /// (built by misc/fanotify/disarm-safety-test.sh): A and B delete or replace different files of
 /// it, C is the layer alone. Through the snapshotter, with borrowing and retention on and page
-/// cache sharing off and on: A reads every file and its mark on the shared blob drops (required
-/// unless `NYDUS_E2E_REQUIRE_DROP=0`), B, another tag of the repository, borrows from A's cache
-/// with its holes, and C, staged under A's reference, starts on a wiped stage rather than on
-/// A's retained cache. Every file of each reads back intact, cold and after dropping the page
-/// cache.
+/// cache sharing off and on (on shares where the kernel's self-test allows it): A reads every
+/// file and its mark on the shared blob drops (required unless `NYDUS_E2E_REQUIRE_DROP=0`), B,
+/// another tag of the repository, borrows from A's cache with its holes, and C, staged under
+/// A's reference, starts on a wiped stage rather than on A's retained cache. Every file of each
+/// reads back intact, cold and after dropping the page cache.
 /// `NYDUS_E2E_ROOT` holds `blobs/`, `L1` (the shared blob's id), `boot-{A,B,C}` and
 /// `want-{A,B,C}/`; `NYDUS_IMAGE` is the `nydus-image` binary.
 #[test]
@@ -564,6 +576,14 @@ fn images_sharing_a_disarmed_blob_read_intact() {
         .to_string();
     let require_drop = std::env::var("NYDUS_E2E_REQUIRE_DROP").as_deref() != Ok("0");
     let runtime = compio::runtime::Runtime::new().unwrap();
+    // The startup self-test the sharing decision rests on (`probe_and_promote_driver`).
+    let probe = root.join("ishare-probe");
+    fs::create_dir_all(&probe).unwrap();
+    let status = nydus_service::erofs_ishare::detect_once(&probe);
+    println!(
+        "DISARM E2E: EROFS page cache sharing self-test: {}",
+        status.label()
+    );
     for share in [ErofsInodeShare::Off, ErofsInodeShare::On] {
         let tag = format!("{share:?}").to_lowercase();
         let mut config: SnapshotterConfig =
@@ -580,6 +600,9 @@ fn images_sharing_a_disarmed_blob_read_intact() {
             request_timeout: "10s".to_string(),
         });
         let supervisor = DaemonSupervisor::new(config);
+        // Required only where the self-test vouches for the kernel; elsewhere reported.
+        let shares = supervisor.inode_share_domain().is_some() && status.safe_to_share();
+        println!("DISARM E2E {tag}: mounts share page cache: {shares}");
         let image_ref = |name: &str| format!("{}/disarm-{tag}/app:{name}", registry.addr);
         let start = |name: &str, image: &str| {
             let handle = runtime
@@ -592,6 +615,12 @@ fn images_sharing_a_disarmed_blob_read_intact() {
                 .unwrap_or_else(|e| panic!("{tag}: daemon start of {image}: {e:#}"));
             let mountpoint = handle.mountpoint().to_path_buf();
             assert_eq!(mount_fstype_at(&mountpoint).as_deref(), Some("erofs"));
+            let options = super_options_at(&mountpoint);
+            println!("DISARM E2E {tag}: image {image} mounted with {options}");
+            assert!(
+                !shares || options.split(',').any(|o| o == "inode_share"),
+                "{tag}: {image} mounted with {options}"
+            );
             let cache = mountpoint
                 .with_file_name("stage")
                 .join(format!("{l1}.blob.data"));
