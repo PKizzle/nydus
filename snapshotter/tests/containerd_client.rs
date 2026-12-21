@@ -659,3 +659,50 @@ fn image_json_is_read_as_containerd_reads_it() {
         );
     });
 }
+
+/// Pinning an image record adds CRI's pin label, keeps the record's target and other labels, and
+/// leaves containerd running: containerd converts the whole request image of an Images.Update
+/// before it applies the field mask, and a request without a target crashes it.
+#[test]
+#[ignore = "needs root and containerd; run misc/containerd-grpc/client-test.sh"]
+fn pinning_an_image_keeps_its_target_and_labels_and_containerd_alive() {
+    use nydus_snapshotter::content_store::{CRI_PINNED_LABEL, CRI_PINNED_VALUE};
+
+    let dir = tempfile::tempdir().unwrap();
+    let containerd = Containerd::start(dir.path());
+    let client = ContentStoreClient::new(&containerd.config()).unwrap();
+    let body = b"pinned image target";
+
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let upload = client.begin_upload("test-pin").await.unwrap();
+        let digest = upload.write_bytes(body, "target", labels()).await.unwrap();
+        let name = "nydus.test/sidecar:pin";
+        upload
+            .finish_upsert(name, &digest, body.len() as u64, OCI_MANIFEST, labels())
+            .await
+            .unwrap();
+
+        client.images_pin(name).await.unwrap();
+        // Pinning twice is harmless.
+        client.images_pin(name).await.unwrap();
+
+        let image = client
+            .images_get(name)
+            .await
+            .expect("containerd still answers after the pin")
+            .expect("record present");
+        assert_eq!(image.digest, digest, "target unchanged");
+        assert_eq!(image.size, body.len() as u64);
+        assert_eq!(
+            image.labels.get(CRI_PINNED_LABEL).map(String::as_str),
+            Some(CRI_PINNED_VALUE)
+        );
+        assert_eq!(image.labels["nydus.test/role"], "fixture");
+        assert!(client.images_pin("nydus.test/absent:1").await.is_err());
+        client
+            .images_list()
+            .await
+            .expect("containerd still running");
+    });
+    containerd.stop();
+}
