@@ -656,24 +656,19 @@ pub struct CacheConfig {
     pub pending_fill_timeout_secs: Option<u64>,
     /// Seconds a fanotify daemon's reopen of its cache files without fanotify events, and the
     /// first open of a borrowed lender's cache file, may take before failing with `ETIMEDOUT`,
-    /// 1 to 3600; unset is 10. Raise it when opens on the cache filesystem are slow.
+    /// at least 1; unset is 10. Raise it when opens on the cache filesystem are slow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopen_timeout_secs: Option<u64>,
     /// Seconds `nydus-image node-view` may take for any bootstrap, before
-    /// `node_view_timeout_secs_per_mib` adds to it; 1 to 3600. The build blocks the image's
+    /// `node_view_timeout_secs_per_mib` adds to it; at least 1. The build blocks the image's
     /// first fanotify mount. Raise it on slow storage or a heavily loaded node.
     #[serde(default = "default_node_view_timeout_secs")]
     pub node_view_timeout_secs: u64,
-    /// Seconds added to `node_view_timeout_secs` per MiB of source bootstrap; 0 to 60, 0 makes
-    /// the timeout flat. Raise it when large bootstraps time out.
+    /// Seconds added to `node_view_timeout_secs` per MiB of source bootstrap; 0 makes the
+    /// timeout flat. Raise it when large bootstraps time out.
     #[serde(default = "default_node_view_timeout_secs_per_mib")]
     pub node_view_timeout_secs_per_mib: u64,
 }
-
-/// The longest `node_view_timeout_secs` accepted: an hour.
-const MAX_NODE_VIEW_TIMEOUT_SECS: u64 = 3600;
-/// The largest `node_view_timeout_secs_per_mib` accepted.
-const MAX_NODE_VIEW_TIMEOUT_SECS_PER_MIB: u64 = 60;
 
 fn default_node_view_timeout_secs() -> u64 {
     30
@@ -693,27 +688,14 @@ impl CacheConfig {
         )
     }
 
+    /// A zero base would kill every build at once; any per-MiB value works.
     fn validate_node_view_timeout(&self) -> Result<(), ConfigError> {
-        let checks = [
-            (
-                "node_view_timeout_secs",
-                self.node_view_timeout_secs,
-                1..=MAX_NODE_VIEW_TIMEOUT_SECS,
-            ),
-            (
-                "node_view_timeout_secs_per_mib",
-                self.node_view_timeout_secs_per_mib,
-                0..=MAX_NODE_VIEW_TIMEOUT_SECS_PER_MIB,
-            ),
-        ];
-        for (field, value, range) in checks {
-            if !range.contains(&value) {
-                return Err(ConfigError::InvalidCacheTimeout {
-                    field,
-                    value,
-                    reason: format!("expected {} to {} seconds", range.start(), range.end()),
-                });
-            }
+        if self.node_view_timeout_secs == 0 {
+            return Err(ConfigError::InvalidCacheTimeout {
+                field: "node_view_timeout_secs",
+                value: 0,
+                reason: "must be at least 1 second".to_string(),
+            });
         }
         Ok(())
     }
@@ -2755,13 +2737,13 @@ mirrors = ["https://mirror.example.test"]
         assert_eq!(config.snapshotter.cache.reopen_timeout_secs, Some(60));
         config.validate().unwrap();
 
-        for bad in [0, 3601] {
-            let config = parse(&format!("reopen_timeout_secs = {bad}"));
-            assert!(matches!(
-                config.validate(),
-                Err(ConfigError::InvalidReopenTimeout(_))
-            ));
-        }
+        parse(&format!("reopen_timeout_secs = {}", i64::MAX))
+            .validate()
+            .unwrap();
+        assert!(matches!(
+            parse("reopen_timeout_secs = 0").validate(),
+            Err(ConfigError::InvalidReopenTimeout(_))
+        ));
     }
 
     #[test]
@@ -2797,19 +2779,21 @@ mirrors = ["https://mirror.example.test"]
             Duration::from_secs(30)
         );
 
-        for bad in [
-            "node_view_timeout_secs = 0",
-            "node_view_timeout_secs = 3601",
-            "node_view_timeout_secs_per_mib = 61",
-        ] {
-            assert!(
-                matches!(
-                    parse(bad).validate(),
-                    Err(ConfigError::InvalidCacheTimeout { .. })
-                ),
-                "{bad}"
-            );
-        }
+        // Huge values saturate instead of overflowing.
+        let config = parse(&format!(
+            "node_view_timeout_secs = {max}\nnode_view_timeout_secs_per_mib = {max}",
+            max = i64::MAX
+        ));
+        config.validate().unwrap();
+        assert_eq!(
+            config.snapshotter.cache.node_view_timeout(u64::MAX),
+            Duration::from_secs(u64::MAX)
+        );
+
+        assert!(matches!(
+            parse("node_view_timeout_secs = 0").validate(),
+            Err(ConfigError::InvalidCacheTimeout { .. })
+        ));
     }
 
     #[test]

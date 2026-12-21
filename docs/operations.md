@@ -264,9 +264,9 @@ Two more waits of the fanotify path are bounded, both in `[snapshotter.cache]`:
 
 ```toml
 [snapshotter.cache]
-reopen_timeout_secs = 10              # 1 to 3600; unset is 10
-node_view_timeout_secs = 30           # 1 to 3600
-node_view_timeout_secs_per_mib = 1    # 0 to 60; 0 makes the node-view timeout flat
+reopen_timeout_secs = 10              # at least 1; unset is 10
+node_view_timeout_secs = 30           # at least 1
+node_view_timeout_secs_per_mib = 1    # 0 makes the node-view timeout flat
 ```
 
 `reopen_timeout_secs` bounds the reopen of a daemon's cache files through a private fanotify

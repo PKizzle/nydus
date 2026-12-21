@@ -946,8 +946,8 @@ pub struct FileCacheConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_fill_timeout_secs: Option<u64>,
     /// Seconds reopening a cache file through a private fanotify group, for descriptors that
-    /// raise no fanotify events, may take before it fails with `ETIMEDOUT`; 1 to
-    /// [MAX_REOPEN_TIMEOUT_SECS], unset is [DEFAULT_REOPEN_TIMEOUT_SECS]. It bounds the reopen of
+    /// raise no fanotify events, may take before it fails with `ETIMEDOUT`; at least 1, unset is
+    /// [DEFAULT_REOPEN_TIMEOUT_SECS]. It bounds the reopen of
     /// every blob cache file when a fanotify daemon starts or takes over a group, and the first
     /// open of a lender's cache file. Raise it when opens on the cache filesystem are slow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -959,9 +959,6 @@ pub const MAX_PENDING_FILL_TIMEOUT_SECS: u64 = 3600;
 
 /// The reopen wait when `reopen_timeout_secs` is unset.
 pub const DEFAULT_REOPEN_TIMEOUT_SECS: u64 = 10;
-
-/// The longest `reopen_timeout_secs` accepted: an hour.
-pub const MAX_REOPEN_TIMEOUT_SECS: u64 = 3600;
 
 impl FileCacheConfig {
     /// Get the working directory.
@@ -986,12 +983,12 @@ impl FileCacheConfig {
     pub fn reopen_timeout(&self) -> ConfigResult<Duration> {
         match self.reopen_timeout_secs {
             None => Ok(Duration::from_secs(DEFAULT_REOPEN_TIMEOUT_SECS)),
-            Some(secs @ 1..=MAX_REOPEN_TIMEOUT_SECS) => Ok(Duration::from_secs(secs)),
-            Some(secs) => Err(ConfigError::InvalidValue {
+            Some(0) => Err(ConfigError::InvalidValue {
                 field: "cache.filecache.reopen_timeout_secs",
-                value: secs.to_string(),
-                reason: format!("expected 1 to {MAX_REOPEN_TIMEOUT_SECS} seconds"),
+                value: "0".to_string(),
+                reason: "must be at least 1 second".to_string(),
             }),
+            Some(secs) => Ok(Duration::from_secs(secs)),
         }
     }
 }
@@ -2145,9 +2142,8 @@ mod tests {
             ..Default::default()
         };
         assert!(cache(1).validate());
-        assert!(cache(MAX_REOPEN_TIMEOUT_SECS).validate());
+        assert!(cache(u64::MAX).validate());
         assert!(!cache(0).validate());
-        assert!(!cache(MAX_REOPEN_TIMEOUT_SECS + 1).validate());
     }
 
     #[test]
