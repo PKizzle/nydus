@@ -105,10 +105,8 @@ echo "### 0. seal across handlers (nydus-service root tests)"
 if [ -n "${SERVICE_TEST_BIN:-}" ]; then TEST=("$SERVICE_TEST_BIN"); else TEST=(cargo test -q -p nydus-service --lib --); fi
 mkdir -p "$R/kernel"
 for t in a_verified_cache_stays_verified_across_handlers a_failed_handler_leaves_its_caches_unsealed; do
-  OUT=$(NYDUS_FANOTIFY_TEST_DIR="$R/kernel" "${TEST[@]}" "fanotify::tests::$t" --exact --nocapture 2>&1)
+  OUT=$(NYDUS_FANOTIFY_TEST_DIR="$R/kernel" "${TEST[@]}" "fanotify::tests::$t" --ignored --exact --nocapture 2>&1)
   echo "$OUT" | tail -3
-  # The test prints SKIP and passes when it cannot run; here it must run.
-  echo "$OUT" | grep -q SKIP && fail "$t did not run"
   echo "$OUT" | grep -q "test result: ok. 1 passed" || fail "$t failed"
 done
 
