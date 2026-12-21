@@ -20,7 +20,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -233,6 +233,7 @@ pub fn start_and_log() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn b64(data: &[u8]) -> OsString {
         base64::engine::general_purpose::STANDARD
