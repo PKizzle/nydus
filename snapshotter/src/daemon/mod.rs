@@ -3955,9 +3955,12 @@ fn pad_live_erofs_sources(mounts: &str, daemons: &Path) -> usize {
 const VIEW_SOURCE_RECORD: &str = "bootstrap.view-of";
 
 /// File in a fanotify stage dir recording that its staged node view passed the checks of
-/// [`build_view`]: the SHA-256 of the staged file and the snapshotter version (see
-/// [`view_check`]). A start mounts a view without building it again only while this matches.
+/// [`build_view`]: the SHA-256 of the staged file, the [`NODE_VIEW_FORMAT`] and the snapshotter
+/// version (see [`view_check`]). A start mounts a view without building it again only while this
+/// matches, or matches but for the version and the view passes this version's checks again.
 const VIEW_CHECK_RECORD: &str = "bootstrap.view-checked";
+
+use nydus_rafs::metadata::kernel_layout::NODE_VIEW_FORMAT;
 
 fn source_digest(src: &Path) -> io::Result<String> {
     Ok(hex::encode(Sha256::digest(fs::read(src)?)))
@@ -4050,19 +4053,26 @@ fn build_view(
     };
     let path = view.path();
 
+    check_view(&path)?;
+    Ok(view)
+}
+
+/// The checks a node view must pass in this process before it is mounted: it loads, stores
+/// exactly the fingerprints its chunks give, and a kernel mount reads it exactly.
+fn check_view(path: &Path) -> std::result::Result<(), NodeViewError> {
     let config = Arc::new(nydus_api::ConfigV2::default());
-    let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(&path, config, false)
+    let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(path, config, false)
         .map_err(|e| view_error(e, "the node view does not load"))?;
-    nydus_rafs::metadata::kernel_layout::check_node_view(&rs, &path).map_err(|e| {
+    nydus_rafs::metadata::kernel_layout::check_node_view(&rs, path).map_err(|e| {
         view_error(
             e,
             "the node view stores other fingerprints than its chunks give",
         )
     })?;
-    match source_unfit(FsDriverType::Fanotify, &path, nydus_utils::host_page_size())
+    match source_unfit(FsDriverType::Fanotify, path, nydus_utils::host_page_size())
         .map_err(|e| view_error(e, "cannot check the node view"))?
     {
-        None => Ok(view),
+        None => Ok(()),
         Some(Unfit::Final(r) | Unfit::Layout(r)) => Err(NodeViewError::Refused(format!(
             "the node view is unfit for a kernel mount: {r}"
         ))),
@@ -4187,21 +4197,29 @@ fn remove_view_records(stage_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// What [`VIEW_CHECK_RECORD`] holds for the view file `view`: its SHA-256, the version of the
-/// snapshotter whose checks it passed and the host page size it was padded to. A view staged
-/// under another page size is built again, so the mount source stays the staged file.
+/// What [`VIEW_CHECK_RECORD`] holds for the view file `view`: its SHA-256, the
+/// [`NODE_VIEW_FORMAT`] it was built as, the version of the snapshotter whose checks it passed and
+/// the host page size it was padded to. A view staged under another page size is built again, so
+/// the mount source stays the staged file.
 fn view_check(view: &Path) -> io::Result<String> {
     Ok(format!(
-        "{} {} {}",
+        "{} format-{NODE_VIEW_FORMAT} {} {}",
         source_digest(view)?,
         env!("CARGO_PKG_VERSION"),
         nydus_utils::host_page_size()
     ))
 }
 
+/// Whether two [`view_check`] records differ in the snapshotter version only.
+fn differs_in_version_only(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<_>, Vec<_>) = (a.split(' ').collect(), b.split(' ').collect());
+    a.len() == 4 && b.len() == 4 && a[2] != b[2] && (a[0], a[1], a[3]) == (b[0], b[1], b[3])
+}
+
 /// Whether the stage dir holds a node view of the source with SHA-256 `digest` that can be mounted
-/// without building it again: [`build_view`] checked it in a snapshotter of this version, and its
-/// bytes are what they were then. Anything else is built again.
+/// without building it again: it was built as this [`NODE_VIEW_FORMAT`], its bytes are what they
+/// were when it was checked, and that check was this version's, or this version's checks pass on
+/// it now (its record is then rewritten). Anything else is built again.
 fn staged_view_is_current(digest: &str, stage_dir: &Path) -> io::Result<bool> {
     let read = |name: &str| match fs::read_to_string(stage_dir.join(name)) {
         Ok(text) => Ok(Some(text)),
@@ -4215,11 +4233,21 @@ fn staged_view_is_current(digest: &str, stage_dir: &Path) -> io::Result<bool> {
     if source.trim() != digest {
         return Ok(false);
     }
-    match view_check(&stage_dir.join("bootstrap")) {
-        Ok(current) => Ok(checked.trim() == current),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+    let staged = stage_dir.join("bootstrap");
+    let current = match view_check(&staged) {
+        Ok(current) => current,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if checked.trim() == current {
+        return Ok(true);
     }
+    // Another release built and checked it: its checks may have been weaker than these.
+    if !differs_in_version_only(checked.trim(), &current) || check_view(&staged).is_err() {
+        return Ok(false);
+    }
+    atomic_write(&stage_dir.join(VIEW_CHECK_RECORD), current.as_bytes())?;
+    Ok(true)
 }
 
 /// Whether the stage dir's `bootstrap` was staged from `src`: as its node view (by the record),
@@ -5164,6 +5192,9 @@ enum Unfit {
 ///
 /// Only a verdict on the image is a reason. A bootstrap that cannot be read or loaded is an
 /// error: FUSE could not serve it either, and the start is retried.
+///
+/// A staged view is checked with this again by every other release, so a stricter check needs no
+/// [`NODE_VIEW_FORMAT`] bump.
 fn source_unfit(
     node_driver: FsDriverType,
     bootstrap: &Path,
@@ -5979,8 +6010,9 @@ mod tests {
         assert!(!cache.exists());
     }
 
-    /// A staged view that this version checked and nobody changed since is mounted again without
-    /// building it; a changed view, another snapshotter version or another source builds it.
+    /// A staged view checked under this view format and unchanged since is mounted again without
+    /// building it, whichever snapshotter release checked it; a changed view, another view
+    /// format, another page size or another source builds it.
     #[test]
     fn stage_mount_source_reuses_a_checked_view() {
         use std::os::unix::fs::PermissionsExt;
@@ -6025,31 +6057,46 @@ mod tests {
         assert!(is_staged_copy(&src, &staged).unwrap());
         assert!(!stage.join(VIEW_CHECK_RECORD).exists());
 
-        // So is one checked by another version.
+        // One another release checked is checked again, and this one fails the checks (it
+        // stores none of the fingerprints its chunks give): built again.
         stage_view(&view);
         let checked = view_check(&staged).unwrap();
         let (hash, _) = checked.split_once(' ').unwrap();
-        fs::write(stage.join(VIEW_CHECK_RECORD), format!("{hash} 0.0.0")).unwrap();
+        let page = nydus_utils::host_page_size();
+        let version = env!("CARGO_PKG_VERSION");
+        fs::write(
+            stage.join(VIEW_CHECK_RECORD),
+            format!("{hash} format-{NODE_VIEW_FORMAT} 0.0.1 {page}"),
+        )
+        .unwrap();
         assert!(!stage_mount_source(&viewer(&tool), &src, &stage, true, None).unwrap());
         assert_eq!(runs(), 2);
+
+        // One built as another view format is built again, as is the record of older releases,
+        // which named the crate version only.
+        for other in [
+            format!("{hash} format-0 {version} {page}"),
+            format!("{hash} {version} {page}"),
+        ] {
+            stage_view(&view);
+            fs::write(stage.join(VIEW_CHECK_RECORD), other).unwrap();
+            assert!(!stage_mount_source(&viewer(&tool), &src, &stage, true, None).unwrap());
+        }
+        assert_eq!(runs(), 4);
 
         // And one padded under another page size: reused as it is, it would be mounted through
         // an anonymous padded copy instead of the staged file.
         stage_view(&view);
-        let other_page = format!(
-            "{hash} {} {}",
-            env!("CARGO_PKG_VERSION"),
-            nydus_utils::host_page_size() * 4
-        );
+        let other_page = format!("{hash} format-{NODE_VIEW_FORMAT} {version} {}", page * 4);
         fs::write(stage.join(VIEW_CHECK_RECORD), other_page).unwrap();
         assert!(!stage_mount_source(&viewer(&tool), &src, &stage, true, None).unwrap());
-        assert_eq!(runs(), 3);
+        assert_eq!(runs(), 5);
 
         // And a view of another source.
         stage_view(&view);
         fs::write(stage.join(VIEW_SOURCE_RECORD), "0".repeat(64)).unwrap();
         assert!(!stage_mount_source(&viewer(&tool), &src, &stage, true, None).unwrap());
-        assert_eq!(runs(), 4);
+        assert_eq!(runs(), 6);
 
         // Without sharing, a fit image is staged as a copy, and a copy already staged is kept.
         let before = fs::metadata(&staged).unwrap().modified().unwrap();
@@ -6059,7 +6106,51 @@ mod tests {
         assert!(!stage_mount_source(&viewer(&tool), &src, &stage, false, None).unwrap());
         assert!(is_staged_copy(&src, &staged).unwrap());
         assert!(!stage.join(VIEW_SOURCE_RECORD).exists());
-        assert_eq!(runs(), 4);
+        assert_eq!(runs(), 6);
+    }
+
+    /// A staged view of this format that another release checked is checked again by this one
+    /// and mounted without building it, and its record then names this release.
+    #[test]
+    fn a_view_checked_by_another_release_is_checked_again() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let texture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/texture/bootstrap");
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        fs::copy(texture.join("rafs-v6-2.2.boot"), &src).unwrap();
+        let stage = dir.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        let staged = stage.join("bootstrap");
+        let ran = dir.path().join("ran");
+        let tool = dir.path().join("nydus-image");
+        fs::write(
+            &tool,
+            format!("#!/bin/sh\ntouch {}\nexit 2\n", ran.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // The view of the source, staged as a start does, by a release whose record differs.
+        fs::copy(texture.join("rafs-v6-2.2.view"), &staged).unwrap();
+        nydus_service::erofs_folio::pad_to_page_size(&staged).unwrap();
+        fs::write(stage.join(VIEW_SOURCE_RECORD), source_digest(&src).unwrap()).unwrap();
+        let older = format!(
+            "{} format-{NODE_VIEW_FORMAT} 0.0.1 {}",
+            source_digest(&staged).unwrap(),
+            nydus_utils::host_page_size()
+        );
+        fs::write(stage.join(VIEW_CHECK_RECORD), older).unwrap();
+
+        assert!(stage_mount_source(&viewer(&tool), &src, &stage, true, None).unwrap());
+        assert!(
+            !ran.exists(),
+            "a view passing this release's checks is not built again"
+        );
+        assert_eq!(
+            fs::read_to_string(stage.join(VIEW_CHECK_RECORD)).unwrap(),
+            view_check(&staged).unwrap()
+        );
     }
 
     /// A view rebuilt for a new snapshotter version keeps `bootstrap.view-of` while the tool runs,
