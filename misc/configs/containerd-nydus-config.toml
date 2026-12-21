@@ -59,10 +59,11 @@ borrow = false
 # fails (1-3600, default 120). Raise it on slow links; on the fanotify path a
 # reader stays blocked in the kernel this long when the backend stalls.
 # pending_fill_timeout_secs = 120
-# Memory the decoders of single-frame zstd layers may hold together; more
-# decoders spare readers at different offsets a decode from the frame start.
-# A blob gets at most [snapshotter.daemon] threads decoders.
-# Default: a quarter of physical memory or of the cgroup memory limit, if smaller.
+# Optional hard cap on the memory the decoders of single-frame zstd layers hold
+# together; more decoders spare readers at different offsets a decode from the
+# frame start. A blob gets at most [snapshotter.daemon] threads decoders, and
+# those beyond its first start only while memory pressure is low (and only
+# within this cap when the kernel reports no memory pressure). Default: unset.
 # zstd_cursor_memory = "64Mi"
 
 # Optional cgroup v2 memory controls for the snapshotter and its in-process

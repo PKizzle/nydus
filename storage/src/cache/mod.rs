@@ -1128,6 +1128,10 @@ mod tests {
         #[test]
         #[cfg_attr(miri, ignore = "calls the C zstd library")]
         fn test_interleaved_zstd_readers_do_not_restart_each_other() {
+            // As the snapshotter runs: a memory pressure monitor (no event ever arrives here), and
+            // a blob gets one cursor per CPU.
+            zstd_frames::start_memory_pressure(std::time::Duration::from_secs(2));
+            assert!(std::thread::available_parallelism().unwrap().get() >= 2);
             let blob = ZstdBlob::new(b'a', STREAMED, None);
             let half = (STREAMED / 0x1000 / 2) as u32;
             for i in 0..8 {

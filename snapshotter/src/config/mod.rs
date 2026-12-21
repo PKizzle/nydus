@@ -648,11 +648,12 @@ pub struct CacheConfig {
     /// stays blocked in the kernel this long when the backend stalls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_fill_timeout_secs: Option<u64>,
-    /// Memory the decoders of single-frame zstd layers may hold together (`"64Mi"`, or `"max"`).
-    /// Each blob gets its first decoder regardless, and at most `[snapshotter.daemon] threads`
-    /// decoders; more decoders let readers at different offsets continue where they are instead
-    /// of decoding again from the frame start. Unset is a quarter of the smaller of physical
-    /// memory and the snapshotter cgroup's memory limit.
+    /// Optional hard cap on the memory the decoders of single-frame zstd layers hold together
+    /// (`"64Mi"`, or `"max"`). Each blob gets its first decoder regardless, and at most
+    /// `[snapshotter.daemon] threads` decoders; more decoders let readers at different offsets
+    /// continue where they are instead of decoding again from the frame start. They start only
+    /// while the snapshotter's memory pressure is low, and within this cap when it is set.
+    /// Without memory pressure information (no PSI) they start only within this cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zstd_cursor_memory: Option<String>,
 }

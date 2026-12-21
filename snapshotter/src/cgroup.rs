@@ -112,33 +112,10 @@ fn apply_memory_control_at(
     Ok(target)
 }
 
-/// The smaller of `memory.high` and `memory.max` of the snapshotter's current cgroup, `None`
-/// when neither is set (`max`) or they cannot be read.
-pub fn memory_limit() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        memory_limit_at(Path::new(PROC_SELF_CGROUP), Path::new(CGROUP_V2_ROOT))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn memory_limit_at(proc_cgroup: &Path, cgroup_root: &Path) -> Option<u64> {
-    let dir = cgroup_root.join(current_unified_cgroup(proc_cgroup).ok()?);
-    ["memory.high", "memory.max"]
-        .iter()
-        .filter_map(|control| {
-            fs::read_to_string(dir.join(control))
-                .ok()?
-                .trim()
-                .parse()
-                .ok()
-        })
-        .min()
+/// The directory of the snapshotter's current cgroup v2, under `/sys/fs/cgroup`.
+#[cfg(target_os = "linux")]
+pub fn own_cgroup_dir() -> Result<PathBuf> {
+    Ok(Path::new(CGROUP_V2_ROOT).join(current_unified_cgroup(Path::new(PROC_SELF_CGROUP))?))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -190,7 +167,6 @@ mod tests {
         fs::write(&proc_cgroup, "0::/system.slice/containerd-nydus.service\n").unwrap();
         fs::write(service.join("memory.high"), "max").unwrap();
         fs::write(service.join("memory.max"), "max").unwrap();
-        assert_eq!(memory_limit_at(&proc_cgroup, &root), None);
 
         let target = apply_memory_control_at("memory.high", "512Mi", &proc_cgroup, &root).unwrap();
         assert_eq!(target, service.join("memory.high"));
@@ -199,7 +175,6 @@ mod tests {
         let target = apply_memory_control_at("memory.max", "2Gi", &proc_cgroup, &root).unwrap();
         assert_eq!(target, service.join("memory.max"));
         assert_eq!(fs::read_to_string(target).unwrap(), "2147483648");
-        assert_eq!(memory_limit_at(&proc_cgroup, &root), Some(512 << 20));
 
         fs::remove_dir_all(root).unwrap();
     }
