@@ -34,7 +34,14 @@
 #                must have the guest's architecture
 #   BLOCK_SIZE   optional EROFS block size for the FANOTIFY_TESTS scripts that take one
 #                (default 4096); at most the guest's page size
+#   PSI_TEST     optional; with FANOTIFY_TESTS and SNAPSHOTTER_TEST_BIN, also runs the memory
+#                pressure watch's real-kernel test (`a_psi_trigger_fires_under_memory_pressure`) in a
+#                cgroup whose memory.high is far below what the test's child allocates
 #   EXPECT_PAGE_SIZE  optional page size in KiB the guest kernel must use
+#   QEMU_CPU     QEMU CPU model (default neoverse-n1); a 16K-page kernel needs one with the 16K
+#                granule, e.g. cortex-a76
+#   EXPECT_CPU_PART  optional `CPU part` the guest's /proc/cpuinfo must report, e.g. 0xd0b
+#                (Cortex-A76)
 #   QEMU_TIMEOUT seconds the guest may run (default 300)
 #
 # Prints the guest console and ends with "==== EROFS FOLIO PROBE: <status> ====" and
@@ -92,6 +99,7 @@ if [ -n "${FANOTIFY_TESTS:-}" ]; then
   done
   echo "$FANOTIFY_TESTS" > "$ROOT/tests/list"
   echo "${BLOCK_SIZE:-4096}" > "$ROOT/tests/block_size"
+  if [ -n "${PSI_TEST:-}" ]; then : "${SNAPSHOTTER_TEST_BIN:?}"; touch "$ROOT/tests/psi"; fi
 fi
 if [ -n "${MODULES_TAR:-}" ]; then
   ko=$(tar tf "$MODULES_TAR" | grep '/kernel/fs/erofs/erofs\.ko')
@@ -131,6 +139,22 @@ echo "==== kernel $(cat /proc/sys/kernel/osrelease)"
 if [ -f /demo.erofs ]; then /probe /ext /demo.erofs; else /probe /ext; fi
 echo "==== probe exit $?"
 echo "==== page size $(sed -n 's/^KernelPageSize: *\([0-9]*\) kB/\1/p' /proc/self/smaps | head -1) KiB"
+echo "==== cpu part $(sed -n 's/^CPU part[[:space:]]*: *//p' /proc/cpuinfo | head -1)"
+if [ -f /tests/psi ]; then
+  # memory.max keeps the guest alive; memory.high far below it makes the kernel throttle the
+  # test's child, which PSI counts as a memory stall.
+  mount -t cgroup2 none /sys/fs/cgroup
+  echo +memory > /sys/fs/cgroup/cgroup.subtree_control
+  mkdir /sys/fs/cgroup/psi-test
+  echo 16M > /sys/fs/cgroup/psi-test/memory.high
+  echo 256M > /sys/fs/cgroup/psi-test/memory.max
+  NYDUS_TEST_PRESSURE_CGROUP=/sys/fs/cgroup/psi-test /bin/snapshotter-tests --ignored --exact \
+    memory_pressure::tests::a_psi_trigger_fires_under_memory_pressure > /ext/psi.log 2>&1
+  cat /ext/psi.log
+  # Exactly one test: a filter that matches nothing also exits 0.
+  if grep -q '^test result: ok\. 1 passed; 0 failed' /ext/psi.log; then r=PASS; else r=FAIL; fi
+  echo "==== PSI TRIGGER: $r ===="
+fi
 for t in $(cat /tests/list 2>/dev/null); do
   case $t in
     dead-chunk-test) pass="==== DEAD CHUNKS: PASS" ;;
@@ -162,7 +186,7 @@ chmod +x "$ROOT/init"
 
 # Neoverse-N1 has the 4K, 16K and 64K granules; QEMU 8.2 (Ubuntu 24.04) hangs booting Ubuntu's
 # 7.3/7.4 arm64 kernels with `-cpu max`.
-timeout "${QEMU_TIMEOUT:-300}" qemu-system-aarch64 -machine virt -cpu neoverse-n1 -smp 2 -m 2048 -nographic -no-reboot \
+timeout "${QEMU_TIMEOUT:-300}" qemu-system-aarch64 -machine virt -cpu "${QEMU_CPU:-neoverse-n1}" -smp 2 -m 2048 -nographic -no-reboot \
   -kernel "$KERNEL" -initrd "$WORK/initrd.gz" \
   -append "console=ttyAMA0 rdinit=/init panic=-1 quiet" </dev/null | tee "$WORK/console.log"
 
@@ -175,6 +199,11 @@ echo "==== EROFS ISHARE PROBE: ${ishare:-none} ===="
 page=$(sed -n 's/^==== page size \([0-9]*\) KiB.*/\1/p' "$WORK/console.log" | tr -d '\r')
 [ -z "${EXPECT_PAGE_SIZE:-}" ] || [ "$page" = "$EXPECT_PAGE_SIZE" ] ||
   { echo "::error::guest page size '${page:-none}' KiB, expected $EXPECT_PAGE_SIZE"; exit 1; }
+cpu=$(sed -n 's/^==== cpu part \(.*\)/\1/p' "$WORK/console.log" | tr -d '\r')
+[ -z "${EXPECT_CPU_PART:-}" ] || [ "$cpu" = "$EXPECT_CPU_PART" ] ||
+  { echo "::error::guest CPU part '${cpu:-none}', expected $EXPECT_CPU_PART"; exit 1; }
+[ -z "${PSI_TEST:-}" ] || grep -q '==== PSI TRIGGER: PASS ====' "$WORK/console.log" ||
+  { echo "::error::the PSI trigger test did not pass in the guest"; rc=1; }
 for t in ${FANOTIFY_TESTS:-}; do
   grep -q "==== FANOTIFY $t: PASS ====" "$WORK/console.log" ||
     { echo "::error::fanotify $t did not pass in the guest"; rc=1; }
