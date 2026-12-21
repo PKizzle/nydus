@@ -229,8 +229,10 @@ Every pre-content event a fanotify daemon answers is counted, on both `/metrics`
 |---|---|---|
 | `nydus_snapshotter_fanotify_responses_total{slug,verdict,errno}` | counter | events answered by the daemon of `daemons/<slug>`: `verdict="allow"`; `verdict="deny"` with the errno it denied with (`EIO`, `ENOSPC`, `EDQUOT`), for an event the daemon could not fill or that failed validation; `verdict="deny_failed"` (`EIO`) for every event of a failed handler waiting to be replaced |
 
-A series appears with its first count. The counts start at zero for each handler, so a restart, a
-takeover or a heal resets them; use `rate()` or `increase()`. A denied read is an `EIO` in a
+A series appears with its first count. A daemon that replaces another on the same mount (a heal,
+an in-process takeover, a restart of the image) counts on from where the last one stopped, and a
+series stays, with its last counts, once its daemon is gone; a restart of the snapshotter starts
+every series over. Use `rate()` or `increase()`. A denied read is an `EIO` in a
 container (EROFS reports every denial as `EIO`), and an `mmap` reader of a page that cannot be
 filled gets `SIGBUS`, so any sustained denial rate is worth an alert, for example
 `sum by (verdict, errno) (rate(nydus_snapshotter_fanotify_responses_total{verdict!="allow"}[5m])) > 0`
