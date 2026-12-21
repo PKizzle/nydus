@@ -234,6 +234,8 @@ jobs:
           pull "$img"; docker tag "$img" "localhost:5077/$img"; docker push -q "localhost:5077/$img"
         done
         docker rm -f e2e-registry
+        # The guest writes through virtiofsd, which runs as the runner user.
+        sudo chown -R "$(id -u):$(id -g)" "$E/registry"
     - name: Run the containerd end-to-end test in the VM
       if: ${{ !cancelled() && steps.fetch.outcome == 'success' && steps.e2e-build.outcome == 'success' }}
       run: |

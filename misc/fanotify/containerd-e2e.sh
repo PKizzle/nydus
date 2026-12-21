@@ -38,6 +38,9 @@ mkdir -p "$LOGS" "$STATE" /usr/local/bin /etc/nydus /etc/containerd /run/contain
 rm -f "$IMG"; truncate -s 4G "$IMG"; mkfs.ext4 -q -F "$IMG"; mount -o loop "$IMG" "$STATE"
 [ -e /sys/fs/cgroup/cgroup.controllers ] || mount -t cgroup2 none /sys/fs/cgroup
 ip link set lo up
+# A runner's resolv.conf links into /run, empty in a guest; nydusify's resolver needs one.
+mkdir -p /run/systemd/resolve
+[ -e /etc/resolv.conf ] || echo 'nameserver 127.0.0.1' > /run/systemd/resolve/stub-resolv.conf
 command -v runc
 # snapshotter-e2e.sh and the auto_zran default expect these under /usr/local/bin.
 for bin in containerd-nydus nydus-image nydusify containerd containerd-shim-runc-v2 ctr nerdctl registry; do
