@@ -172,8 +172,10 @@ cuts a release that lets us switch to a version requirement.
 
 - The former `d1c8aff` git pin is gone: cyper/cyper-axum/cyper-core 0.9.0
   (released 2026-06-01) target compio 0.19, and `d1c8aff` is itself contained
-  in the v0.9.0 tag (2 release-chore commits behind it). All four dependency
-  entries are plain `version = "0.9"` requirements now.
+  in the v0.9.0 tag (2 release-chore commits behind it). Every cyper, cyper-axum
+  and cyper-core dependency entry is a plain `version = "0.9"` requirement, so the
+  `cyper-core` patch reaches all of them; `misc/check-vendored-patches.sh` fails
+  on a second copy from any other source.
 - `cyper-core` still carries the local zero-fill patch (see above) with its
   own independent drop trigger, and the HTTP/3 pool wedge remains unfixed
   upstream (checked 2026-07-23: no `http3.rs` changes since the pin) — h3
