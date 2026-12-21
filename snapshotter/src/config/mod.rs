@@ -1523,13 +1523,35 @@ impl BackendsConfig {
     }
 }
 
+/// The dotted TOML path of `path`. `Display` writes a `?` segment for every `Option` and newtype
+/// on the way, which is no key an operator could write.
+fn key_path(path: &serde_ignored::Path) -> String {
+    use serde_ignored::Path;
+    match path {
+        Path::Root => String::new(),
+        Path::Seq { parent, index } => join_key(key_path(parent), &index.to_string()),
+        Path::Map { parent, key } => join_key(key_path(parent), key),
+        Path::Some { parent }
+        | Path::NewtypeStruct { parent }
+        | Path::NewtypeVariant { parent } => key_path(parent),
+    }
+}
+
+fn join_key(parent: String, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_string()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
 impl SnapshotterConfig {
     /// Parse the unified TOML config. Also returns the dotted path of every key the schema does
     /// not know, so a misspelled key can be reported instead of silently taking its default.
     pub fn from_toml(content: &str) -> Result<(Self, Vec<String>), toml::de::Error> {
         let mut unknown = Vec::new();
         let config = serde_ignored::deserialize(toml::Deserializer::parse(content)?, |path| {
-            unknown.push(path.to_string())
+            unknown.push(key_path(&path))
         })?;
         Ok((config, unknown))
     }
@@ -1864,7 +1886,7 @@ mod tests {
     #[test]
     fn from_toml_reports_unknown_keys() {
         let (config, unknown) = SnapshotterConfig::from_toml(
-            "[snapshotter]\nreferer_detect = true\n\n[snapshotter.cache]\nretention = true\ngc_max_byte = 1\n\n[bogus]\nx = 1\n",
+            "[snapshotter]\nreferer_detect = true\n\n[snapshotter.cache]\nretention = true\ngc_max_byte = 1\n\n[backends.registry]\nauth_env = \"X\"\n\n[bogus]\nx = 1\n",
         )
         .expect("unknown keys do not fail the parse");
         assert!(config.snapshotter.cache.retention);
@@ -1873,6 +1895,8 @@ mod tests {
         assert_eq!(
             unknown,
             [
+                // `backends.registry` is an `Option`: no `?` segment in the path.
+                "backends.registry.auth_env",
                 "bogus",
                 "snapshotter.cache.gc_max_byte",
                 "snapshotter.referer_detect"
