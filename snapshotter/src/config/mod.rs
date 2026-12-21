@@ -1868,12 +1868,14 @@ mod tests {
         )
         .expect("unknown keys do not fail the parse");
         assert!(config.snapshotter.cache.retention);
+        let mut unknown = unknown;
+        unknown.sort();
         assert_eq!(
             unknown,
             [
-                "snapshotter.referer_detect",
+                "bogus",
                 "snapshotter.cache.gc_max_byte",
-                "bogus"
+                "snapshotter.referer_detect"
             ]
         );
     }
