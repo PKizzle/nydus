@@ -608,6 +608,8 @@ impl PersistMap {
         self.seal.not_ready.load(Ordering::Acquire)
     }
 
+    /// This process's count of ready chunks, for tests: decisions read the bitmap.
+    #[cfg(test)]
     pub fn ready_chunks(&self) -> u32 {
         // A revoke racing a fill may count a chunk missing twice until the fill counts its bit.
         self.count.saturating_sub(self.not_ready_count())
@@ -710,7 +712,7 @@ impl PersistMap {
         self.seal.durable.store(0, Ordering::Release);
         if let Some(stamp) = flush()?
             && self.verified_word()?.load(Ordering::Acquire) == MAGIC_VERIFIED
-            && self.ready_count_word()?.load(Ordering::Acquire) == self.ready_chunks()
+            && Some(self.ready_count_word()?.load(Ordering::Acquire)) == self.bitmap_ready_chunks()
         {
             self.update_data_stamp(stamp)?;
         }
@@ -810,13 +812,15 @@ impl PersistMap {
 
     /// Byte `byte_index` of the bitmap, `None` if unreadable.
     fn bitmap_byte(&self, byte_index: u32) -> Option<u8> {
+        #[cfg(test)]
+        BITMAP_BYTE_LOADS.with(|n| n.set(n.get() + 1));
         let byte = atomic_byte(&self.filemap, HEADER_SIZE + byte_index as usize).ok()?;
         Some(byte.load(Ordering::Acquire))
     }
 
     /// The number of ready bits in the bitmap, `None` if unreadable. Bits past the last chunk
     /// are not chunks.
-    fn bitmap_ready_chunks(&self) -> Option<u32> {
+    pub(crate) fn bitmap_ready_chunks(&self) -> Option<u32> {
         let mut ready = 0;
         for byte_index in 0..self.count.div_ceil(8) {
             let chunks = self.count - byte_index * 8;
@@ -973,6 +977,13 @@ pub fn fuzz_chunk_map(path: &str, chunk_count: u32, ops: &[u8]) {
     }
 }
 
+// Bitmap bytes this thread loaded through `PersistMap::bitmap_byte`, for tests to tell a check
+// of a few bits from a scan of the whole map.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BITMAP_BYTE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1032,6 +1043,7 @@ mod tests {
         let map = PersistMap::open(path, count, true, true).unwrap();
         match action.split_once(' ') {
             Some(("revoke", index)) => map.clear_chunk_ready(index.parse().unwrap()).unwrap(),
+            Some(("fill", index)) => map.set_chunk_ready(index.parse().unwrap()).unwrap(),
             Some(("verified", stamp)) => assert!(map.is_verified(stamp.parse().unwrap())),
             _ => panic!("unknown action {action}"),
         }
@@ -1058,6 +1070,52 @@ mod tests {
         map.set_verified(Some(7)).unwrap();
         assert!(map.is_verified(7));
         in_another_process(&path, 12, "verified 7");
+    }
+
+    /// A chunk another process fills sets its bit without this process's count: the map must
+    /// not claim that no chunk is ready, which lets a cache count as served-verified.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not spawn processes")]
+    fn a_chunk_filled_by_another_process_is_ready_here() {
+        use crate::cache::state::{IndexedChunkMap, RangeMap};
+        let dir = TempDir::new().unwrap();
+        let (path, _map) = open_raw(&dir, 12, 1, 0, &[0, 0]);
+        let blob = dir.path().join("blob");
+        let indexed = IndexedChunkMap::new(blob.to_str().unwrap(), 12, true).unwrap();
+        assert!(indexed.is_none_ready());
+        in_another_process(&path, 12, "fill 5");
+        assert!(!indexed.is_none_ready(), "the count claims no chunk ready");
+    }
+
+    /// Checking the chunks of a range reads their bits only, also on a complete map, whose
+    /// completeness is confirmed by reading every bit.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
+    fn a_range_check_does_not_read_the_whole_bitmap() {
+        use crate::cache::state::{ChunkMap, IndexedChunkMap, PendingOwner, RangeMap};
+        use crate::test::MockChunkInfo;
+        let dir = TempDir::new().unwrap();
+        let count = 1 << 16;
+        let (_, map) = open_raw(&dir, count, 1, 0, &vec![0xff; count as usize / 8]);
+        let blob = dir.path().join("blob");
+        let indexed = IndexedChunkMap::new(blob.to_str().unwrap(), count, true).unwrap();
+        let loads = || BITMAP_BYTE_LOADS.with(|n| n.get());
+        let before = loads();
+        let chunk = MockChunkInfo {
+            index: 100,
+            ..Default::default()
+        };
+        assert!(indexed.is_ready(&chunk).unwrap());
+        assert!(indexed.is_range_ready(100, 8).unwrap());
+        assert_eq!(
+            indexed
+                .check_range_ready_and_mark_pending(100, 8, PendingOwner::new())
+                .unwrap(),
+            None
+        );
+        assert_eq!(loads(), before, "a range check scanned the bitmap");
+        assert!(map.is_range_all_ready());
+        assert!(loads() >= before + count as usize / 8);
     }
 
     #[test]
