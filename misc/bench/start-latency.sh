@@ -26,9 +26,11 @@
 #         accel-retained  stage retained, no live daemon, page cache dropped.
 #         accel-hot       a holder container keeps the daemon live; no drop.
 #       The bench.local tag is the only image record m1 creates, and it is removed on exit.
-#   m2  First start on a node without the image, through CRI: `crictl pull`, then a pod sandbox
-#       and a container running the probe. Refuses an image the node already has. The sandbox is
-#       always removed; the image stays unless --remove-image is given.
+#   m2  First start on a node without the image, through CRI: `crictl pull` (its time is the
+#       t_fetch column), then a pod sandbox and a container running the probe (t_probe, from
+#       runp to the container's exit). Refuses an image the node already has. The sandbox is
+#       always removed; the image stays unless --remove-image is given. kubelet does not know
+#       the sandbox; should it remove it during the run, the run fails.
 #
 # Probe (m1, m2): with --profile, the container reads every file of the access profile (the
 # snapshotter's prefetch-profiles/<key>.json, needs jq) in its order; --probe-cmd runs a shell
