@@ -60,7 +60,8 @@ jobs:
       cancel-in-progress: true
     strategy:
       fail-fast: false
-      # Ubuntu mainline builds: 6.18.y is the supported floor, 7.3.y the LTS, 7.4-rc the newest.
+      # Ubuntu mainline builds: 6.18.y is the supported floor, 7.3.y the stable line nodes run
+      # (7.3.0–7.3.4 carry the partial-folio bug), 7.4-rc the newest.
       # 6.18.66 and 7.3.7 are the first with the fanotify range-record and concurrent-mark fixes.
       # The EROFS partial-folio fix (52dceb88082b) reached 7.3.y in 7.3.5; 7.3.1 stays as the
       # affected kernel, so the page padding is tested against the real bug. `erofs_folio` is the
