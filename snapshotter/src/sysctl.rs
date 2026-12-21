@@ -1336,7 +1336,7 @@ fn render_zstd_cursor_metrics(body: &mut String) {
     for (name, help, value) in [
         (
             "nydus_snapshotter_zstd_cursor_restarts_total",
-            "Reads of a large zstd context that dropped the decoder to start again at the context start.",
+            "Reads behind the decoding position in a large zstd context, which decode it again from its start; moving on to the next context is not one.",
             restarts,
         ),
         (
