@@ -63,8 +63,10 @@ run precontent-cases "==== FANOTIFY PRE-CONTENT CASES: PASS ===="
 run export-block-test "==== EXPORT BLOCK (4096): PASS"
 run overlay-upper-reuse-test "==== OVERLAY UPPER REUSE: PASS ===="
 run throughput-smoke "==== THROUGHPUT SMOKE: PASS ===="
-# Skips only on kernels without the feature (< 7.0, or built without page cache sharing).
-run inode-share-test "==== INODE SHARE: PASS ====" "==== INODE SHARE: SKIP (kernel $(uname -r) "
+# Skips only before 7.0. A 7.0+ kernel built without CONFIG_EROFS_FS_PAGE_CACHE_SHARE fails here:
+# the Ubuntu mainline builds CI boots enable it, and a skip would hide that they stopped.
+run inode-share-test "==== INODE SHARE: PASS ====" \
+  "==== INODE SHARE: SKIP (kernel $(uname -r) has no EROFS inode_share; needs 7.0+) ===="
 
 umount -l "$FS"
 echo
