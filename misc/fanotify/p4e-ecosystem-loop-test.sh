@@ -56,7 +56,7 @@ step "2. nydusify convert --oci-ref --with-referrer (Rust converter, real push)"
 step "3. snapshotter DISCOVERY-driven detect + materialize (gated rust test)"
 
 P4E_E2E=1 P4E_IMAGE_REF="$SRCREF" P4E_MATERIALIZE_DIR="$ROOT/boot" \
-  cargo test -p nydus-snapshotter --test p4e_ecosystem_loop_e2e -- --nocapture 2>&1 \
+  cargo test -p nydus-snapshotter --test p4e_ecosystem_loop_e2e -- --ignored --nocapture 2>&1 \
   | grep -vE "Compiling|Blocking|warning" | tail -8
 grep -q . <(ls "$ROOT/boot"/referrer-bootstraps/*.boot 2>/dev/null) || fail "no materialized bootstrap"
 BOOT=$(ls "$ROOT/boot"/referrer-bootstraps/*.boot | head -1)
