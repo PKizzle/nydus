@@ -21,7 +21,7 @@ use crate::source::{
 use crate::store::{SnapshotKind, SnapshotStore, StoreError};
 use anyhow::{Context, Result, bail};
 use containerd_snapshots::api::types::Mount;
-pub use labels::IdMap;
+pub use labels::{IdMap, UID_MAPPING};
 use labels::{bootstrap_digest_from_key, image_ref, is_image_ref_like, normalize_parent};
 use mounts::{bind_mount, overlay_mount, with_idmap};
 pub use paths::snapshot_dir_name;

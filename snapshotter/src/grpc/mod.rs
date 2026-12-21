@@ -670,6 +670,29 @@ impl NydusSnapshotter {
         }
     }
 
+    /// containerd prepares `<id>-remap`, unlabelled, to chown a copy of the
+    /// parent when the proxy plugin lacks the `remap-ids` capability, and then
+    /// still sends the labels on the container's snapshot on top of it. Under
+    /// `remap_ids` that maps the IDs twice, so name the fix.
+    fn note_remap_fallback(&self, key: &str, labels: &HashMap<String, String>) {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        if !self.config.snapshotter.remap_ids
+            || !key.ends_with("-remap")
+            || labels.contains_key(crate::overlay::UID_MAPPING)
+        {
+            return;
+        }
+        self.metrics.record_remap_fallback();
+        LOGGED.call_once(|| {
+            tracing::error!(
+                key,
+                "containerd is chowning a copy of the image although snapshotter.remap_ids is on; \
+                 add capabilities = [\"remap-ids\"] to containerd's [proxy_plugins.nydus], or turn \
+                 remap_ids off"
+            )
+        });
+    }
+
     /// Release the references `key` held, once its row is gone from the store.
     async fn release_daemon_holds(&self, key: &str, holds: &[String]) {
         for image_ref in holds {
@@ -1026,6 +1049,13 @@ impl NydusSnapshotter {
             .overlay
             .idmap(labels)
             .map_err(|e| SnapshotterError::invalid_argument(format!("{e:#}")))?;
+        if idmap.is_some() && is_fuse_mount(daemon_mountpoint) {
+            return Err(SnapshotterError::failed_precondition(format!(
+                "{} is a FUSE mount, which cannot be idmapped: user-namespace pods need the \
+                 fanotify, blockdev or tarfs driver",
+                daemon_mountpoint.display()
+            )));
+        }
         Ok(vec![self.overlay.mount_with_daemon(
             key,
             daemon_mountpoint,
@@ -1209,6 +1239,7 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                 ?labels,
                 "prepare snapshot"
             );
+            self.note_remap_fallback(&key, &labels);
             let store = self.store.as_ref();
             let outcome = self
                 .overlay
@@ -1911,6 +1942,21 @@ pub async fn serve_with_supervisor(
     Ok(())
 }
 
+/// Whether `path` is the root of a FUSE mount. FUSE idmaps only when the
+/// daemon opts in (`FUSE_ALLOW_IDMAP`), which fuse-backend-rs does not.
+fn is_fuse_mount(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::statfs::{FUSE_SUPER_MAGIC, statfs};
+        statfs(path).is_ok_and(|fs| fs.filesystem_type() == FUSE_SUPER_MAGIC)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2033,6 +2079,114 @@ mod tests {
         config.snapshotter.features.referrer_detect = false;
         config.snapshotter.features.dual_index_detect = false;
         test_snapshotter_with_config(root, config)
+    }
+
+    fn remap_snapshotter(root: &Path) -> NydusSnapshotter {
+        let mut config = SnapshotterConfig::default();
+        config.snapshotter.root = root.to_path_buf();
+        config.snapshotter.features.referrer_detect = false;
+        config.snapshotter.features.dual_index_detect = false;
+        config.snapshotter.remap_ids = true;
+        test_snapshotter_with_config(root, config)
+    }
+
+    fn remap_fallbacks(snapshotter: &NydusSnapshotter) -> bool {
+        snapshotter
+            .metrics
+            .render_prometheus(crate::metrics::CacheMetricSnapshot::default())
+            .contains("snapshotter_remap_fallback_total 1")
+    }
+
+    #[compio::test]
+    async fn remap_copy_under_remap_ids_is_counted() {
+        let dir = tempdir().unwrap();
+        let snapshotter = remap_snapshotter(dir.path());
+        // A labelled container snapshot is the capability working.
+        let mapped = HashMap::from([
+            (
+                crate::overlay::UID_MAPPING.to_string(),
+                format!("0:{}:1", nix::unistd::geteuid()),
+            ),
+            (
+                "containerd.io/snapshot/gidmapping".to_string(),
+                format!("0:{}:1", nix::unistd::getegid()),
+            ),
+        ]);
+        snapshotter
+            .prepare("k8s.io/1/ctr".into(), String::new(), mapped)
+            .await
+            .unwrap();
+        assert!(!remap_fallbacks(&snapshotter));
+        // containerd's chown fallback: `<id>-remap`, unlabelled.
+        snapshotter
+            .prepare(
+                "k8s.io/2/sha256:abc-remap".into(),
+                String::new(),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        assert!(remap_fallbacks(&snapshotter));
+
+        // Without remap_ids the fallback is containerd doing its job.
+        let dir = tempdir().unwrap();
+        let snapshotter = plain_prepare_snapshotter(dir.path());
+        snapshotter
+            .prepare(
+                "k8s.io/2/sha256:abc-remap".into(),
+                String::new(),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!remap_fallbacks(&snapshotter));
+    }
+
+    /// The daemon path through `Mounts`: a stamped snapshot of a
+    /// user-namespaced container gets the mapping on its daemon overlay.
+    #[compio::test]
+    async fn mounts_idmap_a_stamped_daemon_overlay() {
+        let dir = tempdir().unwrap();
+        let snapshotter = remap_snapshotter(dir.path());
+        let image_ref = "registry.invalid.test/team/app:1";
+        let key = "k8s.io/3/ctr";
+        let (uid, gid) = (
+            nix::unistd::geteuid().as_raw(),
+            nix::unistd::getegid().as_raw(),
+        );
+        let labels = HashMap::from([
+            (
+                crate::overlay::UID_MAPPING.to_string(),
+                format!("0:{uid}:1"),
+            ),
+            (
+                "containerd.io/snapshot/gidmapping".to_string(),
+                format!("0:{gid}:1"),
+            ),
+        ]);
+        snapshotter
+            .prepare(key.to_string(), String::new(), labels)
+            .await
+            .unwrap();
+        snapshotter.stamp_daemon_ref_label(key, image_ref, Path::new("/tmp/bootstrap"));
+        let daemon_mnt = dir.path().join("daemons/app/mnt");
+        std::fs::create_dir_all(&daemon_mnt).unwrap();
+        snapshotter
+            .supervisor
+            .insert_test_instance(image_ref, daemon_mnt.clone())
+            .await;
+        let mounts = snapshotter.mounts(key.to_string()).await.unwrap();
+        let options = &mounts[0].options;
+        assert!(options.contains(&format!("lowerdir={}", daemon_mnt.display())));
+        assert!(
+            options.contains(&format!("uidmap=0:{uid}:1")),
+            "{options:?}"
+        );
+        assert!(
+            options.contains(&format!("gidmap=0:{gid}:1")),
+            "{options:?}"
+        );
+        assert!(!is_fuse_mount(&daemon_mnt));
     }
 
     /// containerd starts a task from `Mounts(key)`, not from the `Prepare`
