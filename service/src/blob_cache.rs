@@ -1350,6 +1350,8 @@ mod tests {
 
         let (blob, _tmp) = create_data_blob_with("fanotify");
         let obj = blob.blob().get_blob_object().unwrap();
+        // A fanotify fill validates every chunk it fills against the bootstrap's digest.
+        blob.blob().add_chunk_digests(&fixture_digests()).unwrap();
         let len = blob.blob().get_chunk_info(0).unwrap().uncompressed_size() as u64;
         let size = blob.blob_info().uncompressed_size();
         match obj.fetch_range_uncompressed(0, len).unwrap() {
