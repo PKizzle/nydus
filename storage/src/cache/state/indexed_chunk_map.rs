@@ -92,6 +92,10 @@ impl RangeMap for IndexedChunkMap {
         Some(self.map.not_ready_count())
     }
 
+    fn is_ready_except(&self, skip: &dyn Fn(u32) -> bool) -> bool {
+        self.map.is_ready_except(skip)
+    }
+
     fn set_verified(&self, data_stamp: Option<u64>) -> StorageResult<()> {
         self.map.set_verified(data_stamp)
     }

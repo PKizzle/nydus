@@ -234,6 +234,8 @@ impl ServiceController {
         )?);
 
         self.spawn_fanotify_workers(image_id, &fanotify);
+        // With workers answering the inherited queue, so a held registry lock stalls no reader.
+        fanotify.enter_live_mount();
         self.spawn_fanotify_verifier(image_id, &fanotify);
 
         let mut handlers = self.fanotify.lock().unwrap();

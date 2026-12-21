@@ -1560,11 +1560,14 @@ impl BlobObject for FileCacheEntry {
             return true;
         }
         match (&self.bootstrap_digests, map.not_ready_count()) {
-            (Some(table), Some(not_ready)) => table.only_unreferenced_unready(
-                self.blob_info.chunk_count() as usize,
-                not_ready,
-                |i| map.is_range_ready(i, 1).ok(),
-            ),
+            // The count only says "no"; the bitmap confirms a "yes".
+            (Some(table), Some(not_ready)) => {
+                table.only_unreferenced_unready(
+                    self.blob_info.chunk_count() as usize,
+                    not_ready,
+                    |i| map.is_range_ready(i, 1).ok(),
+                ) && map.is_ready_except(&|i| table.is_unreferenced(i))
+            }
             _ => false,
         }
     }

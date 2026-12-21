@@ -127,7 +127,8 @@ echo "case 3: a successor revokes only over a mount that opened the blob marked"
 step "case 4: no revoke while another mount serves the cache file"
 for t in a_chunk_is_not_punched_while_another_mount_serves_the_cache \
          a_chunk_is_not_punched_while_a_disarmed_mount_serves_the_cache \
-         a_takeover_of_a_disarmed_blob_keeps_it_unmarked_and_revokes_safely; do
+         a_takeover_of_a_disarmed_blob_keeps_it_unmarked_and_revokes_safely \
+         a_takeover_is_not_held_up_by_a_locked_mount_registry; do
   mkdir -p "$ROOT/$t"
   OUT=$(NYDUS_FANOTIFY_TEST_DIR="$ROOT/$t" "${TEST[@]}" "fanotify::tests::$t" --ignored --exact --nocapture 2>&1)
   echo "$OUT" | tail -5

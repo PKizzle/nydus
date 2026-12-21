@@ -733,7 +733,7 @@ impl PersistMap {
             .is_ok_and(|w| w.load(Ordering::Acquire) == MAGIC_VERIFIED)
             && self
                 .ready_count_word()
-                .is_ok_and(|w| w.load(Ordering::Acquire) == self.ready_chunks())
+                .is_ok_and(|w| Some(w.load(Ordering::Acquire)) == self.bitmap_ready_chunks())
             && self
                 .data_stamp_word()
                 .is_ok_and(|w| w.load(Ordering::Acquire) == data_stamp)
@@ -754,10 +754,15 @@ impl PersistMap {
         if let Some(stamp) = data_stamp {
             self.update_data_stamp(stamp)?;
             let word = self.ready_count_word()?;
+            // From the bitmap: a chunk another process revoked is missing from the count.
+            let bitmap_ready = || {
+                self.bitmap_ready_chunks()
+                    .ok_or_else(|| StorageError::InvalidState("chunk map unreadable".to_string()))
+            };
             loop {
-                let ready = self.ready_chunks();
+                let ready = bitmap_ready()?;
                 word.store(ready, Ordering::Release);
-                if self.ready_chunks() == ready {
+                if bitmap_ready()? == ready {
                     break;
                 }
             }
@@ -771,9 +776,72 @@ impl PersistMap {
         Ok(())
     }
 
-    #[inline]
+    /// Whether every chunk is ready. The count of chunks not ready is this process's: another
+    /// process revoking a chunk clears its bit without it, so the count can only say "no", and
+    /// a "yes" is confirmed from the bitmap, which every opener shares.
     pub fn is_range_all_ready(&self) -> bool {
-        self.not_ready_count() == 0
+        self.not_ready_count() == 0 && self.is_ready_except(&|_| false)
+    }
+
+    /// Whether the bitmap has every chunk ready but those `skip` names. Finding a chunk the
+    /// count missed, it counts the bitmap again, so the count says "no" from then on.
+    pub fn is_ready_except(&self, skip: &dyn Fn(u32) -> bool) -> bool {
+        let mut all = true;
+        let mut not_ready = 0u32;
+        for byte_index in 0..self.count.div_ceil(8) {
+            let Some(byte) = self.bitmap_byte(byte_index) else {
+                return false;
+            };
+            if byte == 0xff {
+                continue;
+            }
+            for index in byte_index * 8..(byte_index * 8 + 8).min(self.count) {
+                if byte & Self::index_to_mask(index) == 0 {
+                    not_ready += 1;
+                    all = all && skip(index);
+                }
+            }
+        }
+        if not_ready > self.not_ready_count() {
+            self.recount();
+        }
+        all
+    }
+
+    /// Byte `byte_index` of the bitmap, `None` if unreadable.
+    fn bitmap_byte(&self, byte_index: u32) -> Option<u8> {
+        let byte = atomic_byte(&self.filemap, HEADER_SIZE + byte_index as usize).ok()?;
+        Some(byte.load(Ordering::Acquire))
+    }
+
+    /// The number of ready bits in the bitmap, `None` if unreadable. Bits past the last chunk
+    /// are not chunks.
+    fn bitmap_ready_chunks(&self) -> Option<u32> {
+        let mut ready = 0;
+        for byte_index in 0..self.count.div_ceil(8) {
+            let chunks = self.count - byte_index * 8;
+            let mask = if chunks >= 8 {
+                0xff
+            } else {
+                !(0xffu8 >> chunks)
+            };
+            ready += (self.bitmap_byte(byte_index)? & mask).count_ones();
+        }
+        Some(ready)
+    }
+
+    /// Set the count from the bitmap, unless a fill or revoke of this process is under way,
+    /// whose bit and count could disagree meanwhile; the count then stays as it is, which is
+    /// never fewer than this process's own changes left missing.
+    fn recount(&self) {
+        let Ok(_alone) = self.seal.lock.try_write() else {
+            return;
+        };
+        if let Some(ready) = self.bitmap_ready_chunks() {
+            self.seal
+                .not_ready
+                .store(self.count - ready, Ordering::Release);
+        }
     }
 
     /// Revoke every chunk's ready state, returning the map to "nothing cached".
@@ -933,6 +1001,63 @@ mod tests {
         std::fs::write(&path, content).unwrap();
         let map = PersistMap::open(&path, chunk_count, true, true).unwrap();
         (path, map)
+    }
+
+    /// Run `action` on the map at `path` for `count` chunks in another process: this test
+    /// binary, running [other_process_map_helper].
+    fn in_another_process(path: &str, count: u32, action: &str) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "cache::state::persist_map::tests::other_process_map_helper",
+                "--exact",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("NYDUS_MAP_HELPER", format!("{path}\n{count}\n{action}"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "{action} in another process");
+    }
+
+    #[test]
+    #[ignore = "run in another process by the tests that need one (`in_another_process`)"]
+    fn other_process_map_helper() {
+        let spec = std::env::var("NYDUS_MAP_HELPER").expect("run only by in_another_process");
+        let mut parts = spec.splitn(3, '\n');
+        let (path, count, action) = (
+            parts.next().unwrap(),
+            parts.next().unwrap().parse().unwrap(),
+            parts.next().unwrap(),
+        );
+        let map = PersistMap::open(path, count, true, true).unwrap();
+        match action.split_once(' ') {
+            Some(("revoke", index)) => map.clear_chunk_ready(index.parse().unwrap()).unwrap(),
+            Some(("verified", stamp)) => assert!(map.is_verified(stamp.parse().unwrap())),
+            _ => panic!("unknown action {action}"),
+        }
+    }
+
+    /// A chunk another process revokes clears its bit without this process's count: the count
+    /// must not make it ready here, and a verified record written here counts the bitmap, so
+    /// a process opening the map afresh finds it verified.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not spawn processes")]
+    fn a_chunk_revoked_by_another_process_is_not_ready_here() {
+        let dir = TempDir::new().unwrap();
+        let (path, map) = open_raw(&dir, 12, 1, 0, &[0xff, 0xf0]);
+        assert!(map.is_range_all_ready());
+        in_another_process(&path, 12, "revoke 3");
+        assert!(!map.is_chunk_ready(3).0);
+        assert!(
+            !map.is_range_all_ready(),
+            "the count claims the revoked chunk ready"
+        );
+        // The count caught up with the bitmap.
+        assert_eq!(map.not_ready_count(), 1);
+        assert!(map.is_ready_except(&|i| i == 3));
+        map.set_verified(Some(7)).unwrap();
+        assert!(map.is_verified(7));
+        in_another_process(&path, 12, "verified 7");
     }
 
     #[test]

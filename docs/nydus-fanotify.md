@@ -117,10 +117,22 @@ enters itself in the file's mount registry (`<blob_id>.blob.data.mount-<unique m
 the mountpoint) before it opens the file, and each handler serving it keeps that entry locked shared.
 A revocation locks the registry (`<blob_id>.blob.data.mounts.lock`) through its punch and does not
 punch while any other mount's entry is live: still held by a handler, or naming a mount still at
-its mountpoint, as during a takeover. A mount made meanwhile re-checks under the same lock and
-marks a blob that is no longer complete and verified. Entries of mounts that are gone are removed.
-The registry assumes every mount of the file is made by a release that has it, in one mount
-namespace.
+its mountpoint, as during a takeover (a pending entry, whose mount never got its id named, by any
+mount there). A mount made meanwhile re-checks under the same lock, from the chunk map's bitmap
+that every process shares, and marks a blob that is no longer complete and verified. Entries of
+mounts that are gone are removed. A takeover enters its mount once its workers run, so a held
+registry lock never keeps the inherited queue waiting.
+
+Each process counts the chunks it has not seen ready, and another process revoking a chunk clears
+its bit without that count. So the count only ever says "not complete"; "complete" (for the
+completeness check, the fill's shortcut over a complete map, and the verified record) is read from
+the bitmap.
+
+Trade-offs, both towards not punching: a daemon that dies without a successor leaves its mount
+live, and its entry with it, so no other daemon revokes a chunk of that cache file until the mount
+goes; and a mount that opens a blob unmarked deletes `.marked-mount`, so no handler revokes that
+blob's chunks until it is mounted again marked. The registry assumes every mount of the file is
+made by a release that has it, in one mount namespace.
 
 When every ready chunk has passed, the chunk map header records the file as verified, which
 `BlobObject::is_data_verified` and `FanotifyHandler::is_blob_verified` report (one `fstat` and a few
