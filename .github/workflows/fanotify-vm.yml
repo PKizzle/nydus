@@ -23,6 +23,7 @@ on:
       - 'snapshotter/src/daemon/**'
       - 'snapshotter/src/grpc/**'
       - 'snapshotter/src/auto_zran.rs'
+      - 'snapshotter/src/memory_pressure.rs'
       - 'snapshotter/src/source/**'
       - 'snapshotter/src/recon/**'
       - 'snapshotter/src/cache.rs'
@@ -155,6 +156,9 @@ jobs:
         CONFIG=$(ls root/boot/config-*)
         grep -E '^CONFIG_FANOTIFY_ACCESS_PERMISSIONS=y|^CONFIG_EROFS_FS=' "$CONFIG"
         grep -q '^CONFIG_FANOTIFY_ACCESS_PERMISSIONS=y' "$CONFIG"
+        # The PSI trigger test below needs PSI built in and on by default.
+        grep -q '^CONFIG_PSI=y' "$CONFIG"
+        ! grep -q '^CONFIG_PSI_DEFAULT_DISABLED=y' "$CONFIG"
         echo "VMLINUZ=$(ls "$K"/root/boot/vmlinuz-*)" >> "$GITHUB_ENV"
     - name: EROFS partial-folio self-test in the VM
       run: |
@@ -168,6 +172,31 @@ jobs:
           '$GITHUB_WORKSPACE/target/release/examples/erofs_folio_probe' /var/tmp/folio '$D/demo.erofs' || true
         " | tee "$D/probe.log"
         bash misc/erofs-folio/expect.sh "$D/probe.log" "$EROFS_FOLIO" image
+    # The memory pressure watch's real-kernel test, ignored elsewhere (it needs root, PSI and a
+    # cgroup v2 it may write a trigger into). memory.high far below what the child allocates makes
+    # the kernel throttle it, which PSI counts as a memory stall; memory.max keeps the guest alive.
+    - name: PSI trigger test in the VM
+      if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+      run: |
+        D="$RUNNER_TEMP/psi"; mkdir -p "$D"
+        cat > "$D/guest.sh" <<EOF
+        set -e
+        test -r /proc/pressure/memory || { echo 'PSI is off in the guest'; exit 1; }
+        grep -q ' /sys/fs/cgroup cgroup2 ' /proc/mounts || mount -t cgroup2 none /sys/fs/cgroup
+        echo +memory > /sys/fs/cgroup/cgroup.subtree_control
+        mkdir /sys/fs/cgroup/psi-test
+        echo 16M > /sys/fs/cgroup/psi-test/memory.high
+        echo 256M > /sys/fs/cgroup/psi-test/memory.max
+        test -e /sys/fs/cgroup/psi-test/memory.pressure
+        NYDUS_TEST_PRESSURE_CGROUP=/sys/fs/cgroup/psi-test '$SNAPSHOTTER_TEST_BIN' --ignored --exact \\
+          memory_pressure::tests::a_psi_trigger_fires_under_memory_pressure > '$D/test.log' 2>&1 \\
+          && echo 'exit status 0' >> '$D/test.log' || echo "exit status \$?" >> '$D/test.log'
+        EOF
+        vng --run "$VMLINUZ" --user root --cpus 2 --memory 1G --rwdir "$RUNNER_TEMP" --exec "bash $D/guest.sh"
+        cat "$D/test.log"
+        # Exactly one test ran and passed: a filter that matches nothing also exits 0.
+        grep -qE '^test result: ok\. 1 passed; 0 failed' "$D/test.log" || { echo "::error::the PSI trigger test failed or did not run"; exit 1; }
+        grep -qx 'exit status 0' "$D/test.log"
     - name: Run misc/fanotify in the VM
       if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
       run: |
