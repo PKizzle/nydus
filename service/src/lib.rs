@@ -65,6 +65,7 @@ pub use fanotify::FanotifyHandler;
 /// Run `parse`, which walks an untrusted bootstrap, with its panics contained: a parser bug
 /// fails this one parse, answered with `panicked()`, instead of aborting the process. `parse`
 /// must build nothing but local state, so a panic leaves nothing half-updated behind.
+#[cfg(target_os = "linux")]
 pub(crate) fn contain_parse<T, E>(
     parse: impl FnOnce() -> std::result::Result<T, E>,
     panicked: impl FnOnce() -> E,
@@ -422,17 +423,21 @@ mod blob_cache {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[cfg(target_os = "linux")]
     use std::cell::Cell;
 
+    #[cfg(target_os = "linux")]
     thread_local! {
         static PANIC_AT: Cell<u32> = const { Cell::new(0) };
     }
 
     /// Make the `nth` (from 1) next [`super::contain_parse`] on this thread panic.
+    #[cfg(target_os = "linux")]
     pub(crate) fn panic_at_parse(nth: u32) {
         PANIC_AT.with(|p| p.set(nth));
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn maybe_panic() {
         let nth = PANIC_AT.with(|p| p.get());
         if nth > 0 {
