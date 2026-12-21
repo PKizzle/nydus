@@ -4004,8 +4004,14 @@ fn rebuild_budget(bootstrap: &Path, startup_timeout: Duration) -> Duration {
 /// (`OPEN_WITHOUT_EVENTS_TIMEOUT`) and the wait for the adopted daemon to run
 /// (`startup_timeout`).
 fn takeover_budget(startup_timeout: Duration) -> Duration {
-    nydus_utils::fanotify::OPEN_WITHOUT_EVENTS_TIMEOUT + startup_timeout
+    REOPEN_BUDGET + startup_timeout
 }
+
+/// The cache-file reopen wait of a fanotify start; zero where fanotify does not exist.
+#[cfg(target_os = "linux")]
+const REOPEN_BUDGET: Duration = nydus_utils::fanotify::OPEN_WITHOUT_EVENTS_TIMEOUT;
+#[cfg(not(target_os = "linux"))]
+const REOPEN_BUDGET: Duration = Duration::ZERO;
 
 /// A node view checked in this process, in a file of the stage dir only this process wrote.
 /// Dropping it removes it.
@@ -5722,7 +5728,7 @@ mod tests {
     /// The daemon wait follows the configuration, and so does every budget derived from it.
     #[test]
     fn startup_budgets_follow_the_configured_startup_timeout() {
-        let reopen = nydus_utils::fanotify::OPEN_WITHOUT_EVENTS_TIMEOUT;
+        let reopen = super::REOPEN_BUDGET;
         let dir = tempfile::tempdir().unwrap();
         let bootstrap = dir.path().join("bootstrap");
         let size = 200 << 20;
