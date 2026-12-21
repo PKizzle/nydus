@@ -18,11 +18,9 @@ if [ -n "${SERVICE_TEST_BIN:-}" ]; then TEST=("$SERVICE_TEST_BIN"); else TEST=(c
 for t in the_warm_up_plan_covers_the_profiled_chunks_by_offset \
          a_warm_up_of_every_file_completes_the_blob \
          a_stopped_handler_s_warm_up_fills_nothing; do
-  OUT=$(NYDUS_FANOTIFY_TEST_DIR="$ROOT" "${TEST[@]}" "fanotify::tests::$t" --exact --nocapture 2>&1)
+  OUT=$(NYDUS_FANOTIFY_TEST_DIR="$ROOT" "${TEST[@]}" "fanotify::tests::$t" --ignored --exact --nocapture 2>&1)
   echo "$OUT" | grep -E "panicked" -A4
   echo "$OUT" | tail -2
-  # The tests print SKIP and pass when they cannot run; here they must run.
-  echo "$OUT" | grep -q SKIP && fail "$t did not run"
   echo "$OUT" | grep -q "test result: ok. 1 passed" || fail "$t failed"
 done
 echo "==== FANOTIFY WARM-UP: PASS ===="

@@ -1330,13 +1330,22 @@ impl FanotifyHandler {
         let mut order = Vec::new();
         let mut chunks: HashMap<usize, Vec<(u64, u64)>> = HashMap::new();
         let mut seen = std::collections::HashSet::new();
+        let root = rs.get_extended_inode(rs.superblock.root_ino(), false)?;
         for path in paths {
-            let Ok(ino) = rs.ino_from_path(Path::new(path)) else {
+            // Resolved one component at a time from the root: `ino_from_path` returns an inode
+            // number `get_extended_inode` does not take for RAFS v6.
+            let Some(inode) =
+                Path::new(path)
+                    .components()
+                    .try_fold(root.clone(), |node, c| match c {
+                        std::path::Component::RootDir => Some(node),
+                        std::path::Component::Normal(name) => node.get_child_by_name(name).ok(),
+                        _ => None,
+                    })
+            else {
                 continue;
             };
-            let Ok(inode) = rs.get_extended_inode(ino, false) else {
-                continue;
-            };
+            let ino = inode.ino();
             if !inode.is_reg() || !seen.insert(ino) {
                 continue;
             }
@@ -2982,12 +2991,11 @@ mod tests {
     /// The warm-up plan covers each profiled file's chunks once, by offset, in ranges no longer
     /// than one batch, and skips paths that are not in the image.
     #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
     fn the_warm_up_plan_covers_the_profiled_chunks_by_offset() {
         use super::*;
 
-        let Some((work, mgr)) = fanotify_fixture("warm-up-plan") else {
-            return;
-        };
+        let (work, mgr) = fanotify_fixture("warm-up-plan");
         let (stage, mnt) = (work.path().join("stage"), work.path().join("mnt"));
         let handler = Arc::new(
             FanotifyHandler::new(stage.to_str().unwrap(), mnt.to_str().unwrap(), mgr, 1).unwrap(),
@@ -3022,12 +3030,11 @@ mod tests {
     /// A warm-up over every file of the image fills the whole blob before anything reads it,
     /// which drops its mark, and the files read the same as without it.
     #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
     fn a_warm_up_of_every_file_completes_the_blob() {
         use super::*;
 
-        let Some((work, mgr)) = fanotify_fixture("warm-up-all") else {
-            return;
-        };
+        let (work, mgr) = fanotify_fixture("warm-up-all");
         let (stage, mnt) = (work.path().join("stage"), work.path().join("mnt"));
         let handler = Arc::new(
             FanotifyHandler::new(stage.to_str().unwrap(), mnt.to_str().unwrap(), mgr, 1).unwrap(),
@@ -3059,9 +3066,7 @@ mod tests {
         drop(handler);
         nydus_storage::factory::BLOB_FACTORY.forget("warm-up-all");
 
-        let Some((work, mgr)) = fanotify_fixture("warm-up-none") else {
-            return;
-        };
+        let (work, mgr) = fanotify_fixture("warm-up-none");
         let (stage, cold_mnt) = (work.path().join("stage"), work.path().join("mnt"));
         let handler = Arc::new(
             FanotifyHandler::new(stage.to_str().unwrap(), cold_mnt.to_str().unwrap(), mgr, 1)
@@ -3084,12 +3089,11 @@ mod tests {
 
     /// A stopped handler's warm-up fills nothing.
     #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
     fn a_stopped_handler_s_warm_up_fills_nothing() {
         use super::*;
 
-        let Some((work, mgr)) = fanotify_fixture("warm-up-stopped") else {
-            return;
-        };
+        let (work, mgr) = fanotify_fixture("warm-up-stopped");
         let (stage, mnt) = (work.path().join("stage"), work.path().join("mnt"));
         let handler = Arc::new(
             FanotifyHandler::new(stage.to_str().unwrap(), mnt.to_str().unwrap(), mgr, 1).unwrap(),
