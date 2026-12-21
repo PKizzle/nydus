@@ -699,7 +699,10 @@ fn pinning_an_image_keeps_its_target_and_labels_and_containerd_alive() {
         );
         assert_eq!(image.labels["nydus.test/role"], "fixture");
         assert!(client.images_pin("nydus.test/absent:1").await.is_err());
-        client.images_list().await.expect("containerd still running");
+        client
+            .images_list()
+            .await
+            .expect("containerd still running");
     });
     containerd.stop();
 }
