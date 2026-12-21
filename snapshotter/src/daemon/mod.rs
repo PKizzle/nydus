@@ -632,6 +632,15 @@ const AUTH_HEAL_DEBOUNCE: Duration = Duration::from_millis(500);
 
 impl DaemonSupervisor {
     pub fn new(config: SnapshotterConfig) -> Self {
+        // `validate` refuses an invalid value; an unvalidated one falls back to the default.
+        let startup_timeout =
+            config
+                .snapshotter
+                .daemon
+                .startup_timeout()
+                .unwrap_or(Duration::from_secs(
+                    crate::config::DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS,
+                ));
         Self {
             config,
             build_info: BuildTimeInfo {
@@ -647,7 +656,7 @@ impl DaemonSupervisor {
             },
             instances: RwLock::new(HashMap::new()),
             start_locks: Mutex::new(HashMap::new()),
-            startup_timeout: Duration::from_secs(30),
+            startup_timeout,
             parked_slugs: StdMutex::new(HashSet::new()),
             last_mount_health: StdMutex::new(None),
             probes_in_flight: Arc::new(StdMutex::new(HashMap::new())),
@@ -2890,11 +2899,7 @@ impl DaemonSupervisor {
         let mut restored = 0;
         for (slug, fds) in &stored {
             // Every takeover runs before READY, like the rebuilds after it.
-            if let Err(e) =
-                crate::fdstore::notify_extend_timeout(takeover_budget(self.startup_timeout))
-            {
-                warn!(error = %e, "sd_notify EXTEND_TIMEOUT_USEC failed");
-            }
+            crate::fdstore::extend_start_timeout(takeover_budget(self.startup_timeout));
             let Some(record) = by_slug.get(slug.as_str()) else {
                 if reclaim.contains(&slug.as_str()) {
                     warn!(
@@ -3011,10 +3016,10 @@ impl DaemonSupervisor {
             }
             // Every record runs before READY; without this, enough of them
             // outlast systemd's start timeout and the unit restarts forever.
-            if let Err(e) = crate::fdstore::notify_extend_timeout(rebuild_budget(&record.bootstrap))
-            {
-                warn!(error = %e, "sd_notify EXTEND_TIMEOUT_USEC failed");
-            }
+            crate::fdstore::extend_start_timeout(rebuild_budget(
+                &record.bootstrap,
+                self.startup_timeout,
+            ));
             // Auto-accel sidecars are served from the node-local content
             // store, not a registry: their bootstrap lives in
             // `auto-accel/<id>/stage/` with the localfs backend dir beside it.
@@ -3106,6 +3111,9 @@ impl DaemonSupervisor {
             let mountpoint = entry.path().join("mnt");
             let mut popped = 0usize;
             while let Some((mount_source, fstype)) = mount_at(&mountpoint) {
+                // Each layer runs before READY. Its detach is `MNT_DETACH`, which does not wait
+                // for the mount's users; reading the mount table has no timeout of its own.
+                crate::fdstore::extend_start_timeout(self.startup_timeout);
                 let overlay_refs = overlay_refs_of(&mountpoint);
                 if !orphan_mount_is_sweepable(&mount_source, &fstype, overlay_refs) {
                     if fstype == "erofs" && overlay_refs > 0 {
@@ -3981,17 +3989,22 @@ fn view_timeout(size: u64) -> Duration {
 }
 
 /// Start time `rebuild_from_records` asks systemd for before rebuilding the record of
-/// `bootstrap`: the node-view build's own timeout (the one step that scales with the image)
-/// plus a minute for hashing, the mount and the fanotify setup.
-fn rebuild_budget(bootstrap: &Path) -> Duration {
+/// `bootstrap`: the sum of the bounded waits of one start, which are the node-view build
+/// ([`view_timeout`] of the bootstrap's size), a fanotify start reopening its cache files
+/// (`OPEN_WITHOUT_EVENTS_TIMEOUT`) and the wait for the daemon to run (`startup_timeout`).
+/// Hashing, staging and mount syscalls have no timeout of their own; they block only on the
+/// local disk.
+fn rebuild_budget(bootstrap: &Path, startup_timeout: Duration) -> Duration {
     let size = fs::metadata(bootstrap).map_or(0, |m| m.len());
-    view_timeout(size) + Duration::from_secs(60)
+    view_timeout(size) + takeover_budget(startup_timeout)
 }
 
 /// Start time `restore_from_store` asks systemd for before taking over one preserved fd: the
-/// wait for the adopted daemon to run plus a minute for the rest of the takeover.
+/// bounded waits of a takeover, which are a fanotify takeover reopening its cache files
+/// (`OPEN_WITHOUT_EVENTS_TIMEOUT`) and the wait for the adopted daemon to run
+/// (`startup_timeout`).
 fn takeover_budget(startup_timeout: Duration) -> Duration {
-    startup_timeout + Duration::from_secs(60)
+    nydus_utils::fanotify::OPEN_WITHOUT_EVENTS_TIMEOUT + startup_timeout
 }
 
 /// A node view checked in this process, in a file of the stage dir only this process wrote.
@@ -5700,30 +5713,40 @@ mod tests {
     pub(super) static TAKEOVER_GAP_HOOK: StdMutex<Option<Box<dyn FnOnce() + Send>>> =
         StdMutex::new(None);
 
-    #[test]
-    fn rebuild_budget_covers_the_view_build_of_the_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let bootstrap = dir.path().join("bootstrap");
-        fs::File::create(&bootstrap)
-            .unwrap()
-            .set_len(200 << 20)
-            .unwrap();
-        let budget = rebuild_budget(&bootstrap);
-        assert!(budget > view_timeout(200 << 20), "{budget:?}");
-        assert_eq!(budget, Duration::from_secs(30 + 200 + 60));
-        // A record whose bootstrap is gone still gets the fixed part; its start fails fast.
-        assert_eq!(
-            rebuild_budget(&dir.path().join("missing")),
-            Duration::from_secs(90)
-        );
+    fn supervisor_with_startup_timeout(secs: Option<u64>) -> DaemonSupervisor {
+        let mut config = SnapshotterConfig::default();
+        config.snapshotter.daemon.startup_timeout_secs = secs;
+        DaemonSupervisor::new(config)
     }
 
+    /// The daemon wait follows the configuration, and so does every budget derived from it.
     #[test]
-    fn takeover_budget_covers_the_wait_for_the_adopted_daemon() {
-        let startup_timeout = DaemonSupervisor::new(SnapshotterConfig::default()).startup_timeout;
-        let budget = takeover_budget(startup_timeout);
-        assert!(budget > startup_timeout, "{budget:?}");
-        assert_eq!(budget, startup_timeout + Duration::from_secs(60));
+    fn startup_budgets_follow_the_configured_startup_timeout() {
+        let reopen = nydus_utils::fanotify::OPEN_WITHOUT_EVENTS_TIMEOUT;
+        let dir = tempfile::tempdir().unwrap();
+        let bootstrap = dir.path().join("bootstrap");
+        let size = 200 << 20;
+        fs::File::create(&bootstrap).unwrap().set_len(size).unwrap();
+        for secs in [None, Some(7), Some(600)] {
+            let supervisor = supervisor_with_startup_timeout(secs);
+            let configured = Duration::from_secs(
+                secs.unwrap_or(crate::config::DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS),
+            );
+            assert_eq!(supervisor.startup_timeout, configured);
+            assert_eq!(
+                takeover_budget(supervisor.startup_timeout),
+                reopen + configured
+            );
+            assert_eq!(
+                rebuild_budget(&bootstrap, supervisor.startup_timeout),
+                view_timeout(size) + reopen + configured
+            );
+            // A record whose bootstrap is gone has no view to build; its start fails fast.
+            assert_eq!(
+                rebuild_budget(&dir.path().join("missing"), supervisor.startup_timeout),
+                view_timeout(0) + reopen + configured
+            );
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 /// How long [`open_without_events`] waits for its own opens to arrive as events.
-const OPEN_WITHOUT_EVENTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const OPEN_WITHOUT_EVENTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Open the inodes behind `fds` again, read-write or read-only, through `FAN_OPEN_PERM` events
 /// of one private fanotify group, returning one descriptor per input, in order. The kernel opens

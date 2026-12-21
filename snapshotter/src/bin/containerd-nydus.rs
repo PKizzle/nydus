@@ -139,16 +139,6 @@ fn run_healthcheck(socket: &std::path::Path, ready: bool, timeout_secs: u64) -> 
     }
 }
 
-/// Ask systemd for [`STARTUP_STEP_BUDGET`](nydus_snapshotter::fdstore::STARTUP_STEP_BUDGET)
-/// more start time before a startup step that runs before READY.
-fn extend_start_timeout() {
-    if let Err(e) = nydus_snapshotter::fdstore::notify_extend_timeout(
-        nydus_snapshotter::fdstore::STARTUP_STEP_BUDGET,
-    ) {
-        warn!(error = %e, "sd_notify EXTEND_TIMEOUT_USEC failed");
-    }
-}
-
 fn main() -> Result<()> {
     // Raised before the compio runtime exists: every runtime, daemon and cached blob holds
     // fds, and the inherited soft limit (1024 under systemd) is far below what a node with
@@ -345,7 +335,6 @@ async fn run(nofile: std::io::Result<(u64, u64)>) -> Result<()> {
     // Finally, detach mount stacks left by daemons that no longer have a
     // record or preserved fd: dead FUSE mounts, and EROFS mounts no container
     // uses. Runs before the gRPC server starts, so no Prepare can race it.
-    extend_start_timeout();
     let swept = supervisor.sweep_orphaned_mounts().await;
     if swept > 0 {
         info!(swept, "swept orphaned mounts under the daemons root");
@@ -357,7 +346,6 @@ async fn run(nofile: std::io::Result<(u64, u64)>) -> Result<()> {
     // lived inside the server task, runtime drop could cancel that task with
     // the journal's last batch still buffered, costing us the in-flight
     // snapshot metadata on the next start.
-    extend_start_timeout();
     let store = nydus_snapshotter::grpc::open_store_for_config(&config)?;
     let shutdown_store = store.clone();
 

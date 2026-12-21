@@ -116,9 +116,13 @@ pub fn notify_extend_timeout(budget: std::time::Duration) -> Result<bool> {
     Ok(true)
 }
 
-/// Start time asked for before a startup step that is not counted per record: the orphaned
-/// mount sweep and opening the snapshot store (a legacy store migration included).
-pub const STARTUP_STEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
+/// [`notify_extend_timeout`] before a unit of startup work, logging a failure: the unit runs
+/// either way, and systemd then holds it to the time left of the previous extension.
+pub fn extend_start_timeout(budget: std::time::Duration) {
+    if let Err(e) = notify_extend_timeout(budget) {
+        warn!(error = %e, "sd_notify EXTEND_TIMEOUT_USEC failed");
+    }
+}
 
 fn extend_timeout_payload(budget: std::time::Duration) -> String {
     format!("EXTEND_TIMEOUT_USEC={}\n", budget.as_micros())
