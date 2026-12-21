@@ -258,7 +258,7 @@ Every pre-content event a fanotify daemon answers is counted, on both `/metrics`
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `nydus_snapshotter_fanotify_responses_total{slug,verdict,errno}` | counter | events answered by the daemon of `daemons/<slug>`: `verdict="allow"`; `verdict="deny"` with the errno it denied with (`EIO`, `ENOSPC`, `EDQUOT`), for an event the daemon could not fill or that failed validation; `verdict="deny_failed"` (`EIO`) for every event of a failed handler waiting to be replaced |
+| `nydus_snapshotter_fanotify_responses_total{slug,verdict,errno}` | counter | events answered by the daemon of `daemons/<slug>`: `verdict="allow"`; `verdict="deny"` with the errno it denied with (`EIO`, `ENOSPC`, `EDQUOT`), for an event the daemon could not fill or that failed validation; `verdict="deny_failed"` (`EIO`) for every event of a failed handler waiting to be replaced, or of the group of a failed takeover kept open under its mount |
 
 A series appears with its first count. A daemon that replaces another on the same mount (a heal,
 an in-process takeover, a restart of the image) counts on from where the last one stopped, and a
