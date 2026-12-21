@@ -21,7 +21,25 @@ env:
   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
 
 jobs:
+  # A tag's image (and its chart, dispatched below) is published only once CI passed on the
+  # tagged commit, also when this workflow is dispatched by hand. Branch runs skip the wait.
+  ci-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@v4
+        if: startsWith(github.ref, 'refs/tags/')
+      - name: Wait for CI on the tagged commit
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: misc/release/ci-gate.sh "$GITHUB_SHA"
+
   build:
+    needs: ci-gate
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -92,6 +110,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Decide whether this release is the latest
+        id: latest
+        # A prerelease or a patch to an older line must not move `latest` or the major tag.
+        # Assigned first so a failing script fails the step: an empty value means latest.
+        run: |
+          latest=$(misc/release/is-latest.sh "$GITHUB_REF_NAME")
+          echo "make_latest=$latest" >> "$GITHUB_OUTPUT"
+
       - name: Extract metadata (tags, labels)
         id: meta
         uses: docker/metadata-action@v5
@@ -99,11 +125,12 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ steps.image_name.outputs.lowercase }}
           # Suffix tags with architecture for per-arch pulls; the manifest job joins them.
           flavor: |
+            latest=${{ steps.latest.outputs.make_latest }}
             suffix=-${{ matrix.arch }}
           tags: |
             type=semver,pattern=v{{version}}
             type=semver,pattern=v{{major}}.{{minor}}
-            type=semver,pattern=v{{major}}
+            type=semver,pattern=v{{major}},enable=${{ steps.latest.outputs.make_latest }}
 
       - name: Build and push Docker image
         id: build
@@ -118,7 +145,9 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
           platforms: ${{ matrix.platform }}
-          provenance: false
+          # Attached to each arch's index; the manifest job's imagetools create keeps them.
+          provenance: mode=max
+          sbom: true
 
       - name: Export digest
         run: |
@@ -143,6 +172,17 @@ jobs:
       packages: write
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Decide whether this release is the latest
+        id: latest
+        # A prerelease or a patch to an older line must not move `latest` or the major tag.
+        # Assigned first so a failing script fails the step: an empty value means latest.
+        run: |
+          latest=$(misc/release/is-latest.sh "$GITHUB_REF_NAME")
+          echo "make_latest=$latest" >> "$GITHUB_OUTPUT"
+
       - name: Convert repository name to lowercase
         id: image_name
         uses: ASzc/change-string-case-action@v6
@@ -171,10 +211,12 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ steps.image_name.outputs.lowercase }}
+          flavor: |
+            latest=${{ steps.latest.outputs.make_latest }}
           tags: |
             type=semver,pattern=v{{version}}
             type=semver,pattern=v{{major}}.{{minor}}
-            type=semver,pattern=v{{major}}
+            type=semver,pattern=v{{major}},enable=${{ steps.latest.outputs.make_latest }}
 
       - name: Create and push manifest
         working-directory: /tmp/digests
