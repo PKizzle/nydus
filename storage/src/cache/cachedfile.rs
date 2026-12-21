@@ -496,15 +496,35 @@ impl BootstrapDigests {
                 .is_none_or(Option::is_none)
     }
 
-    /// Whether the `not_ready` chunks that are not ready are all unreferenced, telling with
-    /// `is_ready` whether a chunk is. `not_ready` must be counted first: a fill racing with
-    /// this only marks referenced chunks ready, which cannot make the answer wrong; a chunk
-    /// revoked meanwhile can, so callers hold revocations off.
-    fn only_unreferenced_unready(&self, not_ready: u32, is_ready: impl Fn(u32) -> bool) -> bool {
+    /// Whether the `not_ready` chunks of a blob of `chunk_count` chunks that are not ready are
+    /// all unreferenced, telling with `is_ready` whether a chunk is ready. `not_ready` must be
+    /// counted first: a fill racing with this only marks referenced chunks ready, which cannot
+    /// make the answer wrong; a chunk revoked meanwhile can, so callers hold revocations off.
+    ///
+    /// Every doubt answers "no", which keeps a mark armed: a table for another chunk count, or
+    /// a chunk whose readiness `is_ready` cannot tell (`None`). Counting such a chunk as not
+    /// ready would raise the count of unready unreferenced chunks, the unsafe direction.
+    fn only_unreferenced_unready(
+        &self,
+        chunk_count: usize,
+        not_ready: u32,
+        is_ready: impl Fn(u32) -> Option<bool>,
+    ) -> bool {
         let table = self.table.read().unwrap();
-        !table.extents.is_empty()
-            && not_ready as usize <= table.unreferenced.len()
-            && table.unreferenced.iter().filter(|&&i| !is_ready(i)).count() == not_ready as usize
+        // `add_chunk_digests` refuses a table of another length, so a mismatch is a bug.
+        debug_assert!(table.extents.is_empty() || table.extents.len() == chunk_count);
+        if table.extents.len() != chunk_count || not_ready as usize > table.unreferenced.len() {
+            return false;
+        }
+        let mut unready = 0;
+        for &index in &table.unreferenced {
+            match is_ready(index) {
+                Some(true) => {}
+                Some(false) => unready += 1,
+                None => return false,
+            }
+        }
+        unready == not_ready as usize
     }
 
     /// Add `entries`, refusing all of them if one contradicts the digest or extent recorded for
@@ -1540,9 +1560,11 @@ impl BlobObject for FileCacheEntry {
             return true;
         }
         match (&self.bootstrap_digests, map.not_ready_count()) {
-            (Some(table), Some(not_ready)) => table.only_unreferenced_unready(not_ready, |i| {
-                matches!(map.is_range_ready(i, 1), Ok(true))
-            }),
+            (Some(table), Some(not_ready)) => table.only_unreferenced_unready(
+                self.blob_info.chunk_count() as usize,
+                not_ready,
+                |i| map.is_range_ready(i, 1).ok(),
+            ),
             _ => false,
         }
     }
@@ -3151,6 +3173,43 @@ mod tests {
         assert_eq!(alone(&overlap), vec![false, false, true]);
         let backwards = chunks(&[(0x2000, 0x1000), (0, 0x1000)]);
         assert_eq!(alone(&backwards), vec![false, false]);
+    }
+
+    /// A blob is complete only when its unready chunks are exactly its unready unreferenced
+    /// ones, and a chunk whose readiness cannot be read keeps it incomplete.
+    #[test]
+    fn only_unreferenced_unready_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("blob.digests")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let e = |block: u64| {
+            Some(ChunkDigestEntry {
+                digest: RafsDigest { data: [7; 32] },
+                uncompressed_offset: block * 0x1000,
+                uncompressed_size: 0x1000,
+            })
+        };
+        let (digests, _) = BootstrapDigests::open(path, 4).unwrap();
+        // Chunks 1 and 3 are unreferenced.
+        digests
+            .merge("b", &[e(0), None, e(2), None], &|_| false)
+            .unwrap();
+        let ready = |unready: &'static [u32]| move |i: u32| Some(!unready.contains(&i));
+        assert!(digests.only_unreferenced_unready(4, 2, ready(&[1, 3])));
+        assert!(digests.only_unreferenced_unready(4, 0, ready(&[])));
+        assert!(!digests.only_unreferenced_unready(4, 3, ready(&[0, 1, 3])));
+        // Chunk 0 (referenced) and chunk 1 are not ready, chunk 3 is but cannot be read: counting
+        // it as not ready would match the two unready chunks and call the blob complete.
+        let unreadable = |i: u32| match i {
+            1 => Some(false),
+            3 => None,
+            _ => Some(true),
+        };
+        assert!(!digests.only_unreferenced_unready(4, 2, unreadable));
     }
 
     /// Digests recorded once bind every later bootstrap, across reopening the cache too.
