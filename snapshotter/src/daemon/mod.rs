@@ -5202,11 +5202,12 @@ fn source_unfit(
             "bootstrap has no EROFS device table".to_string(),
         )));
     }
-    // FUSE never runs this check, so a panic in it leaves FUSE to serve the image.
+    // A panic here is an error too: FUSE walks the same chunk tables in-process.
     match crate::source::contain_parse(|| Ok(sb.check_v6_block_addrs(bootstrap)), || ()) {
-        Err(()) => Ok(Some(Unfit::Final(
-            "the chunk layout check panicked".to_string(),
-        ))),
+        Err(()) => Err(anyhow::anyhow!(
+            "the chunk layout check of {} panicked",
+            bootstrap.display()
+        )),
         Ok(Ok(())) => Ok(None),
         Ok(Err(e @ RafsError::InvalidMetadata(_))) => Ok(Some(Unfit::Layout(format!(
             "chunk layout a kernel mount would misread: {e}"
@@ -6402,9 +6403,9 @@ mod tests {
         );
     }
 
-    /// A panic parsing an untrusted bootstrap fails that image instead of aborting the process:
-    /// loading it is an error, as FUSE would load it the same way, and a panic in the layout
-    /// check, which FUSE never runs, leaves the image to FUSE.
+    /// A panic parsing an untrusted bootstrap fails that image instead of aborting the process,
+    /// in loading it and in the chunk layout check alike: FUSE would walk the same tables
+    /// in-process, outside any containment, so neither may send the image to FUSE.
     #[test]
     fn a_bootstrap_parser_panic_fails_the_image_not_the_process() {
         let v6 = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -6416,10 +6417,12 @@ mod tests {
             "a load panic is an error"
         );
         crate::source::tests::panic_at_parse(2);
-        let checked = source_unfit(FsDriverType::Fanotify, &v6, 4096).unwrap();
+        let checked = source_unfit(FsDriverType::Fanotify, &v6, 4096);
         assert!(
-            matches!(&checked, Some(Unfit::Final(r)) if r.contains("panicked")),
-            "{checked:?}"
+            checked
+                .as_ref()
+                .is_err_and(|e| format!("{e:#}").contains("layout check")),
+            "a layout check panic is an error, not a reason to take FUSE: {checked:?}"
         );
         // Nothing is left behind: the next check of the same image is unaffected.
         assert_eq!(
