@@ -792,7 +792,8 @@ impl FanotifyHandler {
         for backing in &handler.blob_backings {
             backing.armed.store(true, Ordering::Release);
         }
-        handler.enter_live_mount();
+        // Not entered in the mount registry here: its lock may be held, and events queued on
+        // the group wait for workers. The caller enters it once they run (`enter_live_mount`).
 
         Ok(handler)
     }
@@ -1190,7 +1191,7 @@ impl FanotifyHandler {
     /// handler that serves a mount it did not make (a takeover, or a heal over a live mount).
     /// A failure leaves the mount unregistered, which only keeps others from punching less
     /// often than they could: an entry that cannot be made is logged.
-    fn enter_live_mount(&self) {
+    pub(crate) fn enter_live_mount(&self) {
         let id = match mount_unique_id(&self.mountpoint) {
             Ok(id) => id,
             Err(e) => {
@@ -1539,8 +1540,9 @@ impl FanotifyHandler {
         }
         // Every mount of a cache file is entered in its mount registry before it opens the file,
         // under the registry lock a revocation holds through its punch. So a revocation either
-        // finishes first, and the blob is found incomplete or unverified below and marked, or
-        // sees this mount and punches nothing.
+        // finishes first, and the blob is found incomplete or unverified below (from the shared
+        // bitmap, so also when another process revoked) and marked, or sees this mount and
+        // punches nothing.
         let mut caches: Vec<&Path> = self
             .blob_backings
             .iter()
@@ -2270,7 +2272,9 @@ fn marked_mount_record(cache_path: &Path) -> PathBuf {
 /// a handler revokes only while no other mount is live ([`other_live_mounts`]). This assumes
 /// every mount of the file is made by this code in one mount namespace: a mount made by a
 /// release without the registry, or one in another namespace once its handler is gone, is not
-/// seen.
+/// seen. Both ways it can err keep chunks rather than punch them: a daemon that died without a
+/// successor leaves its mount, and so its entry, live until the mount goes, and no other
+/// handler revokes meanwhile.
 fn mount_entry_path(cache_path: &Path, name: &str) -> PathBuf {
     let mut path = cache_path.as_os_str().to_owned();
     path.push(".mount-");
@@ -2369,13 +2373,15 @@ fn mount_entry_is_live(path: &Path, name: &str) -> Result<bool> {
         Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(true),
         Err(e) => return Err(e),
     }
-    // Held by nobody: a pending entry's mount never got its id, so it has none left to serve.
-    let Ok(id) = name.parse::<u64>() else {
-        return Ok(false);
-    };
+    // Held by nobody: live while its mount is still at its mountpoint. A pending entry has no
+    // id to tell its mount from a later one there (its daemon died, or the rename after the
+    // mount failed), so any mount there keeps it.
     let mountpoint = std::fs::read(path)?;
     let mountpoint = Path::new(std::ffi::OsStr::from_bytes(&mountpoint));
-    Ok(mount_unique_id(mountpoint).is_ok_and(|live| live == id))
+    Ok(match name.parse::<u64>() {
+        Ok(id) => mount_unique_id(mountpoint).is_ok_and(|live| live == id),
+        Err(_) => is_mounted_at(mountpoint),
+    })
 }
 
 /// The kernel's unique id (`STATX_MNT_ID_UNIQUE`) of the mount at `mountpoint`, which no later
@@ -3488,6 +3494,47 @@ mod tests {
         drop(first);
     }
 
+    /// A takeover builds its handler without waiting for the mount registry, which another
+    /// handler's revocation may hold: the inherited queue needs workers, not the registry.
+    #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
+    fn a_takeover_is_not_held_up_by_a_locked_mount_registry() {
+        use super::*;
+
+        let (work, mgr) = fanotify_fixture("takeover-locked");
+        let (stage, mnt) = (work.path().join("stage"), work.path().join("mnt"));
+        let (stage_s, mnt_s) = (
+            stage.to_str().unwrap().to_string(),
+            mnt.to_str().unwrap().to_string(),
+        );
+        let first = Arc::new(FanotifyHandler::new(&stage_s, &mnt_s, mgr.clone(), 1).unwrap());
+        spawn_worker(&first);
+        first.arm().unwrap();
+        first.mount().unwrap();
+        let group = first.get_file().unwrap();
+        first.stop_workers();
+        let registry = lock_mount_registry(&first.blob_backings[0].cache_path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let successor = std::thread::spawn(move || {
+            let handler = FanotifyHandler::from_restored_fd(&stage_s, &mnt_s, mgr, 1, group);
+            let _ = tx.send(handler.is_ok());
+            handler
+        });
+        let built = rx.recv_timeout(std::time::Duration::from_secs(10));
+        drop(registry);
+        assert_eq!(
+            built,
+            Ok(true),
+            "the takeover waited for the mount registry"
+        );
+        let successor = Arc::new(successor.join().unwrap().unwrap());
+        spawn_worker(&successor);
+        successor.enter_live_mount();
+        successor.stop();
+        umount(&mnt);
+        drop(first);
+    }
+
     /// A failed handler seals nothing: whatever failed may have left its caches half-updated,
     /// so they stay unsealed and are rechecked after a reboot.
     #[test]
@@ -4353,6 +4400,20 @@ mod tests {
             }
         });
         fds
+    }
+
+    /// An unheld pending registry entry (its daemon died, or the rename after its mount
+    /// failed) counts as live while its mountpoint is mounted, since it may name that mount.
+    #[test]
+    fn an_unheld_pending_entry_is_live_while_its_mountpoint_is_mounted() {
+        use super::{mount_entry_is_live, mount_entry_path};
+        let dir = tempfile::tempdir().unwrap();
+        let entry = mount_entry_path(&dir.path().join("b.blob.data"), "pending-1-0");
+        // `/proc` is mounted on every host this code runs on; the temp dir is not a mountpoint.
+        std::fs::write(&entry, "/proc").unwrap();
+        assert!(mount_entry_is_live(&entry, "pending-1-0").unwrap());
+        std::fs::write(&entry, dir.path().as_os_str().as_encoded_bytes()).unwrap();
+        assert!(!mount_entry_is_live(&entry, "pending-1-0").unwrap());
     }
 
     #[test]
