@@ -495,11 +495,15 @@ mod tests {
     }
 
     /// A zran bootstrap reads the gzip layer and its separate index blob; both
-    /// must be listed. Needs a nydus-image binary (NYDUS_IMAGE), so it is a
-    /// no-op without one.
+    /// must be listed. Needs a nydus-image binary (NYDUS_IMAGE): a no-op
+    /// without one, except under CI, where it fails.
     #[test]
     fn zran_bootstrap_binds_to_layer_and_index_blob() {
         let Ok(nydus_image) = std::env::var("NYDUS_IMAGE") else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI is set but NYDUS_IMAGE is not: this test would pass without running"
+            );
             eprintln!("skip: set NYDUS_IMAGE");
             return;
         };

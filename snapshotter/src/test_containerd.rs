@@ -98,8 +98,16 @@ fn create(images: &Images, request: CreateImageRequest) -> Result<CreateImageRes
 
 /// containerd's field-mask semantics: `target` and `labels` replace the field,
 /// `labels.<key>` sets (or, absent from the request, removes) that one label.
+/// A request image without a target is refused: containerd converts the whole
+/// request image before applying the mask and crashes on a missing target.
 fn update(images: &Images, request: UpdateImageRequest) -> Result<UpdateImageResponse, Status> {
     let new = request.image.unwrap_or_default();
+    if new.target.is_none() {
+        return Err(Status::internal(format!(
+            "update of {} without a target would crash containerd",
+            new.name
+        )));
+    }
     let mut images = images.lock().unwrap();
     let Some(image) = images.iter_mut().find(|i| i.name == new.name) else {
         return Err(Status::not_found(new.name));
