@@ -115,8 +115,7 @@ address = "/run/containerd-nydus/containerd-nydus-api.sock"
 
 [backends.registry]
 # Registry credentials come from the runtime auth store (PUT /api/v1/auth,
-# nydus-credential-bridge) or this env var; see docs/credentials.md.
-auth_env = "IMAGE_PULL_AUTH"
+# nydus-credential-bridge); see docs/credentials.md.
 skip_verify = false
 # For a private-CA registry, trust extra PEM roots instead of skip_verify.
 # Reaches the blob backend AND referrer detection.

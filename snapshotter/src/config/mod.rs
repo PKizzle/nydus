@@ -1532,7 +1532,39 @@ impl BackendsConfig {
     }
 }
 
+/// The dotted TOML path of `path`. `Display` writes a `?` segment for every `Option` and newtype
+/// on the way, which is no key an operator could write.
+fn key_path(path: &serde_ignored::Path) -> String {
+    use serde_ignored::Path;
+    match path {
+        Path::Root => String::new(),
+        Path::Seq { parent, index } => join_key(key_path(parent), &index.to_string()),
+        Path::Map { parent, key } => join_key(key_path(parent), key),
+        Path::Some { parent }
+        | Path::NewtypeStruct { parent }
+        | Path::NewtypeVariant { parent } => key_path(parent),
+    }
+}
+
+fn join_key(parent: String, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_string()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
 impl SnapshotterConfig {
+    /// Parse the unified TOML config. Also returns the dotted path of every key the schema does
+    /// not know, so a misspelled key can be reported instead of silently taking its default.
+    pub fn from_toml(content: &str) -> Result<(Self, Vec<String>), toml::de::Error> {
+        let mut unknown = Vec::new();
+        let config = serde_ignored::deserialize(toml::Deserializer::parse(content)?, |path| {
+            unknown.push(key_path(&path))
+        })?;
+        Ok((config, unknown))
+    }
+
     /// Validate the parsed configuration after [`Self::resolve_profile`].
     /// Checks the `[backends.*]` selection and resource controls; extend as
     /// new cross-section invariants appear.
@@ -1857,12 +1889,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn from_toml_reports_unknown_keys() {
+        let (config, unknown) = SnapshotterConfig::from_toml(
+            "[snapshotter]\nreferer_detect = true\n\n[snapshotter.cache]\nretention = true\ngc_max_byte = 1\n\n[backends.registry]\nauth_env = \"X\"\n\n[bogus]\nx = 1\n",
+        )
+        .expect("unknown keys do not fail the parse");
+        assert!(config.snapshotter.cache.retention);
+        let mut unknown = unknown;
+        unknown.sort();
+        assert_eq!(
+            unknown,
+            [
+                // `backends.registry` is an `Option`: no `?` segment in the path.
+                "backends.registry.auth_env",
+                "bogus",
+                "snapshotter.cache.gc_max_byte",
+                "snapshotter.referer_detect"
+            ]
+        );
+    }
+
     /// The example config shipped in the release tarball must always parse
-    /// and validate against the current schema.
+    /// and validate against the current schema, with no key the schema ignores.
     #[test]
     fn shipped_example_config_parses_and_validates() {
         let example = include_str!("../../../misc/configs/containerd-nydus-config.toml");
-        let config: SnapshotterConfig = toml::from_str(example).expect("example config parses");
+        let (config, unknown) =
+            SnapshotterConfig::from_toml(example).expect("example config parses");
+        assert_eq!(unknown, Vec::<String>::new());
         assert_eq!(config.snapshotter.daemon.ignored_recover_policy(), None);
         let chart = include_str!("../../../deploy/helm/nydus-snapshotter/templates/configmap.yaml");
         assert!(
@@ -2084,8 +2139,11 @@ mod tests {
 
     #[test]
     fn recover_policy_is_reported_only_when_set() {
-        let set: SnapshotterConfig =
-            toml::from_str("[snapshotter.daemon]\nrecover_policy = \"restart\"\n").unwrap();
+        // A known (deprecated) key: the deprecation warning, never the unknown-key one.
+        let (set, unknown) =
+            SnapshotterConfig::from_toml("[snapshotter.daemon]\nrecover_policy = \"restart\"\n")
+                .unwrap();
+        assert_eq!(unknown, Vec::<String>::new());
         assert_eq!(
             set.snapshotter.daemon.ignored_recover_policy(),
             Some("restart")
