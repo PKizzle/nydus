@@ -1045,13 +1045,8 @@ mod tests {
     #[test]
     #[ignore]
     fn probe_selects_the_expected_driver() {
-        let (Some(root), Some(expect)) = (
-            std::env::var_os("NYDUS_E2E_ROOT"),
-            std::env::var("NYDUS_EXPECT_DRIVER").ok(),
-        ) else {
-            eprintln!("SKIP: NYDUS_E2E_ROOT and NYDUS_EXPECT_DRIVER are not set");
-            return;
-        };
+        let root = std::env::var_os("NYDUS_E2E_ROOT").expect("NYDUS_E2E_ROOT unset");
+        let expect = std::env::var("NYDUS_EXPECT_DRIVER").expect("NYDUS_EXPECT_DRIVER unset");
         let mut drivers = crate::config::SnapshotterSection::default().fs_drivers;
         drivers.retain(|d| d.driver_type != FsDriverType::Blockdev);
         let (results, selected) = probe_and_promote_driver(
