@@ -1278,7 +1278,8 @@ impl FanotifyHandler {
                 break;
             };
             match nydus_utils::panic_policy::contain(|| obj.fetch_range_uncompressed(offset, len)) {
-                Ok(Ok(())) => {
+                // Filled or found ready: both count as warmed bytes.
+                Ok(Ok(_)) => {
                     bytes += len;
                     self.disarm_if_complete(backing);
                 }
