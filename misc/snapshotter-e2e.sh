@@ -146,24 +146,33 @@ if [ -n "${AUTO_ACCEL_FIXTURE:-}" ]; then
     timeout 300 $NERDCTL exec "$second" sh -c "$CHECKSUMS" > "$WORK_DIR/accel.sha256"
     diff "$WORK_DIR/overlay.sha256" "$WORK_DIR/accel.sha256"
     $NERDCTL rm -f "$first" "$second"
-    # The sidecar outlives its containers.
-    $CTR content ls | grep -Eq "$sidecar"
+    # The sidecar outlives its containers. Output is captured before grep
+    # reads it: a `grep -q` that exits early would SIGPIPE ctr under pipefail.
+    grep -Eq "$sidecar" <<<"$($CTR content ls)"
     # The reconciler's sidecar sweep pins a sidecar Image record that lacks
     # CRI's pin label through containerd's Images.Update (the config sets
     # short recon periods). New records are written pinned, so the label is
     # dropped first, as on a record an older release wrote. An update
     # containerd cannot decode can crash it, so containerd must still be the
     # same process and answer after the pin and one more pass.
-    record=$($CTR images ls -q | grep '^nydus.auto-accel.local/sidecar:' | head -1)
+    record=$(grep -m1 '^nydus.auto-accel.local/sidecar:' <<<"$($CTR images ls -q)")
     test -n "$record"
-    $CTR images label "$record" io.cri-containerd.pinned=
-    ! $CTR images ls | grep -F "$record" | grep -q 'io.cri-containerd.pinned='
+    # containerd's PID and start time (stat field 22), taken before the label
+    # changes, so neither a crash in between nor a reused PID goes unseen.
     containerd_pid=$(pidof containerd)
     test -n "$containerd_pid"
+    containerd_start=$(awk '{ print $22 }' "/proc/$containerd_pid/stat")
+    $CTR images label "$record" io.cri-containerd.pinned=
+    listed=$(grep -F "$record" <<<"$($CTR images ls)")
+    if [[ $listed == *io.cri-containerd.pinned=* ]]; then
+        echo "the pin label was not stripped from $record" >&2
+        exit 1
+    fi
     pin_check() {
         timeout 120 sh -c "until $CTR images ls | grep -F '$record' | grep -q 'io.cri-containerd.pinned=pinned'; do sleep 2; done" &&
             sleep "${RECON_PASS_SECONDS:-15}" &&
             test "$(pidof containerd)" = "$containerd_pid" &&
+            test "$(awk '{ print $22 }' "/proc/$containerd_pid/stat")" = "$containerd_start" &&
             timeout 10 $CTR version
     }
     if ! pin_check; then
