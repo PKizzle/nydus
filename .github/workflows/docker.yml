@@ -21,7 +21,25 @@ env:
   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
 
 jobs:
+  # A tag's image (and its chart, dispatched below) is published only once CI passed on the
+  # tagged commit, also when this workflow is dispatched by hand. Branch runs skip the wait.
+  ci-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@v4
+        if: startsWith(github.ref, 'refs/tags/')
+      - name: Wait for CI on the tagged commit
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: misc/release/ci-gate.sh "$GITHUB_SHA"
+
   build:
+    needs: ci-gate
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -95,7 +113,10 @@ jobs:
       - name: Decide whether this release is the latest
         id: latest
         # A prerelease or a patch to an older line must not move `latest` or the major tag.
-        run: echo "make_latest=$(misc/release/is-latest.sh "$GITHUB_REF_NAME")" >> "$GITHUB_OUTPUT"
+        # Assigned first so a failing script fails the step: an empty value means latest.
+        run: |
+          latest=$(misc/release/is-latest.sh "$GITHUB_REF_NAME")
+          echo "make_latest=$latest" >> "$GITHUB_OUTPUT"
 
       - name: Extract metadata (tags, labels)
         id: meta
@@ -157,7 +178,10 @@ jobs:
       - name: Decide whether this release is the latest
         id: latest
         # A prerelease or a patch to an older line must not move `latest` or the major tag.
-        run: echo "make_latest=$(misc/release/is-latest.sh "$GITHUB_REF_NAME")" >> "$GITHUB_OUTPUT"
+        # Assigned first so a failing script fails the step: an empty value means latest.
+        run: |
+          latest=$(misc/release/is-latest.sh "$GITHUB_REF_NAME")
+          echo "make_latest=$latest" >> "$GITHUB_OUTPUT"
 
       - name: Convert repository name to lowercase
         id: image_name
