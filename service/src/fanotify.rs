@@ -1566,15 +1566,24 @@ impl FanotifyHandler {
             std::process::id(),
             PENDING.fetch_add(1, Ordering::Relaxed)
         );
+        // A mount that did not happen leaves no entry behind.
+        let forget_pending = |entries: Vec<File>| {
+            drop(entries);
+            for backing in &self.blob_backings {
+                let _ = std::fs::remove_file(mount_entry_path(&backing.cache_path, &pending));
+            }
+        };
         let mut entries = Vec::with_capacity(self.blob_backings.len());
         for backing in &self.blob_backings {
             // Prunes the entries of mounts that are gone, so they do not pile up.
             let _ = other_live_mounts(&backing.cache_path, u64::MAX);
-            entries.push(hold_mount_entry(
-                &backing.cache_path,
-                &pending,
-                &self.mountpoint,
-            )?);
+            match hold_mount_entry(&backing.cache_path, &pending, &self.mountpoint) {
+                Ok(entry) => entries.push(entry),
+                Err(e) => {
+                    forget_pending(entries);
+                    return Err(e);
+                }
+            }
         }
         let share = self.inode_share_domain.as_deref().filter(|domain| {
             let unverified = self.unverified_blobs();
@@ -1594,12 +1603,15 @@ impl FanotifyHandler {
             }
             refused.is_none()
         });
-        mount_erofs(
+        if let Err(e) = mount_erofs(
             &self.bootstrap_path,
             &self.device_blobs,
             &self.mountpoint,
             share,
-        )?;
+        ) {
+            forget_pending(entries);
+            return Err(e);
+        }
         // Record, per blob, that this mount opened it marked, so that this handler and any that
         // takes the mount over may revoke its chunks; a blob it opened unmarked has none.
         let id = mount_unique_id(&self.mountpoint);
@@ -3533,6 +3545,32 @@ mod tests {
         successor.stop();
         umount(&mnt);
         drop(first);
+    }
+
+    /// A mount that fails leaves no pending entry in the mount registry of its blobs.
+    #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
+    fn a_failed_mount_leaves_no_registry_entry() {
+        use super::*;
+
+        let (work, mgr) = fanotify_fixture("failed-mount");
+        let stage = work.path().join("stage");
+        // A regular file, so the mount fails after the entries are made.
+        let mnt = work.path().join("not-a-directory");
+        std::fs::write(&mnt, b"").unwrap();
+        let handler = Arc::new(
+            FanotifyHandler::new(stage.to_str().unwrap(), mnt.to_str().unwrap(), mgr, 1).unwrap(),
+        );
+        spawn_worker(&handler);
+        handler.arm().unwrap();
+        assert!(handler.mount().is_err());
+        let left: Vec<_> = std::fs::read_dir(&stage)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".mount-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        handler.stop();
     }
 
     /// A failed handler seals nothing: whatever failed may have left its caches half-updated,

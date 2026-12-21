@@ -42,13 +42,11 @@ impl IndexedChunkMap {
 }
 
 impl ChunkMap for IndexedChunkMap {
+    // The per-chunk checks read the bits asked about, never `is_range_all_ready`: that
+    // confirms a complete map by reading every bit.
     fn is_ready(&self, chunk: &dyn BlobChunkInfo) -> StorageResult<bool> {
-        if self.is_range_all_ready() {
-            Ok(true)
-        } else {
-            let index = self.map.validate_index(chunk.id())?;
-            Ok(self.map.is_chunk_ready(index).0)
-        }
+        let index = self.map.validate_index(chunk.id())?;
+        Ok(self.map.is_chunk_ready(index).0)
     }
 
     fn set_ready_and_clear_pending(&self, chunk: &dyn BlobChunkInfo) -> StorageResult<()> {
@@ -85,7 +83,8 @@ impl RangeMap for IndexedChunkMap {
     }
 
     fn is_none_ready(&self) -> bool {
-        self.map.ready_chunks() == 0
+        // From the bitmap: another process may have filled a chunk this process's count missed.
+        self.map.bitmap_ready_chunks() == Some(0)
     }
 
     fn not_ready_count(&self) -> Option<u32> {
@@ -121,16 +120,14 @@ impl RangeMap for IndexedChunkMap {
     }
 
     fn is_range_ready(&self, start_index: u32, count: u32) -> StorageResult<bool> {
-        if !self.is_range_all_ready() {
-            for idx in 0..count {
-                let index = self
-                    .map
-                    .validate_index(start_index.checked_add(idx).ok_or_else(|| {
-                        StorageError::InvalidArgument("chunk index overflowed".to_string())
-                    })?)?;
-                if !self.map.is_chunk_ready(index).0 {
-                    return Ok(false);
-                }
+        for idx in 0..count {
+            let index = self
+                .map
+                .validate_index(start_index.checked_add(idx).ok_or_else(|| {
+                    StorageError::InvalidArgument("chunk index overflowed".to_string())
+                })?)?;
+            if !self.map.is_chunk_ready(index).0 {
+                return Ok(false);
             }
         }
 
@@ -143,10 +140,6 @@ impl RangeMap for IndexedChunkMap {
         count: u32,
         _owner: PendingOwner,
     ) -> StorageResult<Option<Vec<u32>>> {
-        if self.is_range_all_ready() {
-            return Ok(None);
-        }
-
         let mut vec = Vec::with_capacity(count as usize);
         let count = std::cmp::min(count, u32::MAX - start_index);
         let end = start_index + count;
