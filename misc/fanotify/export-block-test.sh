@@ -31,7 +31,7 @@ step "build source rootfs"
 # behind block padding, which a 4 KiB-only layout misplaces.
 head -c 5000 /dev/urandom > "$ROOT/src/a-small.bin"
 head -c 200000 /dev/urandom > "$ROOT/src/b-large.bin"
-perl -e 'print "EXPORT_BLOCK_OK_0123456789ABCDEF" x 4096' > "$ROOT/src/hello.txt"
+yes EXPORT_BLOCK_OK_0123456789ABCDEF | tr -d '\n' | head -c $((32 * 4096)) > "$ROOT/src/hello.txt"
 echo "subdir-small-file-marker" > "$ROOT/src/sub/small.txt"
 # Enough dirents to fill several directory blocks at every block size, so name offsets reach
 # past 4096 within a block.

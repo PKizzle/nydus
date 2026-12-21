@@ -29,6 +29,9 @@
 #                (`cargo test --release --target aarch64-unknown-linux-musl -p <crate> --lib
 #                --no-run`); the service tests' fixtures are copied to the path of this checkout,
 #                which must be the one the binaries were built in
+#   HOST_TOOLS   optional host programs the FANOTIFY_TESTS scripts need beyond busybox, e.g.
+#                "strace mkfs.ext4 dd timeout"; copied with their shared libraries, so the host
+#                must have the guest's architecture
 #   BLOCK_SIZE   optional EROFS block size for the FANOTIFY_TESTS scripts that take one
 #                (default 4096); at most the guest's page size
 #   EXPECT_PAGE_SIZE  optional page size in KiB the guest kernel must use
@@ -82,6 +85,11 @@ if [ -n "${FANOTIFY_TESTS:-}" ]; then
       > "$ROOT/bin/cargo-prebuilt"
     chmod +x "$ROOT/bin/cargo-prebuilt"
   fi
+  for tool in ${HOST_TOOLS:-}; do
+    bin=$(command -v "$tool")
+    mkdir -p "$ROOT/usr/local/bin"; cp -L "$bin" "$ROOT/usr/local/bin/$tool"
+    for lib in $(ldd "$bin" | grep -oE '/[^ ]+'); do cp -L --parents "$lib" "$ROOT"; done
+  done
   echo "$FANOTIFY_TESTS" > "$ROOT/tests/list"
   echo "${BLOCK_SIZE:-4096}" > "$ROOT/tests/block_size"
 fi
@@ -130,9 +138,12 @@ for t in $(cat /tests/list 2>/dev/null); do
     runtime-test) pass="==== FANOTIFY FETCH PATH: PASS" ;;
     zran-multilayer-test) pass="==== MULTI-LAYER ZRAN: PASS ====" ;;
     borrow-test) pass="==== CACHE BORROWING: PASS ====" ;;
+    precontent-cases) pass="==== FANOTIFY PRE-CONTENT CASES: PASS ====" ;;
+    many-devices-test) pass="==== MANY DEVICES: PASS ====" ;;
+    export-block-test) pass="==== EXPORT BLOCK ($(cat /tests/block_size)): PASS" ;;
     *) pass="unknown test $t" ;;
   esac
-  ROOT=/ext/$t NYDUSD=/bin/nydusd NYDUS_IMAGE=/bin/nydus-image BLOCK_SIZE=$(cat /tests/block_size) \
+  PATH=/usr/local/bin:$PATH ROOT=/ext/$t NYDUSD=/bin/nydusd NYDUS_IMAGE=/bin/nydus-image BLOCK_SIZE=$(cat /tests/block_size) \
     MMAP_CAT=$([ -x /bin/mmap-cat ] && echo /bin/mmap-cat) \
     STORAGE_TEST_BIN=$([ -x /bin/storage-tests ] && echo /bin/storage-tests) \
     SERVICE_TEST_BIN=$([ -x /bin/service-tests ] && echo /bin/service-tests) \
