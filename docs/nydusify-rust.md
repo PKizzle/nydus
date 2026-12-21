@@ -528,6 +528,18 @@ the upperdir alone — `overlay.redirect` (a renamed directory) and `overlay.met
 still in a lower layer) — so hitting either fails the commit loudly instead of publishing a wrong
 layer. containerd's overlay snapshotter enables neither.
 
+**User namespaces.** A container in a user namespace (a `hostUsers: false` pod) writes host IDs to
+its upperdir and its idmapped volumes: its root is the first host ID of its range, not 0. Commit
+maps every owner back through the container's `uid_map`/`gid_map`, read from `/proc/<pid>/` of the
+running task, or from the runtime spec's `uidMappings`/`gidMappings` when the task has exited. The
+IDs inside POSIX ACLs are mapped as well, and a v3 file capability rooted at the namespace's root
+becomes a v2 one, as the kernel shows it inside the container. An owner the maps do not cover fails
+the commit, naming the path and the ID, instead of being published as the overflow ID 65534
+(what the container itself sees). Nothing inside the container can create such a file, so in the
+upperdir it was put there from outside, and on a `--with-path` volume it is a host file the volume
+was not idmapped for; `nobody` in the image could not be told apart from a deliberate owner. Without a user namespace the
+map is the identity and the layer is unchanged.
+
 Useful flags:
 
 - `--with-path <PATH>` (repeatable) — also commit an absolute path from *inside* the running
@@ -539,7 +551,7 @@ Useful flags:
   volume are archived rather than followed, and unreadable files are skipped with a warning. Needs
   Linux ≥ 5.6 (`openat2`).
   It needs a task in `RUNNING` state — a container whose process has exited still has a writable
-  layer worth committing, so the pid is only looked up when this flag is used. The resulting layers
+  layer worth committing, so only this flag fails without one. The resulting layers
   are merged *after* the writable layer, so a bind-mounted path shadows whatever the rootfs had at
   the same location, as it did in the container.
 - `--container` takes a containerd id, an unambiguous id prefix, or a nerdctl `--name`.

@@ -71,6 +71,8 @@ use tracing::{debug, warn};
 #[cfg(target_os = "linux")]
 use super::volume_tar::{fd_path, open_beneath, read_link};
 
+use super::idmap::IdMaps;
+
 /// How each upperdir entry is resolved below its parent: one plain name, never
 /// through a symlink or a `/proc` magic link, never above the parent.
 #[cfg(target_os = "linux")]
@@ -134,12 +136,12 @@ impl DiffStats {
 ///
 /// The tar is uncompressed and parent-first (a directory is always written
 /// before its contents), which is what `nydus-image create --type tar-rafs`
-/// expects.
-pub fn write_upper_layer_tar(upper_dir: &Path, out: &Path) -> Result<DiffStats> {
+/// expects. Owners are mapped through `ids` (see `engine::idmap`).
+pub fn write_upper_layer_tar(upper_dir: &Path, out: &Path, ids: &IdMaps) -> Result<DiffStats> {
     let file =
         File::create(out).with_context(|| format!("create upper-layer tar {}", out.display()))?;
     let mut writer = BufWriter::new(file);
-    let stats = write_upper_layer_tar_to(upper_dir, &mut writer)?;
+    let stats = write_upper_layer_tar_to(upper_dir, &mut writer, ids)?;
     writer
         .flush()
         .with_context(|| format!("finish upper-layer tar {}", out.display()))?;
@@ -148,7 +150,11 @@ pub fn write_upper_layer_tar(upper_dir: &Path, out: &Path) -> Result<DiffStats> 
 
 /// [`write_upper_layer_tar`] into any writer.
 #[cfg(target_os = "linux")]
-pub fn write_upper_layer_tar_to<W: io::Write>(upper_dir: &Path, out: W) -> Result<DiffStats> {
+pub fn write_upper_layer_tar_to<W: io::Write>(
+    upper_dir: &Path,
+    out: W,
+    ids: &IdMaps,
+) -> Result<DiffStats> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let root = fs::OpenOptions::new()
@@ -158,14 +164,18 @@ pub fn write_upper_layer_tar_to<W: io::Write>(upper_dir: &Path, out: W) -> Resul
         .with_context(|| format!("open upper directory {}", upper_dir.display()))?;
     let mut builder = Builder::new(out);
     let mut stats = DiffStats::default();
-    append_dir_contents(&mut builder, &root, Path::new(""), &mut stats)?;
+    append_dir_contents(&mut builder, &root, Path::new(""), ids, &mut stats)?;
 
     builder.finish().context("finish the upper-layer tar")?;
     Ok(stats)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn write_upper_layer_tar_to<W: io::Write>(upper_dir: &Path, _out: W) -> Result<DiffStats> {
+pub fn write_upper_layer_tar_to<W: io::Write>(
+    upper_dir: &Path,
+    _out: W,
+    _ids: &IdMaps,
+) -> Result<DiffStats> {
     bail!(
         "committing {} needs Linux: the upper directory is walked with openat2(2)",
         upper_dir.display()
@@ -182,6 +192,7 @@ fn append_dir_contents<W: io::Write>(
     builder: &mut Builder<W>,
     dir: &File,
     rel: &Path,
+    ids: &IdMaps,
     stats: &mut DiffStats,
 ) -> Result<()> {
     let mut names: Vec<PathBuf> = fs::read_dir(fd_path(dir))
@@ -229,7 +240,7 @@ fn append_dir_contents<W: io::Write>(
             continue;
         }
 
-        append_entry(builder, &entry, &md, &child_rel)?;
+        append_entry(builder, &entry, &md, &child_rel, ids)?;
 
         if md.is_dir() {
             stats.directories += 1;
@@ -237,7 +248,7 @@ fn append_dir_contents<W: io::Write>(
                 append_opaque_marker(builder, &child_rel)?;
                 stats.opaque_dirs += 1;
             }
-            append_dir_contents(builder, &entry, &child_rel, stats)?;
+            append_dir_contents(builder, &entry, &child_rel, ids, stats)?;
         } else {
             stats.files += 1;
         }
@@ -254,10 +265,14 @@ fn append_entry<W: io::Write>(
     entry: &File,
     md: &Metadata,
     rel: &Path,
+    ids: &IdMaps,
 ) -> Result<()> {
-    append_pax_xattrs(builder, &fd_path(entry), rel)?;
+    let mut xattrs = collect_xattrs(&fd_path(entry))?;
+    ids.map_xattrs(&mut xattrs, rel)?;
+    append_pax_xattrs(builder, &xattrs, rel)?;
     let mut header = Header::new_gnu();
     header.set_metadata_in_mode(md, HeaderMode::Complete);
+    ids.map_owner(&mut header, rel)?;
     let ft = md.file_type();
     let appended = if ft.is_symlink() {
         let target = read_link(entry).with_context(|| format!("read symlink {}", rel.display()))?;
@@ -320,8 +335,11 @@ pub(crate) fn append_symlink<W: io::Write>(
 /// Emit the entry's non-overlayfs xattrs as a PAX header. PAX extended headers
 /// apply to the record that follows, so this must be written immediately before
 /// the entry itself.
-fn append_pax_xattrs<W: io::Write>(builder: &mut Builder<W>, abs: &Path, rel: &Path) -> Result<()> {
-    let xattrs = collect_xattrs(abs)?;
+fn append_pax_xattrs<W: io::Write>(
+    builder: &mut Builder<W>,
+    xattrs: &BTreeMap<String, Vec<u8>>,
+    rel: &Path,
+) -> Result<()> {
     if xattrs.is_empty() {
         return Ok(());
     }
@@ -528,6 +546,59 @@ pub(crate) mod tests {
         entries.iter().map(|(p, _, _)| p.as_str()).collect()
     }
 
+    /// Maps whose single range starts at the test process's own IDs, so
+    /// every file it creates is owned by the range's first host ID.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn shifted_to(inside: u32) -> IdMaps {
+        use super::super::idmap::IdRange;
+        let at = |outside| {
+            vec![IdRange {
+                inside,
+                outside,
+                count: 1,
+            }]
+        };
+        // SAFETY: getuid/getgid take no arguments and cannot fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        IdMaps {
+            uid: at(uid),
+            gid: at(gid),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
+    fn owners_are_mapped_into_the_container_namespace() {
+        let upper = tempfile::tempdir().unwrap();
+        fs::create_dir_all(upper.path().join("etc")).unwrap();
+        fs::write(upper.path().join("etc/conf"), b"x").unwrap();
+        let out = upper.path().parent().unwrap().join("upper-shifted.tar");
+
+        write_upper_layer_tar(upper.path(), &out, &shifted_to(1234)).unwrap();
+
+        let mut archive = tar::Archive::new(File::open(&out).unwrap());
+        let owners: Vec<_> = archive
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let h = e.unwrap().header().clone();
+                (h.uid().unwrap(), h.gid().unwrap())
+            })
+            .collect();
+        assert_eq!(owners, [(1234, 1234), (1234, 1234)]);
+
+        // A map that leaves out the files' owner fails the commit.
+        let mut outside = shifted_to(0);
+        outside.uid[0].outside = outside.uid[0].outside.wrapping_add(1);
+        let err = write_upper_layer_tar(upper.path(), &out, &outside).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("outside the container's user namespace"),
+            "{err:#}"
+        );
+        fs::remove_file(&out).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
@@ -538,7 +609,7 @@ pub(crate) mod tests {
         fs::write(upper.path().join("root/a.txt"), b"first").unwrap();
         let out = upper.path().parent().unwrap().join("upper-sorted.tar");
 
-        let stats = write_upper_layer_tar(upper.path(), &out).unwrap();
+        let stats = write_upper_layer_tar(upper.path(), &out, &IdMaps::identity()).unwrap();
 
         assert_eq!(stats.directories, 2);
         assert_eq!(stats.files, 2);
@@ -562,7 +633,7 @@ pub(crate) mod tests {
         let upper = tempfile::tempdir().unwrap();
         let out = upper.path().parent().unwrap().join("upper-empty.tar");
 
-        let stats = write_upper_layer_tar(upper.path(), &out).unwrap();
+        let stats = write_upper_layer_tar(upper.path(), &out, &IdMaps::identity()).unwrap();
 
         assert!(stats.is_empty());
         assert!(read_tar(&out).is_empty());
@@ -580,7 +651,7 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink("/nowhere", upper.path().join("dangling")).unwrap();
         let out = upper.path().parent().unwrap().join("upper-symlink.tar");
 
-        write_upper_layer_tar(upper.path(), &out).unwrap();
+        write_upper_layer_tar(upper.path(), &out, &IdMaps::identity()).unwrap();
 
         let entries = read_tar(&out);
         assert_eq!(paths(&entries), vec!["dangling", "link", "target.txt"]);
@@ -637,7 +708,7 @@ pub(crate) mod tests {
 
         // The walk may fail or archive what `a` was; it must never archive
         // what the symlink points at.
-        let _ = write_upper_layer_tar_to(upper.path(), &mut sink);
+        let _ = write_upper_layer_tar_to(upper.path(), &mut sink, &IdMaps::identity());
 
         assert!(sink.swapped, "the walk never wrote a header for `a`");
         let mut archive = tar::Archive::new(sink.buf.as_slice());
@@ -692,7 +763,7 @@ pub(crate) mod tests {
             .unwrap()
             .join("upper-literal-links.tar");
 
-        write_upper_layer_tar(upper.path(), &out).unwrap();
+        write_upper_layer_tar(upper.path(), &out, &IdMaps::identity()).unwrap();
 
         let mut archive = tar::Archive::new(File::open(&out).unwrap());
         let links: Vec<Vec<u8>> = archive
@@ -720,7 +791,7 @@ pub(crate) mod tests {
         }
         let out = upper.path().parent().unwrap().join("upper-opaque.tar");
 
-        let stats = write_upper_layer_tar(upper.path(), &out).unwrap();
+        let stats = write_upper_layer_tar(upper.path(), &out, &IdMaps::identity()).unwrap();
 
         assert_eq!(stats.opaque_dirs, 1);
         let entries = read_tar(&out);
@@ -750,7 +821,7 @@ pub(crate) mod tests {
             .unwrap()
             .join("upper-xattr-whiteout.tar");
 
-        let stats = write_upper_layer_tar(upper.path(), &out).unwrap();
+        let stats = write_upper_layer_tar(upper.path(), &out, &IdMaps::identity()).unwrap();
 
         assert_eq!(stats.whiteouts, 1);
         assert_eq!(paths(&read_tar(&out)), vec![".wh.gone"]);
@@ -769,7 +840,7 @@ pub(crate) mod tests {
         fs::write(upper.path().join("etc/hosts"), b"127.0.0.1").unwrap();
         let out = upper.path().parent().unwrap().join("upper-wh-names.tar");
 
-        let stats = write_upper_layer_tar(upper.path(), &out).unwrap();
+        let stats = write_upper_layer_tar(upper.path(), &out, &IdMaps::identity()).unwrap();
 
         assert_eq!(stats.skipped_whiteout_names, 2);
         assert_eq!(paths(&read_tar(&out)), vec!["etc", "etc/hosts"]);
@@ -791,7 +862,7 @@ pub(crate) mod tests {
         xattr::set(&file, "user.overlay.impure", b"y").unwrap();
         let out = upper.path().parent().unwrap().join("upper-xattr.tar");
 
-        write_upper_layer_tar(upper.path(), &out).unwrap();
+        write_upper_layer_tar(upper.path(), &out, &IdMaps::identity()).unwrap();
 
         let mut archive = tar::Archive::new(File::open(&out).unwrap());
         let mut records = Vec::new();
@@ -831,7 +902,7 @@ pub(crate) mod tests {
         }
         let out = upper.path().parent().unwrap().join("upper-redirect.tar");
 
-        let err = write_upper_layer_tar(upper.path(), &out).unwrap_err();
+        let err = write_upper_layer_tar(upper.path(), &out, &IdMaps::identity()).unwrap_err();
 
         assert!(
             err.to_string().contains("newname") && err.to_string().contains("redirect_dir"),

@@ -51,6 +51,7 @@ use tracing::{debug, info, warn};
 use crate::cli::CommitArgs;
 use crate::engine::bootstrap_layer;
 use crate::engine::containerd_inspect::{ContainerdCli, require_directory};
+use crate::engine::idmap::IdMaps;
 use crate::engine::manifest::{
     ANNOTATION_NYDUS_BOOTSTRAP, assemble_manifest, bootstrap_descriptor, config_media_type,
     data_blob_descriptor, manifest_media_type, rebuild_image_config, validate_nydus_manifest,
@@ -241,9 +242,23 @@ pub async fn run(args: CommitArgs) -> Result<()> {
         "base bootstrap"
     );
 
-    // (4) upperdir -> OCI layer tar -> RAFS layer.
+    // (4) upperdir -> OCI layer tar -> RAFS layer. The owners on disk are host
+    // IDs; a running task's maps are the ones its files were written through,
+    // and a stopped one is judged by the maps its spec asked for.
+    let task = containerd.task_pid(&inspected.id);
+    let ids = match &task {
+        Ok(pid) => IdMaps::of_process(*pid)
+            .with_context(|| format!("read the user-namespace maps of container pid {pid}"))?,
+        Err(e) => {
+            debug!(error = %e, "no running task; taking the user-namespace maps from the spec");
+            inspected.spec_ids.clone()
+        }
+    };
+    if !ids.is_identity() {
+        info!(uid_map = ?ids.uid, gid_map = ?ids.gid, "mapping owners out of the container's user namespace");
+    }
     let upper_tar = work_dir.join("blob-upper.tar");
-    let stats = write_upper_layer_tar(&inspected.upper_dir, &upper_tar)
+    let stats = write_upper_layer_tar(&inspected.upper_dir, &upper_tar, &ids)
         .with_context(|| format!("diff the upper directory {}", inspected.upper_dir.display()))?;
     if stats.is_empty() {
         warn!(
@@ -276,7 +291,7 @@ pub async fn run(args: CommitArgs) -> Result<()> {
     // container's mount namespace instead, one layer each.
     let mut extra_layers: Vec<RafsLayer> = Vec::new();
     if !plan.with_path.is_empty() {
-        let pid = containerd.task_pid(&inspected.id)?;
+        let pid = task?;
         info!(
             pid,
             paths = plan.with_path.len(),
@@ -284,7 +299,7 @@ pub async fn run(args: CommitArgs) -> Result<()> {
         );
         for (idx, path) in plan.with_path.iter().enumerate() {
             let tar = work_dir.join(format!("blob-mount-{idx}.tar"));
-            copy_from_container(pid, path, &tar)?;
+            copy_from_container(pid, path, &tar, &ids)?;
             extra_layers.push(build_rafs_layer(
                 &args.nydus_image,
                 &tar,
@@ -632,9 +647,9 @@ fn build_rafs_layer(
 /// `/proc/<pid>/root`, the container's own mount view, by this process: nothing
 /// from the container's filesystem is ever executed (see `engine::volume_tar`).
 #[cfg(target_os = "linux")]
-fn copy_from_container(pid: u32, path: &Path, out: &Path) -> Result<()> {
+fn copy_from_container(pid: u32, path: &Path, out: &Path, ids: &IdMaps) -> Result<()> {
     let root = PathBuf::from(format!("/proc/{pid}/root"));
-    let stats = crate::engine::volume_tar::write_volume_tar(&root, path, out)
+    let stats = crate::engine::volume_tar::write_volume_tar(&root, path, out, ids)
         .with_context(|| format!("read {} out of container pid {pid}", path.display()))?;
     info!(
         path = %path.display(),
@@ -647,7 +662,7 @@ fn copy_from_container(pid: u32, path: &Path, out: &Path) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn copy_from_container(_pid: u32, path: &Path, _out: &Path) -> Result<()> {
+fn copy_from_container(_pid: u32, path: &Path, _out: &Path, _ids: &IdMaps) -> Result<()> {
     bail!(
         "--with-path {} needs Linux: it reads the container's mount view through /proc",
         path.display()

@@ -29,6 +29,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+
+use super::idmap::{IdMaps, IdRange};
 use tracing::{debug, warn};
 
 /// The label nerdctl stores a container's `--name` under, so `--container` can
@@ -62,6 +64,9 @@ pub struct Inspected {
     pub upper_dir: PathBuf,
     /// The overlay read-only layers, upper-most first (overlay's own order).
     pub lower_dirs: Vec<PathBuf>,
+    /// The user-namespace maps the runtime spec asked for; the identity map
+    /// when it asked for none.
+    pub spec_ids: IdMaps,
 }
 
 /// The subset of `ctr container info` output commit reads. containerd marshals
@@ -79,6 +84,42 @@ pub struct ContainerInfo {
     pub snapshot_key: String,
     #[serde(rename = "Labels", alias = "labels", default)]
     pub labels: std::collections::BTreeMap<String, String>,
+    #[serde(rename = "Spec", alias = "spec", default)]
+    pub spec: Option<RuntimeSpec>,
+}
+
+/// The part of the OCI runtime spec `ctr container info` prints that commit
+/// reads: the user-namespace mappings.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+pub struct RuntimeSpec {
+    #[serde(default)]
+    pub linux: Option<LinuxSpec>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+pub struct LinuxSpec {
+    #[serde(rename = "uidMappings", default)]
+    pub uid_mappings: Vec<IdRange>,
+    #[serde(rename = "gidMappings", default)]
+    pub gid_mappings: Vec<IdRange>,
+}
+
+impl ContainerInfo {
+    /// The spec's maps, or the identity map when it sets none.
+    pub fn spec_ids(&self) -> Result<IdMaps> {
+        let linux = self.spec.as_ref().and_then(|s| s.linux.as_ref());
+        match linux.map(|l| (&l.uid_mappings[..], &l.gid_mappings[..])) {
+            None | Some(([], [])) => Ok(IdMaps::identity()),
+            Some((uid @ [_, ..], gid @ [_, ..])) => Ok(IdMaps {
+                uid: uid.to_vec(),
+                gid: gid.to_vec(),
+            }),
+            Some(_) => bail!(
+                "the runtime spec of container {} maps only one of uids and gids",
+                self.id
+            ),
+        }
+    }
 }
 
 impl ContainerdCli {
@@ -118,7 +159,9 @@ impl ContainerdCli {
             )
         })?;
 
+        let spec_ids = info.spec_ids()?;
         Ok(Inspected {
+            spec_ids,
             id: info.id,
             image: info.image,
             snapshotter,
@@ -199,12 +242,11 @@ impl ContainerdCli {
     }
 
     /// The pid of the container's running task, for entering its mount
-    /// namespace (`commit --with-path`).
+    /// namespace (`commit --with-path`) and reading its user-namespace maps.
     ///
-    /// Only needed for `--with-path`, so it is a separate call rather than part
-    /// of [`inspect`](Self::inspect): a container whose task has exited still
-    /// has a writable layer worth committing, and failing the whole commit for
-    /// want of a pid nobody asked about would be wrong.
+    /// A separate call rather than part of [`inspect`](Self::inspect): a
+    /// container whose task has exited still has a writable layer worth
+    /// committing, so only `--with-path` treats a missing task as an error.
     pub fn task_pid(&self, container_id: &str) -> Result<u32> {
         let listed = self.run(&["task", "ls"], "list tasks")?;
         parse_task_pid(&listed, container_id)
@@ -495,6 +537,29 @@ mod tests {
         assert_eq!(info.snapshotter, "nydus");
         assert_eq!(info.snapshot_key, "sha256:abc");
         assert_eq!(info.labels.get(NERDCTL_NAME_LABEL).unwrap(), "web");
+        assert!(info.spec_ids().unwrap().is_identity());
+    }
+
+    #[test]
+    fn reads_user_namespace_mappings_from_the_runtime_spec() {
+        let info = parse_container_info(
+            r#"{"ID": "a", "Spec": {"linux": {
+                "uidMappings": [{"containerID": 0, "hostID": 100000, "size": 65536}],
+                "gidMappings": [{"containerID": 0, "hostID": 200000, "size": 65536}]
+            }}}"#,
+        )
+        .unwrap();
+        let ids = info.spec_ids().unwrap();
+        assert_eq!(ids.uid[0].outside, 100_000);
+        assert_eq!(ids.gid[0].outside, 200_000);
+
+        let half = parse_container_info(
+            r#"{"ID": "a", "Spec": {"linux": {
+                "uidMappings": [{"containerID": 0, "hostID": 100000, "size": 65536}]
+            }}}"#,
+        )
+        .unwrap();
+        assert!(half.spec_ids().is_err());
     }
 
     #[test]

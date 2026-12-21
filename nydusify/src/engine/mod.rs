@@ -7,6 +7,7 @@ pub mod bootstrap_layer;
 pub mod containerd_converter;
 pub mod containerd_inspect;
 pub mod converter;
+pub mod idmap;
 pub mod manifest;
 pub mod oci;
 pub mod oci_archive;
