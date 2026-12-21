@@ -238,6 +238,20 @@ Borrowing happens only between caches of the same backend: each cache dir names 
 the first time briefly creates a fanotify group (one of `fs.fanotify.max_user_groups`); an open
 that fails for such a limit is retried later with a backoff.
 
+## On-demand fill latency
+
+The sysctl `/metrics` endpoint reports how fanotify pre-access events on a blob a daemon serves
+were answered, process-wide (no image label):
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `nydus_snapshotter_fanotify_event_seconds{result="ready\|filled\|waited"}` | histogram | time from identifying the blob to the range being ready: `ready` found every chunk cached, `filled` fetched chunks itself (from the backend, another image's cache, or intact bytes already on disk), `waited` waited for other events fetching them. Buckets 50 µs to 120 s |
+| `nydus_snapshotter_fanotify_fill_bytes_total` | counter | uncompressed bytes those events read from the backend, cached chunks inside a run they read included |
+
+The `_count` series split events into cache hits (`ready`) and fills. Events that fail, and
+events on files no daemon manages (the bootstrap), are not in the histogram. A fill amplifies the
+range to `user_io_batch_size`, so the fill bytes are larger than the bytes read.
+
 ## Waiting on another reader's fill
 
 When two reads need the same chunk, one fetches it and the other waits for that fill. The wait

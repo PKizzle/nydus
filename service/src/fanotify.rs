@@ -28,16 +28,18 @@ use std::io::{ErrorKind, Result};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token, Waker};
 use nydus_rafs::metadata::RafsSuper;
 use nydus_rafs::metadata::kernel_layout::chunk_digest_tables;
 use nydus_rafs::metadata::layout::v6::{EROFS_SUPER_OFFSET, RafsV6Device, RafsV6SuperBlock};
-use nydus_storage::device::BlobChunkInfo;
+use nydus_storage::device::{BlobChunkInfo, FillOutcome};
 use nydus_utils::fanotify::{fd_identity, for_each_parsable_event, open_without_events};
+use nydus_utils::metrics::DurationHistogram;
 
 use crate::blob_cache::{BlobCacheMgr, DataBlob};
 use crate::fanotify_sys::{
@@ -58,6 +60,62 @@ const MAX_EVENTS_PER_POLL: usize = 64;
 
 /// Allow response for fanotify permission events.
 const FAN_ALLOW: u32 = 0x01;
+
+/// Bucket bounds of [`event_seconds`] in microseconds: 50 µs to 120 s. A ready answer takes tens
+/// of µs, a fill ms to seconds, and a wait is bounded by the pending-fill timeout.
+const EVENT_SECONDS_BOUNDS_US: [u64; 19] = [
+    50,
+    100,
+    250,
+    500,
+    1_000,
+    2_500,
+    5_000,
+    10_000,
+    25_000,
+    50_000,
+    100_000,
+    250_000,
+    500_000,
+    1_000_000,
+    2_500_000,
+    5_000_000,
+    10_000_000,
+    30_000_000,
+    120_000_000,
+];
+type EventHistogram = DurationHistogram<{ EVENT_SECONDS_BOUNDS_US.len() }>;
+static EVENT_SECONDS: [EventHistogram; 3] =
+    [const { DurationHistogram::new(EVENT_SECONDS_BOUNDS_US) }; 3];
+static FILL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide histograms of how long served pre-access events on managed blobs took, from
+/// identifying the blob to the range being ready, by `result`: `ready` (nothing to fetch),
+/// `filled` (this event fetched chunks) or `waited` (other events were fetching them).
+pub fn event_seconds() -> [(&'static str, &'static EventHistogram); 3] {
+    [
+        ("ready", &EVENT_SECONDS[0]),
+        ("filled", &EVENT_SECONDS[1]),
+        ("waited", &EVENT_SECONDS[2]),
+    ]
+}
+
+/// Uncompressed bytes pre-access events fetched from the backend, process-wide.
+pub fn fill_bytes_total() -> u64 {
+    FILL_BYTES.load(Ordering::Relaxed)
+}
+
+fn record_event(outcome: FillOutcome, elapsed: Duration) {
+    let index = match outcome {
+        FillOutcome::Ready => 0,
+        FillOutcome::Filled { bytes } => {
+            FILL_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            1
+        }
+        FillOutcome::Waited => 2,
+    };
+    EVENT_SECONDS[index].observe(elapsed);
+}
 
 /// Response structure written back to the fanotify fd.
 #[repr(C)]
@@ -1913,6 +1971,7 @@ impl FanotifyHandler {
             }
         };
 
+        let started = Instant::now();
         trace!(
             "fanotify: pre-access blob={} offset={} count={}",
             backing.blob.blob_info().blob_id(),
@@ -1951,7 +2010,8 @@ impl FanotifyHandler {
             self.fail(&"blob io lock poisoned");
             std::io::Error::other("fanotify: blob io lock poisoned")
         })?;
-        obj.fetch_range_uncompressed(range.offset, count)?;
+        let outcome = obj.fetch_range_uncompressed(range.offset, count)?;
+        record_event(outcome, started.elapsed());
 
         // That fetch may have been the one that completed the blob. Still under the shared
         // `io_lock`, so this cannot interleave with an invalidation.
@@ -2584,6 +2644,28 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::testing::*;
+
+    #[test]
+    fn served_events_are_counted_by_outcome_with_their_fill_bytes() {
+        use super::{event_seconds, fill_bytes_total, record_event};
+        use nydus_storage::device::FillOutcome;
+        use std::time::Duration;
+
+        let counts = || event_seconds().map(|(_, h)| h.count());
+        let (before, bytes) = (counts(), fill_bytes_total());
+        record_event(FillOutcome::Ready, Duration::from_micros(10));
+        record_event(
+            FillOutcome::Filled { bytes: 4096 },
+            Duration::from_millis(3),
+        );
+        record_event(FillOutcome::Waited, Duration::from_millis(7));
+        let after = counts();
+        // Other tests serve events concurrently, so the totals only grow at least this much.
+        for (i, (a, b)) in after.iter().zip(before).enumerate() {
+            assert!(*a > b, "{i}");
+        }
+        assert!(fill_bytes_total() >= bytes + 4096);
+    }
 
     /// Every regular file under `dir` with its contents, read through the mount after dropping
     /// its page cache, so the read reaches the cache file.
