@@ -12,6 +12,7 @@
 #
 # Needs root, Linux >= 6.14, cargo, and ROOT on ext4 (tmpfs has no pre-content marks).
 set -u
+. "$(dirname "$0")/lib.sh"
 NI="${NYDUS_IMAGE:-./target/release/nydus-image}"
 CARGO="${CARGO:-cargo}"
 ROOT="${ROOT:-/var/tmp/takeover}"
@@ -25,9 +26,8 @@ rm -rf "$ROOT"; mkdir -p "$ROOT"/{src/bin,out,artifact/backend,artifact/stage,un
 # binary, or through cargo when unset).
 if [ -n "${SERVICE_TEST_BIN:-}" ]; then TEST=("$SERVICE_TEST_BIN"); else TEST=(cargo test -q -p nydus-service --lib --); fi
 OUT=$(NYDUS_FANOTIFY_TEST_DIR="$ROOT/unit" "${TEST[@]}" \
-  fanotify::tests::a_dead_readers_event_is_denied_by_the_sweep --exact --nocapture 2>&1)
+  fanotify::tests::a_dead_readers_event_is_denied_by_the_sweep --ignored --exact --nocapture 2>&1)
 echo "$OUT" | tail -3
-echo "$OUT" | grep -q SKIP && fail "the stranded event test did not run"
 echo "$OUT" | grep -q "test result: ok. 1 passed" || fail "the stranded event test failed"
 # The driver probe selects fanotify only when systemd's fd store would hold its group: with
 # FDSTORE set, as systemd >= 254 sets it for a unit with FileDescriptorStoreMax=, and FUSE
@@ -64,8 +64,9 @@ for run in "" "taskset -c 0" "env NYDUS_TAKEOVER_STATE_WITHOUT_BLOB_LIST=1" "env
   "env NYDUS_TAKEOVER_REMOVE_BLOB=$META" "env NYDUS_TAKEOVER_CORRUPT_STATE=1"; do
   rm -rf "$ROOT/snapshotter"
   [ -f "$ROOT/artifact/backend/$META" ] || cp "$ROOT/out/$META" "$ROOT/artifact/backend/$META"
-  NYDUS_E2E_ROOT="$ROOT" $run "$CARGO" test -p nydus-snapshotter --lib \
-    daemon::tests::fanotify_takeover_serves_uncached_file_data -- --ignored --exact --nocapture
+  # A subshell, so the mounts are cleaned up before a failure ends the script.
+  (NYDUS_E2E_ROOT="$ROOT" run_one_test "the takeover test${run:+ ($run)}" $run "$CARGO" test -p nydus-snapshotter \
+    --lib daemon::tests::fanotify_takeover_serves_uncached_file_data -- --ignored --exact --nocapture)
   rc=$?
   grep " $ROOT/" /proc/self/mounts | awk '{print $2}' | xargs -r -n1 umount -l
   [ $rc = 0 ] || fail "the successor did not serve the taken-over mount${run:+ ($run)}"

@@ -31,7 +31,17 @@ ver_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }
 SIZE=$((8 << 20))
 head -c "$SIZE" /dev/urandom > "$R/shared.bin"
 cp "$R/shared.bin" "$R/changed.bin"
-printf '\xff' | dd of="$R/changed.bin" bs=1 seek=$((SIZE / 2)) conv=notrunc status=none
+# Invert the middle byte: writing a fixed value leaves the file unchanged when the random byte
+# already holds it (1 run in 256), and the control then gets the shared file's fingerprint.
+python3 - "$R/changed.bin" $((SIZE / 2)) <<'EOF'
+import sys
+f = open(sys.argv[1], "r+b")
+f.seek(int(sys.argv[2]))
+b = f.read(1)[0]
+f.seek(-1, 1)
+f.write(bytes([b ^ 0xFF]))
+EOF
+cmp -s "$R/shared.bin" "$R/changed.bin" && { echo "FAIL: changed.bin equals shared.bin"; exit 1; }
 mkdir -p "$R/la/usr/lib" "$R/lb/opt"
 cp "$R/shared.bin" "$R/la/usr/lib/libshared.so"
 cp "$R/shared.bin" "$R/lb/opt/libshared.so"; cp "$R/changed.bin" "$R/lb/opt/libchanged.so"
