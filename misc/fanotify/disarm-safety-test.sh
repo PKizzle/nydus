@@ -42,9 +42,25 @@ R="${ROOT:-/var/tmp/disarm-safety}"
 REQUIRE_DROP="${REQUIRE_DROP:-1}"
 CARGO="${CARGO:-cargo}"
 
+# procs <pattern>: pids whose command line contains <pattern>. Reads /proc directly, because the
+# test guests ship no procps tools.
+procs() {
+  local f pid cmd
+  for f in /proc/[0-9]*/cmdline; do
+    pid=${f#/proc/}; pid=${pid%/cmdline}
+    [ "$pid" = "$$" ] && continue
+    cmd=$(tr '\0' ' ' <"$f" 2>/dev/null) || continue
+    case "$cmd" in *"$1"*) echo "$pid" ;; esac
+  done
+}
+# kill_procs <pattern>: send SIGTERM to every process procs() finds.
+kill_procs() {
+  local pid
+  for pid in $(procs "$1"); do kill "$pid" 2>/dev/null || true; done
+}
 stop_all() {
   for m in "$R"/*/mnt-*; do umount "$m" 2>/dev/null; done
-  pkill -f "[s]ingleton --config $R/" 2>/dev/null
+  kill_procs "singleton --config $R/"
   sleep 1
 }
 fail() {
@@ -132,14 +148,14 @@ EOF
 }
 stop() {
   umount "$D/mnt-$1" || fail "umount $1"
-  pkill -f "[s]ingleton --config $D/cfg-$1.json"
-  for _ in $(seq 30); do pgrep -f "[s]ingleton --config $D/cfg-$1.json" >/dev/null || return; sleep 1; done
+  kill_procs "singleton --config $D/cfg-$1.json"
+  for _ in $(seq 30); do [ -n "$(procs "singleton --config $D/cfg-$1.json")" ] || return; sleep 1; done
   fail "daemon $1 did not exit"
 }
 # marked <name>: whether daemon <name>'s fanotify groups hold a mark on the L1 cache file.
 marked() {
   local pid fd ino
-  pid=$(pgrep -f "[s]ingleton --config $D/cfg-$1.json" | head -1)
+  pid=$(procs "singleton --config $D/cfg-$1.json" | head -1)
   [ -n "$pid" ] || fail "daemon $1 is not running"
   ino=$(printf '%x' "$(stat -c %i "$D/cache/$L1.blob.data")")
   for fd in /proc/"$pid"/fd/*; do
