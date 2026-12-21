@@ -197,6 +197,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let target = dir.path().join("view");
         let view = build_node_view(source, &target, crate::test_config()).unwrap();
+        // What the snapshotter checks before it mounts a view: the builder must pass it.
+        kernel_layout::check_node_view(&load(&target), &target).unwrap();
         (target, view, dir)
     }
 
@@ -447,6 +449,7 @@ mod tests {
 
         let target = dir.path().join("view");
         build_node_view(&source, &target, crate::test_config()).unwrap();
+        kernel_layout::check_node_view(&load(&target), &target).unwrap();
         let fps = fingerprints(&target);
         assert!(!fps.contains_key(Path::new("/f")), "{fps:?}");
         assert!(!fps.contains_key(Path::new("/g")), "{fps:?}");
