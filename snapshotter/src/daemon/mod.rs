@@ -4017,8 +4017,11 @@ fn view_error(e: impl Into<anyhow::Error>, what: &str) -> NodeViewError {
     }
 }
 
-/// Bucket bounds of [`node_view_seconds`] in microseconds: 0.5 s to 120 s.
-const NODE_VIEW_SECONDS_BOUNDS_US: [u64; 11] = [
+/// Bucket bounds of [`node_view_seconds`] in microseconds: 50 ms to 120 s.
+const NODE_VIEW_SECONDS_BOUNDS_US: [u64; 14] = [
+    50_000,
+    100_000,
+    250_000,
     500_000,
     1_000_000,
     2_000_000,

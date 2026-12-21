@@ -282,8 +282,9 @@ static CONVERSION_SECONDS: [crate::local_accel::ConversionHistogram; 2] = [const
     crate::local_accel::ConversionHistogram::new(crate::local_accel::CONVERSION_SECONDS_BOUNDS_US)
 }; 2];
 
-/// Wall time of completed conversion jobs by `stage` (`base`, `optimize`), from the start of the
-/// conversion (after any wait for a peer's sidecar) to its upload.
+/// Wall time of jobs that converted the image (see [`converts`]) by `stage` (`base`,
+/// `optimize`), from the start of the conversion (after any wait for a peer's sidecar) to its
+/// upload.
 pub fn conversion_seconds() -> [(
     &'static str,
     &'static crate::local_accel::ConversionHistogram,
@@ -1162,9 +1163,16 @@ async fn run_conversion(
         }
     }
     .map(|()| {
-        histogram.observe(started.elapsed());
+        if converts(existing) {
+            histogram.observe(started.elapsed());
+        }
         ConversionOutcome::Completed
     })
+}
+
+/// Whether a job finding `existing` converts the image, rather than skipping it.
+fn converts(existing: SidecarState) -> bool {
+    matches!(existing, SidecarState::Absent | SidecarState::Stale)
 }
 
 /// What one peer lookup for a job's sidecar showed.
@@ -1907,6 +1915,15 @@ fn stage_key(stage: AutoZranStage, job_key: &str) -> String {
 mod tests {
     use super::*;
     use crate::nri::AccessProfileRecord;
+
+    #[test]
+    fn only_jobs_that_convert_are_timed() {
+        assert!(converts(SidecarState::Absent));
+        assert!(converts(SidecarState::Stale));
+        // The stages return at once when a sidecar is there.
+        assert!(!converts(SidecarState::Base));
+        assert!(!converts(SidecarState::Optimized));
+    }
 
     #[test]
     fn peer_probe_is_definitive_only_for_a_hit_or_no_provider() {
