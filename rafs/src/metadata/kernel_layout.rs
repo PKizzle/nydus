@@ -294,13 +294,19 @@ fn inode_at(rs: &RafsSuper, path: &Path) -> RafsResult<Arc<dyn RafsInodeExt>> {
     Ok(inode)
 }
 
+/// What a node view written by `nydus_builder::build_node_view` is, byte for byte, for the same
+/// source. The snapshotter mounts a staged view again only under the same value, so a change to
+/// the view's bytes (its layout, metadata or fingerprints) must bump it; the builder's
+/// `node_view_golden` test pins the view of a fixture to this value and fails until it is.
+pub const NODE_VIEW_FORMAT: u32 = 1;
+
 /// The number of regular file paths of the RAFS v6 image `rs` loaded from `bootstrap`, and the
 /// page cache sharing fingerprint of each one the kernel reads exactly through its chunk-table
 /// chunks ([`check_kernel_layout`]), computed from those chunks with
 /// [`ishare_fingerprint`]. None at all when a blob's digest algorithm differs from the
 /// image's: fills are validated with the blob's, which the fingerprint must name.
 ///
-/// A change to what this computes or accepts must bump the snapshotter's `NODE_VIEW_FORMAT`.
+/// A change to the fingerprints this computes must bump [`NODE_VIEW_FORMAT`].
 pub fn node_fingerprints(
     rs: &RafsSuper,
     bootstrap: &Path,
@@ -352,7 +358,8 @@ pub fn node_fingerprints(
 /// This is what makes a node view built by a subprocess trustworthy: what the subprocess wrote
 /// is compared with what this process derives from the view's own chunk table.
 ///
-/// A change to what this computes or accepts must bump the snapshotter's `NODE_VIEW_FORMAT`.
+/// A staged view is checked again by every other release, so a stricter check needs no
+/// [`NODE_VIEW_FORMAT`] bump.
 pub fn check_node_view(rs: &RafsSuper, bootstrap: &Path) -> RafsResult<usize> {
     let mismatch = |what: String| Err(RafsError::InvalidMetadata(what));
     let (_, want) = node_fingerprints(rs, bootstrap)?;
