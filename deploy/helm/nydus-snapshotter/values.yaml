@@ -135,6 +135,15 @@ config:
   # (1-3600; unset is 120). Raise it on slow links; on the fanotify path a reader stays
   # blocked in the kernel this long when the backend stalls.
   pendingFillTimeoutSecs: null
+  # Seconds the fanotify path may take to reopen cache files without fanotify events before it
+  # fails with ETIMEDOUT (1-3600; unset is 10). Raise it when opens on the cache filesystem are
+  # slow.
+  reopenTimeoutSecs: null
+  # Time limit of a node-view build, which blocks an image's first fanotify mount: the base
+  # (1-3600 s; unset is 30) plus seconds per MiB of source bootstrap (0-60; unset is 1). Raise
+  # them on slow storage or for large views.
+  nodeViewTimeoutSecs: null
+  nodeViewTimeoutSecsPerMib: null
   # Ordered fallback chain; the probe picks the first viable driver. fanotify needs kernel >= 6.14
   # and a systemd unit with an fd store (Type=notify, FileDescriptorStoreMax= > 0): available with
   # deploymentMode=hostSystemd; in pod mode the probe always skips it and takes the next driver.

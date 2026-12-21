@@ -31,6 +31,15 @@ data:
     {{- if not (kindIs "invalid" .Values.config.pendingFillTimeoutSecs) }}
     pending_fill_timeout_secs = {{ int .Values.config.pendingFillTimeoutSecs }}
     {{- end }}
+    {{- if not (kindIs "invalid" .Values.config.reopenTimeoutSecs) }}
+    reopen_timeout_secs = {{ int .Values.config.reopenTimeoutSecs }}
+    {{- end }}
+    {{- if not (kindIs "invalid" .Values.config.nodeViewTimeoutSecs) }}
+    node_view_timeout_secs = {{ int .Values.config.nodeViewTimeoutSecs }}
+    {{- end }}
+    {{- if not (kindIs "invalid" .Values.config.nodeViewTimeoutSecsPerMib) }}
+    node_view_timeout_secs_per_mib = {{ int .Values.config.nodeViewTimeoutSecsPerMib }}
+    {{- end }}
 
     [snapshotter.features]
     referrer_detect = {{ .Values.config.features.referrerDetect }}
