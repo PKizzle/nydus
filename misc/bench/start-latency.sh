@@ -10,7 +10,9 @@
 #   m0  Pull split in a throwaway containerd namespace (--bench-namespace, default "bench"), not
 #       the snapshotter's own, so nothing is converted or traced. t_fetch is
 #       `ctr content fetch` (download only; skipped when the snapshotter namespace already has
-#       the image), t_unpack is `ctr images pull --local` (unpack only: content is shared).
+#       the image), t_unpack is `ctr images pull --local` (unpack only: content is shared). That
+#       pull runs client side and resolves the reference against the registry again, so t_unpack
+#       includes one manifest resolve.
 #       The images, snapshots and content references it created in that namespace stay until
 #       --cleanup is given, which removes them and the namespace.
 #   m1  Five start modes of an image already pulled into the snapshotter namespace (--namespace,
@@ -29,8 +31,10 @@
 #   m2  First start on a node without the image, through CRI: `crictl pull` (its time is the
 #       t_fetch column), then a pod sandbox and a container running the probe (t_probe, from
 #       runp to the container's exit). Refuses an image the node already has. The sandbox is
-#       always removed; the image stays unless --remove-image is given. kubelet does not know
-#       the sandbox; should it remove it during the run, the run fails.
+#       always removed; the image stays unless --remove-image is given, which removes it only
+#       when it has no reference but the pulled one. kubelet does not know the sandbox; should
+#       it remove it during the run, the run fails. The probe container gets --probe-timeout
+#       seconds to exit.
 #
 # Probe (m1, m2): with --profile, the container reads every file of the access profile (the
 # snapshotter's prefetch-profiles/<key>.json, needs jq) in its order; --probe-cmd runs a shell
@@ -44,6 +48,9 @@
 # --api-socket): the Prepare elapsed sum, node view build seconds, fanotify fill bytes and filled
 # events. They are node-wide, so keep other container starts off the node while measuring.
 # cpu_s is the containerd-nydus process's CPU time over the run. t_daemon is not measured (NA).
+# t_view needs nydus_snapshotter_node_view_seconds, and bytes_read and fanotify_fills need
+# nydus_snapshotter_fanotify_fill_bytes_total and nydus_snapshotter_fanotify_event_seconds: on a
+# snapshotter without them those columns are NA.
 # m1 also prints the median, minimum and maximum t_probe per mode to stderr.
 #
 # Changes node state: m0 pulls into its own namespace, m1 creates containers and drops the page
@@ -51,12 +58,13 @@
 # runs a pod sandbox. Nothing outside these is removed, and only with the flags named above.
 #
 # Options:
-#   --dry-run              print the commands instead of running them; no root needed
+#   --dry-run              print the commands instead of running them, write nothing to --out;
+#                          no root needed
 #   --ctr CMD              ctr command line (default "ctr"; on k3s "k3s ctr")
 #   --crictl CMD           crictl command line (default "crictl"; on k3s "k3s crictl")
 #   --snapshotter NAME     containerd snapshotter name (default "nydus")
 #   --namespace NS         the snapshotter's containerd namespace (default "k8s.io")
-#   --bench-namespace NS   m0's throwaway namespace (default "bench"; must differ from --namespace)
+#   --bench-namespace NS   m0's throwaway namespace: "bench" (default) or "bench-<suffix>"
 #   --hosts-dir DIR        registry hosts dir for m0 (default: k3s's certs.d when it exists)
 #   --api-socket PATH      snapshotter sysctl socket
 #                          (default /run/containerd-nydus/containerd-nydus-api.sock)
@@ -64,6 +72,7 @@
 #   --modes LIST           m1 modes, comma-separated (default: all five, in the order above)
 #   --profile FILE         access profile JSON the probe replays
 #   --probe-cmd CMD        shell command the probe runs in the container
+#   --probe-timeout SECS   m2: longest wait for the probe container to exit (default 600)
 #   --out FILE             also append the CSV lines to FILE
 #   --cleanup              m0: remove what it created in the bench namespace, and the namespace
 #   --allow-tag            m1: allow adding (and removing) the bench.local/<image> tag
@@ -90,6 +99,7 @@ RUNS=5
 MODES=overlay-cold,overlay-hot,accel-cold,accel-retained,accel-hot
 PROFILE=
 PROBE_CMD=
+PROBE_TIMEOUT=600
 OUT=
 CLEANUP=0
 ALLOW_TAG=0
@@ -112,6 +122,7 @@ while [ "$#" -gt 0 ]; do
 	--modes) need_arg "$@"; MODES=$2; shift ;;
 	--profile) need_arg "$@"; PROFILE=$2; shift ;;
 	--probe-cmd) need_arg "$@"; PROBE_CMD=$2; shift ;;
+	--probe-timeout) need_arg "$@"; PROBE_TIMEOUT=$2; shift ;;
 	--out) need_arg "$@"; OUT=$2; shift ;;
 	--cleanup) CLEANUP=1 ;;
 	--allow-tag) ALLOW_TAG=1 ;;
@@ -130,6 +141,12 @@ shift
 IMAGES=("$@")
 case "$MEASURE" in m0 | m1 | m2) ;; *) die "unknown measurement $MEASURE (m0, m1 or m2)" ;; esac
 case "$RUNS" in '' | *[!0-9]* | 0) die "--runs must be a positive integer" ;; esac
+case "$PROBE_TIMEOUT" in '' | *[!0-9]* | 0) die "--probe-timeout must be a positive integer" ;; esac
+# --cleanup removes everything in this namespace, so it must be one only this script uses.
+case "$BENCH_NAMESPACE" in
+bench | bench-?*) ;;
+*) die "--bench-namespace must be bench or bench-<suffix>, not $BENCH_NAMESPACE" ;;
+esac
 [ "$BENCH_NAMESPACE" != "$NAMESPACE" ] || die "--bench-namespace must differ from --namespace"
 for mode in ${MODES//,/ }; do
 	case "$mode" in
@@ -196,7 +213,7 @@ scrape() {
 metric_sum() {
 	awk -v name="$2" -v label="${3-}" '
 		{ split($1, a, "{") }
-		a[1] == name && index($1, label) { sum += $2; seen = 1 }
+		a[1] == name && (label == "" || index($1, label) > 0) { sum += $2; seen = 1 }
 		END { if (seen) printf "%.6f", sum; else printf "NA" }' "$1"
 }
 # Difference of metric $3 (labels containing $4) between scrapes $1 and $2, divided by $5.
@@ -242,7 +259,7 @@ finish_run() { # image mode t_fetch t_unpack t_probe
 		"$(delta "$b" "$a" nydus_snapshotter_fanotify_event_seconds_count 'result="filled"' 1 %.0f)" \
 		"$cpu")
 	echo "$line"
-	[ -z "$OUT" ] || echo "$line" >>"$OUT"
+	[ -z "$OUT" ] || [ "$DRY_RUN" -eq 1 ] || echo "$line" >>"$OUT"
 }
 
 drop_caches() {
@@ -409,10 +426,38 @@ m1_leftovers() {
 	[ -z "$left" ] || note "containers left in $NAMESPACE: $left"
 }
 
+# The image's id, then its references (repo tags and repo digests), one per line.
+image_refs() {
+	"${CRICTL[@]}" inspecti -o go-template \
+		--template '{{.status.id}}{{"\n"}}{{range .status.repoTags}}{{.}}{{"\n"}}{{end}}{{range .status.repoDigests}}{{.}}{{"\n"}}{{end}}' "$1"
+}
+
+# `crictl rmi` removes every reference of the image id, so remove $1 only while its references
+# are the one tag and the one digest of the pull: never another tag or repository of that id.
+remove_pulled_image() {
+	local img=$1 refs tags digests
+	if [ "$DRY_RUN" -eq 1 ]; then
+		run "${CRICTL[@]}" rmi "$img"
+		return
+	fi
+	refs=$(image_refs "$img") || { note "cannot inspect $img; not removing it"; return; }
+	tags=$(sed 1d <<<"$refs" | grep -v '@' || true)
+	digests=$(sed 1d <<<"$refs" | grep '@' || true)
+	if [ "$(grep -c . <<<"$tags")" -gt 1 ] || [ "$(grep -c . <<<"$digests")" -gt 1 ] ||
+		{ [ -n "$tags" ] && [ -n "$digests" ] && [ "${digests%@*}" != "${tags%:*}" ]; }; then
+		note "$img has other references, not removing it: $(sed 1d <<<"$refs" | tr '\n' ' ')"
+		return
+	fi
+	"${CRICTL[@]}" rmi "$img" >/dev/null
+}
+
 measure_m2() {
-	local img=$1 t0 t1 t_pull t_probe pod cid state
+	local img=$1 t0 t1 t_pull t_probe pod cid state ids='' id deadline
 	if [ "$DRY_RUN" -eq 0 ] && "${CRICTL[@]}" inspecti "$img" >/dev/null 2>&1; then
 		die "$img is already on this node; m2 needs a node without it"
+	fi
+	if [ "$DRY_RUN" -eq 0 ]; then
+		ids=$("${CRICTL[@]}" images -q) || die "cannot list the node's images"
 	fi
 	cat >"$WORK/pod.json" <<-EOF
 		{"metadata": {"name": "bench-$$", "namespace": "default", "uid": "bench-$$"},
@@ -434,8 +479,16 @@ measure_m2() {
 	run "${CRICTL[@]}" pull "$img" >/dev/null
 	t1=$(now)
 	t_pull=$(elapsed "$t0" "$t1")
+	if [ "$DRY_RUN" -eq 0 ]; then
+		id=$(image_refs "$img" | head -n 1) || die "cannot inspect $img after the pull"
+		# Another reference already held this image, so the pull fetched nothing. The new tag
+		# stays: removing it would remove the other reference too.
+		if grep -qxF -- "$id" <<<"$ids"; then
+			die "$img is image $id, already on this node under another reference; m2 needs a node without it"
+		fi
+	fi
 	if [ "$REMOVE_IMAGE" -eq 1 ]; then
-		at_exit run "${CRICTL[@]}" rmi "$img"
+		at_exit remove_pulled_image "$img"
 	fi
 	t0=$(now)
 	pod=$(run "${CRICTL[@]}" runp "$WORK/pod.json") || die "runp failed"
@@ -445,9 +498,11 @@ measure_m2() {
 	cid=${cid:-CONTAINER}
 	run "${CRICTL[@]}" start "$cid" >/dev/null
 	if [ "$DRY_RUN" -eq 0 ]; then
+		deadline=$((SECONDS + PROBE_TIMEOUT))
 		while :; do
 			state=$("${CRICTL[@]}" inspect -o go-template --template '{{.status.state}}' "$cid")
 			[ "$state" != CONTAINER_EXITED ] || break
+			[ "$SECONDS" -lt "$deadline" ] || die "the probe did not exit within $PROBE_TIMEOUT s (state $state)"
 			sleep 0.1
 		done
 	fi
