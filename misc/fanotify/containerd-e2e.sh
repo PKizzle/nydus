@@ -29,7 +29,7 @@ cleanup() {
       echo "==== last lines of $log.log ===="; tail -n 80 "$LOGS/$log.log" || true
     done
   fi
-  grep " $STATE" /proc/self/mounts | awk '{print $2}' | sort -r | xargs -r -n1 umount -l
+  { grep " $STATE" /proc/self/mounts || true; } | awk '{print $2}' | sort -r | xargs -r -n1 umount -l || true
   echo "==== CONTAINERD E2E: $([ "$status" = 0 ] && echo PASS || echo FAIL) ===="
 }
 trap cleanup EXIT
