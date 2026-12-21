@@ -471,14 +471,15 @@ pub fn node_view(
         // own, so nothing else is signalled. ESRCH (all gone) is fine.
         unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
     };
-    let deadline = std::time::Instant::now() + timeout;
+    // A timeout past the clock's range never runs out.
+    let deadline = std::time::Instant::now().checked_add(timeout);
     let status = loop {
         if let Some(status) = child.try_wait().context("failed to wait for nydus-image")? {
             // Nothing it started may outlive it and write its output after the caller's check.
             kill_group(child.id());
             break status;
         }
-        if std::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             kill_group(child.id());
             let _ = child.wait();
             return Err(

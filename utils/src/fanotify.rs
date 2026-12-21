@@ -83,7 +83,8 @@ fn open_without_events_via(
         }
     });
 
-    let deadline = std::time::Instant::now() + timeout;
+    // A timeout past the clock's range never runs out.
+    let deadline = std::time::Instant::now().checked_add(timeout);
     let mut buf = vec![0u8; 4096];
     let mut found: Vec<Option<OwnedFd>> = fds.iter().map(|_| None).collect();
     let result = loop {
@@ -94,7 +95,9 @@ fn open_without_events_via(
         if let Ok(Err(e)) = opened.try_recv() {
             break Err(e);
         }
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = deadline.map_or(std::time::Duration::MAX, |d| {
+            d.saturating_duration_since(std::time::Instant::now())
+        });
         if left.is_zero() {
             break Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
         }
