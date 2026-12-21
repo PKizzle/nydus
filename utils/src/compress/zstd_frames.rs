@@ -34,8 +34,9 @@ const WINDOW_LOG_MAX: u32 = 27;
 static CURSOR_RESTARTS: AtomicU64 = AtomicU64::new(0);
 static CURSOR_SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// [`ZstdStreamCursor`] totals of this process: reads that dropped an existing decoder to start
-/// again at a context start, and decompressed bytes decoded only to reach a read's offset.
+/// [`ZstdStreamCursor`] totals of this process: reads behind the cursor's position in its own
+/// context, which decode that context again from its start, and decompressed bytes decoded only
+/// to reach a read's offset.
 pub fn stream_cursor_counters() -> (u64, u64) {
     (
         CURSOR_RESTARTS.load(Ordering::Relaxed),
@@ -531,7 +532,7 @@ impl ZstdStreamCursor {
             .as_ref()
             .is_some_and(|c| c.ctx_in_offset == ctx.in_offset && c.out_pos <= offset);
         if !reusable {
-            if cursor.is_some() {
+            if Self::is_restart(cursor.as_ref(), ctx, offset) {
                 CURSOR_RESTARTS.fetch_add(1, Ordering::Relaxed);
             }
             *cursor = Some(Self::new(ctx, Charge::force(0), Arc::default())?);
@@ -543,6 +544,12 @@ impl ZstdStreamCursor {
             *cursor = None;
         }
         result
+    }
+
+    /// Whether reading `ctx` at `offset` decodes `cursor`'s context again from its start: a read
+    /// behind its position. Moving on to another context is not one.
+    fn is_restart(cursor: Option<&Self>, ctx: &ZranContext, offset: u64) -> bool {
+        cursor.is_some_and(|c| c.ctx_in_offset == ctx.in_offset && c.out_pos > offset)
     }
 
     fn read_forward(
@@ -744,8 +751,10 @@ impl ZstdCursorPool {
             }
             if let Some(i) = state.least_recently_used() {
                 let (old, _) = state.free.swap_remove(i);
+                if ZstdStreamCursor::is_restart(Some(&old), ctx, offset) {
+                    CURSOR_RESTARTS.fetch_add(1, Ordering::Relaxed);
+                }
                 drop(old);
-                CURSOR_RESTARTS.fetch_add(1, Ordering::Relaxed);
                 return self.start(state, ctx, Charge::force(size));
             }
             state = inner.returned.wait(state).unwrap();
@@ -1256,6 +1265,43 @@ mod tests {
         // The third read found both cursors above it and restarted the older one (at 2 MiB).
         assert_eq!(positions(&pool), [4096, MIB as u64 + 4096]);
         assert_eq!(src.starts(), 3);
+    }
+
+    #[test]
+    fn moving_on_to_the_next_context_is_not_a_restart() {
+        let (a, b) = (pattern(64 * 1024, 1), pattern(64 * 1024, 2));
+        let (fa, fb) = (frame(&a), frame(&b));
+        let stream = [fa.clone(), fb.clone()].concat();
+        let ctx = |in_offset: usize, in_len: usize, out_len: usize| ZranContext {
+            in_offset: in_offset as u64,
+            out_offset: 0,
+            in_len: in_len as u32,
+            out_len: out_len as u32,
+            ctx_byte: 0,
+            ctx_bits: 0,
+            dict: Vec::new(),
+        };
+        let (ctx_a, ctx_b) = (ctx(0, fa.len(), a.len()), ctx(fa.len(), fb.len(), b.len()));
+        let read_at = |buf: &mut [u8], off: u64| {
+            let off = off as usize;
+            let n = buf.len().min(stream.len() - off);
+            buf[..n].copy_from_slice(&stream[off..off + n]);
+            io::Result::Ok(n)
+        };
+        let mut cursor = None;
+        let mut tail = vec![0u8; 4096];
+        let end = (a.len() - tail.len()) as u64;
+        ZstdStreamCursor::read(&mut cursor, &ctx_a, end, &mut tail, read_at).unwrap();
+        // A sequential read goes on at the start of the next frame: nothing is decoded again.
+        assert!(!ZstdStreamCursor::is_restart(cursor.as_ref(), &ctx_b, 0));
+        // A read behind the position in the same frame decodes it again from its start.
+        assert!(ZstdStreamCursor::is_restart(cursor.as_ref(), &ctx_a, 0));
+        assert!(!ZstdStreamCursor::is_restart(
+            cursor.as_ref(),
+            &ctx_a,
+            end + 4096
+        ));
+        assert!(!ZstdStreamCursor::is_restart(None, &ctx_a, 0));
     }
 
     #[test]

@@ -1336,7 +1336,7 @@ fn render_zstd_cursor_metrics(body: &mut String) {
     for (name, help, value) in [
         (
             "nydus_snapshotter_zstd_cursor_restarts_total",
-            "Reads of a large zstd context that dropped the decoder to start again at the context start.",
+            "Reads behind the decoding position in a large zstd context, which decode it again from its start; moving on to the next context is not one.",
             restarts,
         ),
         (
@@ -1895,6 +1895,11 @@ fn system_time_secs(t: SystemTime) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::SnapshotterConfig;
+    use crate::store::SnapshotKind;
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use tempfile::tempdir;
 
     #[test]
     fn zstd_cursor_counters_are_exported() {
@@ -1919,11 +1924,6 @@ mod tests {
             );
         }
     }
-    use crate::config::SnapshotterConfig;
-    use crate::store::SnapshotKind;
-    use std::collections::HashMap;
-    use std::time::Duration;
-    use tempfile::tempdir;
 
     fn test_controller(root: PathBuf) -> SystemController {
         let mut config = SnapshotterConfig::default();
