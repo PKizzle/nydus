@@ -59,6 +59,16 @@ borrow = false
 # fails (1-3600, default 120). Raise it on slow links; on the fanotify path a
 # reader stays blocked in the kernel this long when the backend stalls.
 # pending_fill_timeout_secs = 120
+# Seconds the fanotify path may take to reopen cache files without fanotify
+# events before failing with ETIMEDOUT (1-3600, default 10). Raise it when
+# opens on the cache filesystem are slow (docs/operations.md, "Timeouts of the
+# fanotify path").
+# reopen_timeout_secs = 10
+# Time limit of a node-view build, which blocks an image's first fanotify
+# mount: the base (1-3600 s, default 30) plus seconds per MiB of source
+# bootstrap (0-60, default 1). Raise them on slow storage or for large views.
+# node_view_timeout_secs = 30
+# node_view_timeout_secs_per_mib = 1
 
 # Optional cgroup v2 memory controls for the snapshotter and its in-process
 # daemons. The process remains in its systemd service cgroup. memory_high is

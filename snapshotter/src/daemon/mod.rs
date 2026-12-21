@@ -1791,13 +1791,16 @@ impl DaemonSupervisor {
     /// How this node runs `nydus-image node-view`: the auto-zran converter's binary and
     /// confinement, at normal priority since the image's first mount waits for it. `build_view`
     /// sets the writable dir.
-    fn node_viewer(&self) -> crate::local_accel::LocalAccelConfig {
-        crate::local_accel::LocalAccelConfig {
-            sched: crate::local_accel::SchedClass::Normal,
-            ..crate::auto_zran::local_accel_config(
-                &self.config.snapshotter.auto_zran,
-                Path::new(""),
-            )
+    fn node_viewer(&self) -> NodeViewer {
+        NodeViewer {
+            tool: crate::local_accel::LocalAccelConfig {
+                sched: crate::local_accel::SchedClass::Normal,
+                ..crate::auto_zran::local_accel_config(
+                    &self.config.snapshotter.auto_zran,
+                    Path::new(""),
+                )
+            },
+            cache: self.config.snapshotter.cache.clone(),
         }
     }
 
@@ -3962,10 +3965,12 @@ fn source_digest(src: &Path) -> io::Result<String> {
     Ok(hex::encode(Sha256::digest(fs::read(src)?)))
 }
 
-/// How long `nydus-image node-view` may take for a bootstrap of `size` bytes. It blocks the
+/// How this node runs `nydus-image node-view`, and how long a run may take. It blocks the
 /// image's first mount, and does a few passes over metadata only: well under a second per MiB.
-fn view_timeout(size: u64) -> Duration {
-    Duration::from_secs(30 + size / (1 << 20))
+struct NodeViewer {
+    tool: crate::local_accel::LocalAccelConfig,
+    /// `[snapshotter.cache]`, whose `node_view_timeout` bounds each run.
+    cache: crate::config::CacheConfig,
 }
 
 /// A node view checked in this process, in a file of the stage dir only this process wrote.
@@ -4022,7 +4027,7 @@ fn view_error(e: impl Into<anyhow::Error>, what: &str) -> NodeViewError {
 /// the fingerprints it stores must be exactly those this process computes from its chunk table,
 /// and a kernel mount must read it exactly.
 fn build_view(
-    viewer: &crate::local_accel::LocalAccelConfig,
+    viewer: &NodeViewer,
     src: &Path,
     stage_dir: &Path,
 ) -> std::result::Result<BuiltView, NodeViewError> {
@@ -4033,12 +4038,12 @@ fn build_view(
         .tempdir_in(stage_dir)
         .with_context(|| format!("failed to create a scratch dir in {}", stage_dir.display()))?;
     let output = scratch.path().join("bootstrap");
-    let viewer = crate::local_accel::LocalAccelConfig {
+    let tool = crate::local_accel::LocalAccelConfig {
         work_dir: scratch.path().to_path_buf(),
-        ..viewer.clone()
+        ..viewer.tool.clone()
     };
     let size = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-    crate::local_accel::node_view(&viewer, src, &output, view_timeout(size))?;
+    crate::local_accel::node_view(&tool, src, &output, viewer.cache.node_view_timeout(size))?;
     // Everything below reads this process's own copy, never the subprocess's scratch dir.
     let file = take_subprocess_output(&output, stage_dir)
         .map_err(|e| view_error(e, "cannot take the node view"))?;
@@ -4082,7 +4087,7 @@ static NO_VIEW_REPORTED: StdMutex<Option<HashSet<PathBuf>>> = StdMutex::new(None
 /// whether it staged a view: only a view, whose fingerprints the node computed, may join the
 /// page cache sharing domain.
 fn stage_mount_source(
-    viewer: &crate::local_accel::LocalAccelConfig,
+    viewer: &NodeViewer,
     src: &Path,
     stage_dir: &Path,
     want_view: bool,
@@ -5819,13 +5824,16 @@ mod tests {
         assert!(is_staged_copy(&src, &dst).is_err());
     }
 
-    fn viewer(nydus_image: &Path) -> crate::local_accel::LocalAccelConfig {
-        crate::local_accel::LocalAccelConfig {
-            nydus_image: nydus_image.to_path_buf(),
-            work_dir: PathBuf::new(),
-            sched: crate::local_accel::SchedClass::Normal,
-            nice: 0,
-            sandbox: false,
+    fn viewer(nydus_image: &Path) -> NodeViewer {
+        NodeViewer {
+            tool: crate::local_accel::LocalAccelConfig {
+                nydus_image: nydus_image.to_path_buf(),
+                work_dir: PathBuf::new(),
+                sched: crate::local_accel::SchedClass::Normal,
+                nice: 0,
+                sandbox: false,
+            },
+            cache: Default::default(),
         }
     }
 
