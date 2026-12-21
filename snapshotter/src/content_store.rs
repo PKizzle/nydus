@@ -617,24 +617,35 @@ impl ContentStoreClient {
 
     /// Add [`CRI_PINNED_LABEL`] to Image record `name`. The field mask names
     /// only that label, so the record's other labels and its target stay as
-    /// they are.
+    /// they are. The request still carries the record's current target:
+    /// containerd's Images.Update converts the whole request image before it
+    /// applies the mask and dereferences a missing target, which crashes
+    /// containerd (seen on 2.3.8).
     #[instrument(level = "debug", skip(self), err)]
     pub async fn images_pin(&self, name: &str) -> Result<()> {
+        let mut client = self.images();
+        let get = tonic::Request::new(GetImageRequest {
+            name: name.to_string(),
+        });
+        let mut image = client
+            .get(get)
+            .await
+            .map_err(|status| rpc_error(format_args!("Images.Get({name})"), status))?
+            .into_inner()
+            .image
+            .filter(|image| image.target.is_some())
+            .with_context(|| format!("image record {name} has no target"))?;
+        image
+            .labels
+            .insert(CRI_PINNED_LABEL.to_string(), CRI_PINNED_VALUE.to_string());
         let request = tonic::Request::new(UpdateImageRequest {
-            image: Some(Image {
-                name: name.to_string(),
-                labels: HashMap::from([(
-                    CRI_PINNED_LABEL.to_string(),
-                    CRI_PINNED_VALUE.to_string(),
-                )]),
-                ..Default::default()
-            }),
+            image: Some(image),
             update_mask: Some(prost_types::FieldMask {
                 paths: vec![format!("labels.{CRI_PINNED_LABEL}")],
             }),
             source_date_epoch: None,
         });
-        self.images()
+        client
             .update(request)
             .await
             .map(drop)
