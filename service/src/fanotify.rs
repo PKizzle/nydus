@@ -2691,20 +2691,16 @@ mod tests {
     const FIXTURE_BLOB: &str = "be7d77eeb719f70884758d1aa800ed0fb09d701aaec469964e9d54325f0d5fef";
 
     /// A work dir under `NYDUS_FANOTIFY_TEST_DIR` with the fixture blob as the backend, the
-    /// fixture bootstrap staged in `stage/`, and a blob cache manager over a fanotify cache there;
-    /// `None`, after printing SKIP, without that directory or fanotify pre-content support.
-    fn fanotify_fixture(id: &str) -> Option<(tempfile::TempDir, Arc<super::BlobCacheMgr>)> {
-        let base = fanotify_test_dir()?;
-        fanotify_fixture_borrowing(base.as_ref(), id, &[])
+    /// fixture bootstrap staged in `stage/`, and a blob cache manager over a fanotify cache there.
+    fn fanotify_fixture(id: &str) -> (tempfile::TempDir, Arc<super::BlobCacheMgr>) {
+        fanotify_fixture_borrowing(fanotify_test_dir().as_ref(), id, &[])
     }
 
-    /// `NYDUS_FANOTIFY_TEST_DIR`, or `None` after printing SKIP.
-    fn fanotify_test_dir() -> Option<std::ffi::OsString> {
-        let base = std::env::var_os("NYDUS_FANOTIFY_TEST_DIR");
-        if base.is_none() {
-            eprintln!("SKIP: set NYDUS_FANOTIFY_TEST_DIR to an ext4 directory and run as root");
-        }
-        base
+    /// The tests that use it are ignored, so a run that selects them must be able to run them:
+    /// it panics without `NYDUS_FANOTIFY_TEST_DIR` rather than pass without testing anything.
+    fn fanotify_test_dir() -> std::ffi::OsString {
+        std::env::var_os("NYDUS_FANOTIFY_TEST_DIR")
+            .expect("set NYDUS_FANOTIFY_TEST_DIR to an ext4 directory and run as root")
     }
 
     /// [`fanotify_fixture`] in a work dir under `base`, with a cache that borrows from the
@@ -2713,7 +2709,7 @@ mod tests {
         base: &std::path::Path,
         id: &str,
         borrow_from: &[String],
-    ) -> Option<(tempfile::TempDir, Arc<super::BlobCacheMgr>)> {
+    ) -> (tempfile::TempDir, Arc<super::BlobCacheMgr>) {
         use super::*;
 
         let root = env!("CARGO_MANIFEST_DIR");
@@ -2753,13 +2749,14 @@ mod tests {
         mgr.add_blob_entry(&entry).unwrap();
         // SAFETY: `fanotify_init` only takes integer flags; the result is checked and closed.
         let probe = unsafe { libc::fanotify_init(FAN_CLASS_PRE_CONTENT, 0) };
-        if probe < 0 {
-            eprintln!("SKIP: no fanotify pre-content support here");
-            return None;
-        }
+        assert!(
+            probe >= 0,
+            "no fanotify pre-content support here: {}",
+            std::io::Error::last_os_error()
+        );
         // SAFETY: `probe` is the descriptor just created and owned by nothing else.
         unsafe { libc::close(probe) };
-        Some((work, mgr))
+        (work, mgr)
     }
 
     /// Run one worker thread for `handler`, for `stop_workers` to join.
@@ -2814,12 +2811,11 @@ mod tests {
     /// workers fill it concurrently after it was verified, which may leave the stamp of the
     /// slower fill recorded; the seal at stop repairs that and records the cache as sealed.
     #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
     fn a_verified_cache_stays_verified_across_handlers() {
         use super::*;
 
-        let Some((work, mgr)) = fanotify_fixture("verified-across-handlers") else {
-            return;
-        };
+        let (work, mgr) = fanotify_fixture("verified-across-handlers");
         let (stage, mnt) = (work.path().join("stage"), work.path().join("mnt"));
         let (stage_s, mnt_s) = (stage.to_str().unwrap(), mnt.to_str().unwrap());
         let first = Arc::new(FanotifyHandler::new(stage_s, mnt_s, mgr.clone(), 2).unwrap());
@@ -2899,12 +2895,11 @@ mod tests {
     /// A failed handler seals nothing: whatever failed may have left its caches half-updated,
     /// so they stay unsealed and are rechecked after a reboot.
     #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
     fn a_failed_handler_leaves_its_caches_unsealed() {
         use super::*;
 
-        let Some((work, mgr)) = fanotify_fixture("failed-seal") else {
-            return;
-        };
+        let (work, mgr) = fanotify_fixture("failed-seal");
         let (stage, mnt) = (work.path().join("stage"), work.path().join("mnt"));
         let handler =
             FanotifyHandler::new(stage.to_str().unwrap(), mnt.to_str().unwrap(), mgr, 1).unwrap();
@@ -2934,15 +2929,14 @@ mod tests {
     /// that opened it unmarked the chunk is reported and left, and the blob stays unverified.
     ///
     /// Needs root, a >= 6.14 kernel and `NYDUS_FANOTIFY_TEST_DIR` on a file system with
-    /// pre-content marks (ext4); prints SKIP otherwise.
+    /// pre-content marks (ext4).
     #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
     fn takeover_revokes_a_corrupt_chunk_only_over_a_mount_that_opened_it_marked() {
         use super::*;
         use std::os::unix::fs::FileExt;
 
-        let Some((work, mgr)) = fanotify_fixture("takeover-revoke") else {
-            return;
-        };
+        let (work, mgr) = fanotify_fixture("takeover-revoke");
         let (stage, mnt) = (work.path().join("stage"), work.path().join("mnt"));
         let (stage_s, mnt_s) = (stage.to_str().unwrap(), mnt.to_str().unwrap());
         let first = Arc::new(FanotifyHandler::new(stage_s, mnt_s, mgr.clone(), 1).unwrap());
@@ -3006,27 +3000,22 @@ mod tests {
     /// an ordinary descriptor, but one for an ordinary read, which shows that it counts.
     ///
     /// Needs root, a >= 6.14 kernel and `NYDUS_FANOTIFY_TEST_DIR` on a file system with
-    /// pre-content marks (ext4); prints SKIP otherwise.
+    /// pre-content marks (ext4).
     #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
     fn borrowing_raises_no_event_on_a_marked_lender() {
         use super::*;
         use crate::fanotify_sys::{FAN_CLASS_PRE_CONTENT, FAN_PRE_ACCESS};
         use std::os::unix::fs::FileExt;
         use std::sync::atomic::AtomicUsize;
 
-        let Some(base) = fanotify_test_dir() else {
-            return;
-        };
+        let base = fanotify_test_dir();
         // Both images' work dirs sit in one directory, so each stage matches `<dir>/*/stage`.
         let dir = tempfile::TempDir::new_in(base).unwrap();
-        let Some((lender_work, lender_mgr)) =
-            fanotify_fixture_borrowing(dir.path(), "borrow-lender", &[])
-        else {
-            return;
-        };
+        let (lender_work, lender_mgr) =
+            fanotify_fixture_borrowing(dir.path(), "borrow-lender", &[]);
         let pattern = format!("{}/*/stage", dir.path().display());
-        let (work, mgr) =
-            fanotify_fixture_borrowing(dir.path(), "borrow-borrower", &[pattern]).unwrap();
+        let (work, mgr) = fanotify_fixture_borrowing(dir.path(), "borrow-borrower", &[pattern]);
         let serve = |work: &tempfile::TempDir, mgr: Arc<BlobCacheMgr>, prime: bool| {
             let (stage, mnt) = (work.path().join("stage"), work.path().join("mnt"));
             let handler = Arc::new(
@@ -3151,17 +3140,16 @@ mod tests {
     /// not a fanotify group alone.
     ///
     /// Needs root, a >= 6.14 kernel and `NYDUS_FANOTIFY_TEST_DIR` on a file system with
-    /// pre-content marks (ext4); prints SKIP otherwise.
+    /// pre-content marks (ext4).
     #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
     fn a_dead_readers_event_is_denied_by_the_sweep() {
         use super::*;
         use crate::fanotify_sys::{FAN_CLASS_PRE_CONTENT, FAN_PRE_ACCESS};
         use std::sync::mpsc::Receiver;
         use std::time::Duration;
 
-        let Some(base) = fanotify_test_dir() else {
-            return;
-        };
+        let base = fanotify_test_dir();
         let dir = tempfile::TempDir::new_in(base).unwrap();
         // SAFETY: `fanotify_init` only takes integer flags; the result is checked.
         let raw = unsafe {
