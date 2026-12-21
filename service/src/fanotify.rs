@@ -258,8 +258,8 @@ impl ResponseCounts {
 }
 
 /// The response counts of every live handler, with its mountpoint.
-static RESPONSE_COUNTS: LazyLock<Mutex<Vec<(PathBuf, Weak<ResponseCounts>)>>> =
-    LazyLock::new(Default::default);
+type ResponseRegistry = Mutex<Vec<(PathBuf, Weak<ResponseCounts>)>>;
+static RESPONSE_COUNTS: LazyLock<ResponseRegistry> = LazyLock::new(Default::default);
 
 /// One row of [`response_counts`]: the handler's mountpoint, the verdict (`allow`, `deny`, or
 /// `deny_failed` for a handler that failed and denies everything), the errno name of a denial
