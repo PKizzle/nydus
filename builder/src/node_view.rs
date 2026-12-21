@@ -68,24 +68,12 @@ pub fn build_node_view(source: &Path, target: &Path, config: Arc<ConfigV2>) -> R
     }
 
     // The fingerprints are computed from the view as written, so a first pass lays it out
-    // without any; the second adds them, which moves inodes but no chunk.
+    // without any; the second adds them, which moves inodes but no chunk. The view is not
+    // checked here: whoever mounts it runs `kernel_layout::check_node_view` on its own copy,
+    // which recomputes the fingerprints from the final layout and refuses any other.
     dump_view(&rs, target, &HashMap::new())?;
-    let (regular_files, fingerprints) = node_fingerprints(target, config.clone())?;
+    let (regular_files, fingerprints) = node_fingerprints(target, config)?;
     dump_view(&rs, target, &fingerprints)?;
-    let (view, _) = RafsSuper::load_from_file(target, config, false)
-        .with_context(|| format!("failed to load the node view {}", target.display()))?;
-    let (_, written) = kernel_layout::node_fingerprints(&view, target)?;
-    ensure!(
-        written == fingerprints,
-        "the fingerprinted view of {} reads differently from its plain layout",
-        source.display()
-    );
-    kernel_layout::check_node_view(&view, target).with_context(|| {
-        format!(
-            "the node view of {} stores other fingerprints",
-            source.display()
-        )
-    })?;
     Ok(NodeView {
         regular_files,
         fingerprinted: fingerprints.len(),
@@ -209,6 +197,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let target = dir.path().join("view");
         let view = build_node_view(source, &target, crate::test_config()).unwrap();
+        // What the snapshotter checks before it mounts a view: the builder must pass it.
+        kernel_layout::check_node_view(&load(&target), &target).unwrap();
         (target, view, dir)
     }
 
@@ -459,6 +449,7 @@ mod tests {
 
         let target = dir.path().join("view");
         build_node_view(&source, &target, crate::test_config()).unwrap();
+        kernel_layout::check_node_view(&load(&target), &target).unwrap();
         let fps = fingerprints(&target);
         assert!(!fps.contains_key(Path::new("/f")), "{fps:?}");
         assert!(!fps.contains_key(Path::new("/g")), "{fps:?}");
