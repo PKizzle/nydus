@@ -1214,7 +1214,8 @@ pub trait BlobObject: AsRawFd {
     /// Get base offset to read blob from the fd returned by `as_raw_fd()`.
     fn base_offset(&self) -> u64;
 
-    /// Check whether all data of the blob object is ready.
+    /// Check whether all data of the blob object is ready: every chunk, or for a cache that
+    /// validates against bootstrap digests, every chunk a bootstrap references.
     fn is_all_data_ready(&self) -> bool;
 
     /// Fetch data from storage backend covering compressed blob range [offset, offset + size).
