@@ -76,6 +76,7 @@ spec:
             - { name: RUNTIME, value: "{{ .Values.containerd.install.runtime }}" }
             - { name: SNAPSHOTTER_MODE, value: "{{ .Values.snapshotterMode }}" }
             - { name: SNAPSHOTTER_ADDRESS, value: "{{ .Values.config.address }}" }
+            - { name: REMAP_IDS, value: "{{ .Values.userNamespaces.remapIds }}" }
             - { name: RUNTIME_HANDLER, value: "{{ .Values.runtimeClass.handler }}" }
             - { name: AUTO_RESTART, value: "{{ .Values.containerd.install.autoRestart }}" }
             - { name: RESTART_UNIT, value: "{{ .Values.containerd.install.restartUnit }}" }

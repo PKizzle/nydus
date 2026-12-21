@@ -22,6 +22,10 @@ root = "/var/lib/containerd-nydus"
 # [proxy_plugins."nydus"] table.
 address = "/run/containerd-nydus/containerd-nydus-grpc.sock"
 cleanup_on_close = true
+# Idmap the mounts of user-namespaced (`hostUsers: false`) containers instead of letting
+# containerd chown a copy of the image. Only together with capabilities = ["remap-ids"] in
+# containerd's [proxy_plugins."nydus"] table; see docs/quickstart-containerd.md.
+remap_ids = false
 
 [snapshotter.daemon]
 # "none", "restart", or "failover" (default). failover parks each mount's
