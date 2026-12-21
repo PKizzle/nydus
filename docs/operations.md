@@ -342,9 +342,14 @@ done
 ```
 
 Run it right after the rollout and again at the end of the soak: errors that need page-cache
-eviction to show can take hours.
+eviction to show can take hours. It reads every byte, so it fully materialises lazily served
+images (network, disk and time for each); its stderr is left in `/tmp/read-<pid>.err`, so
+remove those files afterwards.
 
-**Soak for at least 24 hours**, then roll out to the rest. Roll back if any of these appears on
+**Soak for at least 24 hours**, then roll out to the rest: either delete the remaining nodes'
+pods the same way, one node at a time, or switch back with `helm upgrade ... --reuse-values
+--set daemonset.updateStrategy.type=RollingUpdate`, which rolls them. `--reuse-values` keeps
+`OnDelete` until it is set back, so later upgrades would otherwise reach no node. Roll back if any of these appears on
 a canary:
 
 - `nydus_snapshotter_dead_mounts` or `snapshotter_auto_accel_live_blobs_missing` above 0;
