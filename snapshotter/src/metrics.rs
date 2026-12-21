@@ -806,7 +806,7 @@ fn render_containerd_reachable(out: &mut String, reachable: Option<bool>) {
     }
 }
 
-/// Render the fanotify permission responses of every live daemon, summed per daemon slug (the
+/// Render the fanotify permission responses of every daemon this process ran, summed per slug (the
 /// directory above its mountpoint). Series that are still zero are left out.
 #[cfg(target_os = "linux")]
 fn render_fanotify_responses(out: &mut String, rows: Vec<nydus_service::fanotify::ResponseCount>) {
@@ -1040,7 +1040,7 @@ mod tests {
                 (mnt("a"), "allow", "", 5),
                 (mnt("a"), "deny", "EIO", 2),
                 (mnt("a"), "deny", "ENOSPC", 0),
-                // A healed daemon's old and new handler, for a moment both live.
+                // Two mountpoints under one slug are summed.
                 (mnt("a"), "deny", "EIO", 1),
                 (mnt("b"), "deny_failed", "EIO", 7),
             ],

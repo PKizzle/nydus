@@ -29,7 +29,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, LazyLock, Mutex, RwLock, Weak};
+use std::sync::{Arc, Barrier, LazyLock, Mutex, RwLock};
 
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token, Waker};
@@ -232,7 +232,7 @@ const DENY_ERRNOS: [(libc::c_int, &str); 3] = [
     (libc::EDQUOT, "EDQUOT"),
 ];
 
-/// How many permission events one handler answered, by verdict.
+/// How many permission events the handlers of one mountpoint answered, by verdict.
 #[derive(Default)]
 struct ResponseCounts {
     allowed: AtomicU64,
@@ -257,8 +257,10 @@ impl ResponseCounts {
     }
 }
 
-/// The response counts of every live handler, with its mountpoint.
-type ResponseRegistry = Mutex<Vec<(PathBuf, Weak<ResponseCounts>)>>;
+/// The response counts of every mountpoint a handler of this process served. A handler that
+/// replaces another on the same mountpoint (a heal, a takeover, a restart of the image) counts
+/// on from where the last one stopped, so the counts only ever grow.
+type ResponseRegistry = Mutex<HashMap<PathBuf, Arc<ResponseCounts>>>;
 static RESPONSE_COUNTS: LazyLock<ResponseRegistry> = LazyLock::new(Default::default);
 
 /// One row of [`response_counts`]: the handler's mountpoint, the verdict (`allow`, `deny`, or
@@ -266,16 +268,12 @@ static RESPONSE_COUNTS: LazyLock<ResponseRegistry> = LazyLock::new(Default::defa
 /// (empty for `allow`), and how many events got that answer.
 pub type ResponseCount = (PathBuf, &'static str, &'static str, u64);
 
-/// How many permission events each live handler of this process answered, by verdict and
-/// errno. Counts start at zero for each handler, so a replaced handler starts over.
+/// How many permission events the handlers of each mountpoint answered in this process, by
+/// verdict and errno. A mountpoint stays listed, with its last counts, once its handler is gone.
 pub fn response_counts() -> Vec<ResponseCount> {
-    let mut registry = RESPONSE_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
-    registry.retain(|(_, counts)| counts.strong_count() > 0);
+    let registry = RESPONSE_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
     let mut rows = Vec::new();
     for (mountpoint, counts) in registry.iter() {
-        let Some(counts) = counts.upgrade() else {
-            continue;
-        };
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
         rows.push((mountpoint.clone(), "allow", "", load(&counts.allowed)));
         for ((_, name), denied) in DENY_ERRNOS.iter().zip(&counts.denied) {
@@ -390,7 +388,8 @@ pub struct FanotifyHandler {
     device_blobs: Vec<PathBuf>,
     /// EROFS `domain_id` to mount with `inode_share`, from the blobs' fanotify cache config.
     inode_share_domain: Option<String>,
-    /// Every answer this handler wrote, by verdict; listed by [`response_counts`].
+    /// Every answer the handlers of this mountpoint wrote, by verdict; listed by
+    /// [`response_counts`].
     responses: Arc<ResponseCounts>,
 }
 
@@ -1031,12 +1030,12 @@ impl FanotifyHandler {
             device_blobs.push(device_path);
         }
 
-        let responses = Arc::new(ResponseCounts::default());
-        {
-            let mut registry = RESPONSE_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
-            registry.retain(|(_, counts)| counts.strong_count() > 0);
-            registry.push((mp.to_path_buf(), Arc::downgrade(&responses)));
-        }
+        let responses = RESPONSE_COUNTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(mp.to_path_buf())
+            .or_default()
+            .clone();
         Ok(FanotifyHandler {
             responses,
             active: AtomicBool::new(true),
@@ -3481,12 +3480,16 @@ mod tests {
         assert_eq!(counts("deny_failed", "EIO"), Some(1));
         let mountpoint = h.handler.mountpoint().to_path_buf();
         h.stop();
-        assert!(
+        let after_stop = |verdict: &str, errno: &str| {
             super::response_counts()
-                .iter()
-                .all(|(mnt, ..)| *mnt != mountpoint),
-            "a dropped handler is no longer listed"
-        );
+                .into_iter()
+                .find(|(mnt, v, e, _)| *mnt == mountpoint && *v == verdict && *e == errno)
+                .map(|(_, _, _, count)| count)
+        };
+        // The mountpoint keeps its counts once its handler is gone, so a handler replacing it
+        // counts on instead of starting the series over.
+        assert_eq!(after_stop("allow", ""), Some(1));
+        assert_eq!(after_stop("deny", "EIO"), Some(1));
     }
 
     /// `FAN_Q_OVERFLOW` fails the whole handler: no worker serves the stream afterwards.
