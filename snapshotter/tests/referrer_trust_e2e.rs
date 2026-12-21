@@ -1,7 +1,7 @@
 //! Referrer trust end-to-end against a live OCI registry: detection, cosign
 //! signature verification, subject and blob binding, then materialization.
 //!
-//! Skipped unless both are set:
+//! Ignored; misc/referrer/trust-e2e.sh runs it with both set:
 //!   REFERRER_E2E_REGISTRY  plain-HTTP registry, e.g. 127.0.0.1:5000
 //!   NYDUS_IMAGE            nydus-image binary that builds the bootstrap
 //!
@@ -85,14 +85,10 @@ fn rejected(result: anyhow::Result<std::path::PathBuf>, why: &str) {
 }
 
 #[test]
+#[ignore = "needs a registry and NYDUS_IMAGE; run misc/referrer/trust-e2e.sh"]
 fn referrer_is_served_only_when_signed_by_a_trusted_key_and_bound() {
-    let (Ok(registry), Ok(nydus_image)) = (
-        std::env::var("REFERRER_E2E_REGISTRY"),
-        std::env::var("NYDUS_IMAGE"),
-    ) else {
-        eprintln!("skip: set REFERRER_E2E_REGISTRY and NYDUS_IMAGE");
-        return;
-    };
+    let registry = std::env::var("REFERRER_E2E_REGISTRY").expect("REFERRER_E2E_REGISTRY unset");
+    let nydus_image = std::env::var("NYDUS_IMAGE").expect("NYDUS_IMAGE unset");
     let repo = "trust/app".to_string();
     let work = tempfile::tempdir().unwrap();
     let (bootstrap, data) = build_nydus_image(&nydus_image, work.path());
