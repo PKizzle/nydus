@@ -2889,6 +2889,12 @@ impl DaemonSupervisor {
 
         let mut restored = 0;
         for (slug, fds) in &stored {
+            // Every takeover runs before READY, like the rebuilds after it.
+            if let Err(e) =
+                crate::fdstore::notify_extend_timeout(takeover_budget(self.startup_timeout))
+            {
+                warn!(error = %e, "sd_notify EXTEND_TIMEOUT_USEC failed");
+            }
             let Some(record) = by_slug.get(slug.as_str()) else {
                 if reclaim.contains(&slug.as_str()) {
                     warn!(
@@ -3980,6 +3986,12 @@ fn view_timeout(size: u64) -> Duration {
 fn rebuild_budget(bootstrap: &Path) -> Duration {
     let size = fs::metadata(bootstrap).map_or(0, |m| m.len());
     view_timeout(size) + Duration::from_secs(60)
+}
+
+/// Start time `restore_from_store` asks systemd for before taking over one preserved fd: the
+/// wait for the adopted daemon to run plus a minute for the rest of the takeover.
+fn takeover_budget(startup_timeout: Duration) -> Duration {
+    startup_timeout + Duration::from_secs(60)
 }
 
 /// A node view checked in this process, in a file of the stage dir only this process wrote.
@@ -5704,6 +5716,14 @@ mod tests {
             rebuild_budget(&dir.path().join("missing")),
             Duration::from_secs(90)
         );
+    }
+
+    #[test]
+    fn takeover_budget_covers_the_wait_for_the_adopted_daemon() {
+        let startup_timeout = DaemonSupervisor::new(SnapshotterConfig::default()).startup_timeout;
+        let budget = takeover_budget(startup_timeout);
+        assert!(budget > startup_timeout, "{budget:?}");
+        assert_eq!(budget, startup_timeout + Duration::from_secs(60));
     }
 
     #[test]

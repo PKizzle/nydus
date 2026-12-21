@@ -116,6 +116,10 @@ pub fn notify_extend_timeout(budget: std::time::Duration) -> Result<bool> {
     Ok(true)
 }
 
+/// Start time asked for before a startup step that is not counted per record: the orphaned
+/// mount sweep and opening the snapshot store (a legacy store migration included).
+pub const STARTUP_STEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
+
 fn extend_timeout_payload(budget: std::time::Duration) -> String {
     format!("EXTEND_TIMEOUT_USEC={}\n", budget.as_micros())
 }
