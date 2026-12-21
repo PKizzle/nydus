@@ -97,8 +97,16 @@ timeout 300 nydusify convert \
     --nydus-image /usr/local/bin/nydus-image \
     --work-dir "$WORK_DIR"
 container=$(timeout 300 $NERDCTL run -d --net=none "$FIXTURE_NYDUS" sleep 600)
-# Served through the configured driver: a daemon mount of the expected type.
-grep -E " $SNAPSHOTTER_ROOT/daemons/[^/ ]+/mnt $FSTYPE " /proc/self/mounts
+# Served through the configured driver: a daemon mount of the expected type,
+# which ignores setuid bits and device nodes in the image.
+daemon_mounts=$(grep -E " $SNAPSHOTTER_ROOT/daemons/[^/ ]+/mnt $FSTYPE " /proc/self/mounts)
+echo "$daemon_mounts"
+for flag in nosuid nodev; do
+    if echo "$daemon_mounts" | awk '{ print "," $4 "," }' | grep -v ",$flag,"; then
+        echo "a daemon mount lacks $flag" >&2
+        exit 1
+    fi
+done
 output=$(timeout 60 $NERDCTL exec "$container" cat /etc/alpine-release)
 echo "$output" | grep -q "^3\.20"
 timeout 300 $NERDCTL exec "$container" sh -c "$CHECKSUMS" > "$WORK_DIR/nydus.sha256"
