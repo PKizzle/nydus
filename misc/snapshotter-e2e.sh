@@ -160,10 +160,18 @@ if [ -n "${AUTO_ACCEL_FIXTURE:-}" ]; then
     ! $CTR images ls | grep -F "$record" | grep -q 'io.cri-containerd.pinned='
     containerd_pid=$(pidof containerd)
     test -n "$containerd_pid"
-    timeout 120 sh -c "until $CTR images ls | grep -F '$record' | grep -q 'io.cri-containerd.pinned=pinned'; do sleep 2; done"
-    sleep "${RECON_PASS_SECONDS:-15}"
-    test "$(pidof containerd)" = "$containerd_pid"
-    timeout 10 $CTR version
+    pin_check() {
+        timeout 120 sh -c "until $CTR images ls | grep -F '$record' | grep -q 'io.cri-containerd.pinned=pinned'; do sleep 2; done" &&
+            sleep "${RECON_PASS_SECONDS:-15}" &&
+            test "$(pidof containerd)" = "$containerd_pid" &&
+            timeout 10 $CTR version
+    }
+    if ! pin_check; then
+        # A containerd crash shows only in its own log.
+        [ -n "${CONTAINERD_LOG:-}" ] && tail -n 60 "$CONTAINERD_LOG"
+        echo "containerd did not survive the sidecar pin pass" >&2
+        exit 1
+    fi
 fi
 
 # --- 6. teardown leaves no residue ------------------------------------------

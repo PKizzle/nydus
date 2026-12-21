@@ -116,4 +116,4 @@ containerd --config /etc/containerd/config.toml > "$LOGS/containerd.log" 2>&1 & 
 timeout 60 sh -c 'until ctr version >/dev/null 2>&1; do sleep 1; done'
 
 # k8s.io, the CRI namespace: containerd's CRI plugin handles its image events, as on a node.
-CONTAINERD_NAMESPACE=k8s.io FS_DRIVER=fanotify FIXTURES_STAGED=1 bash "$HERE/snapshotter-e2e.sh"
+CONTAINERD_LOG="$LOGS/containerd.log" CONTAINERD_NAMESPACE=k8s.io FS_DRIVER=fanotify FIXTURES_STAGED=1 bash "$HERE/snapshotter-e2e.sh"
