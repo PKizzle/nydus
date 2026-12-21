@@ -843,7 +843,7 @@ fn render_fanotify_responses(out: &mut String, rows: Vec<nydus_service::fanotify
     }
     let _ = writeln!(
         out,
-        "# HELP {NAME} Fanotify pre-content events answered, by daemon slug, verdict (allow; deny; deny_failed, by a failed handler) and errno of a denial."
+        "# HELP {NAME} Fanotify pre-content events answered, by daemon slug, verdict (allow; deny; deny_failed, by a failed handler or takeover) and errno of a denial."
     );
     let _ = writeln!(out, "# TYPE {NAME} counter");
     for ((slug, verdict, errno), count) in by_slug {
