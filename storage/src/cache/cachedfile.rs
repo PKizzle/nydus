@@ -1762,6 +1762,20 @@ impl BlobObject for FileCacheEntry {
     }
 }
 
+/// What a fill that claimed none of the `count` chunks from `start` did: nothing when they are
+/// all ready, or wait for the fills of others that hold them.
+fn unclaimed_outcome(
+    bitmap: &dyn RangeMap<I = u32>,
+    start: u32,
+    count: u32,
+) -> StorageResult<FillOutcome> {
+    Ok(if bitmap.is_range_ready(start, count)? {
+        FillOutcome::Ready
+    } else {
+        FillOutcome::Waited
+    })
+}
+
 impl FileCacheEntry {
     /// Fetch `chunks`, which have consecutive indexes. With bootstrap digests, chunks no
     /// bootstrap references are left out: they would fail validation, and a fill must not fail
@@ -1799,7 +1813,7 @@ impl FileCacheEntry {
         let count = chunks.len() as u32;
         let owner = PendingOwner::new();
         let pending = match bitmap.check_range_ready_and_mark_pending(chunk_index, count, owner)? {
-            None => return Ok(FillOutcome::Waited),
+            None => return unclaimed_outcome(bitmap, chunk_index, count),
             Some(v) => v,
         };
 
@@ -1814,9 +1828,9 @@ impl FileCacheEntry {
         for chunk_id in pending.iter() {
             status.pending[(*chunk_id - chunk_index) as usize] = true;
         }
-        // Chunks this call claimed are its own fill; chunks others claimed are waited for.
+        // Chunks this call claimed are its own fill.
         let mut outcome = if pending.is_empty() {
-            FillOutcome::Waited
+            unclaimed_outcome(bitmap, chunk_index, count)?
         } else {
             FillOutcome::Filled { bytes: 0 }
         };
@@ -1874,12 +1888,13 @@ impl FileCacheEntry {
                             .iter()
                             .zip(&mut status.pending[start_idx..=end_idx])
                         {
+                            // Read from the backend whether this call claimed it or not.
+                            outcome = outcome.and(FillOutcome::Filled {
+                                bytes: chunk.uncompressed_size() as u64,
+                            });
                             if *pending {
                                 self.update_chunk_persist_status(chunk.as_ref(), &res, owner);
                                 *pending = false;
-                                outcome = outcome.and(FillOutcome::Filled {
-                                    bytes: chunk.uncompressed_size() as u64,
-                                });
                             }
                         }
                     } else {
@@ -1899,6 +1914,10 @@ impl FileCacheEntry {
                                 Some(Ok(v)) => v,
                             };
                             self.backend_served.store(true, Ordering::Release);
+                            // Decoded from the backend whether this call claimed it or not.
+                            outcome = outcome.and(FillOutcome::Filled {
+                                bytes: chunk.uncompressed_size() as u64,
+                            });
 
                             if *pending {
                                 if self.dio_enabled {
@@ -1907,9 +1926,6 @@ impl FileCacheEntry {
                                 let _ =
                                     self.persist_chunk_data(chunk.as_ref(), buf.as_ref(), owner);
                                 *pending = false;
-                                outcome = outcome.and(FillOutcome::Filled {
-                                    bytes: chunk.uncompressed_size() as u64,
-                                });
                             }
                         }
                     }
@@ -3629,6 +3645,25 @@ mod tests {
 
         let c_end = blob_cci.get_compressed_end(&batch_chunk).unwrap();
         assert_eq!(c_end, 0x2000);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
+    fn a_fill_that_claims_nothing_found_its_chunks_ready_or_waited() {
+        use crate::cache::state::{BlobStateMap, IndexedChunkMap};
+        use tempfile::TempDir;
+
+        let tmpdir = TempDir::new().unwrap();
+        let path = tmpdir.path().join("blob-state");
+        let map = BlobStateMap::from(
+            IndexedChunkMap::new(path.as_os_str().to_str().unwrap(), 4, false).unwrap(),
+        );
+        map.set_range_ready_and_clear_pending(0, 2).unwrap();
+        assert_eq!(unclaimed_outcome(&map, 0, 2).unwrap(), FillOutcome::Ready);
+        // Chunks another fill holds are waited for.
+        map.check_range_ready_and_mark_pending(2, 2, PendingOwner::new())
+            .unwrap();
+        assert_eq!(unclaimed_outcome(&map, 0, 4).unwrap(), FillOutcome::Waited);
     }
 
     #[test]
