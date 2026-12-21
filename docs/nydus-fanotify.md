@@ -109,6 +109,19 @@ cannot be revoked without serving a hole: it is logged as an error with blob and
 bytes stay served until the image is mounted again. On-disk corruption of a verified, unmarked
 blob therefore needs a remount.
 
+A punched chunk must be re-marked on every group that serves the cache file, and a handler can
+re-mark only its own. Another mount of the same file (standalone daemons sharing a cache dir; the
+snapshotter gives every image its own) could have opened it unmarked, or its group could have
+dropped its mark once that blob was complete, and it would read the hole as zeros. So every mount
+enters itself in the file's mount registry (`<blob_id>.blob.data.mount-<unique mount id>`, holding
+the mountpoint) before it opens the file, and each handler serving it keeps that entry locked shared.
+A revocation locks the registry (`<blob_id>.blob.data.mounts.lock`) through its punch and does not
+punch while any other mount's entry is live: still held by a handler, or naming a mount still at
+its mountpoint, as during a takeover. A mount made meanwhile re-checks under the same lock and
+marks a blob that is no longer complete and verified. Entries of mounts that are gone are removed.
+The registry assumes every mount of the file is made by a release that has it, in one mount
+namespace.
+
 When every ready chunk has passed, the chunk map header records the file as verified, which
 `BlobObject::is_data_verified` and `FanotifyHandler::is_blob_verified` report (one `fstat` and a few
 atomic loads). The record holds only while the header's count of ready chunks matches the bitmap

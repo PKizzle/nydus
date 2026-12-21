@@ -106,7 +106,7 @@ Against this fork, v3 is a large capability regression (v3 column as of `02156de
 | digesters | blake3, sha256 | `{blake3, none}` |
 | hot upgrade / takeover | yes | none — start/SIGTERM/exit |
 | multi-image per daemon | yes | one process, one image |
-| cache invalidation | `invalidate()` (revoke chunk map, then punch) | none |
+| chunk revocation | verifier re-arms, revokes the ready bit, then punches | none |
 | chunk dictionary / cross-layer dedup | yes | explicit non-goal |
 
 The zran gap is the decisive one. v3's `nydus build` accepts only a directory
@@ -197,9 +197,9 @@ Worth knowing so these do not get "fixed" toward v3's behaviour:
 Ranked. None of these require adopting v3's format.
 
 1. **Skip arming fully-ready blobs — done.** A blob's mark is dropped once its cache is complete,
-   restoring kernel readahead, and `FanotifyHandler::invalidate` re-arms the mark as step 0 before
-   revoking readiness and discarding bytes (`invalidation_rearms_and_revokes_readiness_before_discarding_bytes`
-   pins the order). v3 reached the same design independently at beta.
+   restoring kernel readahead, and the verifier's revocation re-arms the mark before revoking
+   readiness and discarding bytes, and only while no other mount serves the cache file. v3 reached
+   the same design independently at beta.
 2. **Request coalescing** on `(blob, aligned_range)`. Container start has many tasks paging the same
    library; today each faulting reader issues its own `fetch_range_uncompressed`.
 3. **Chunk/group decoupling.** v3 separates the dedup unit (`chunk_block_bits`, BLAKE3, 1 MiB) from
