@@ -2357,15 +2357,39 @@ pub struct DenyingGroup {
 }
 
 impl DenyingGroup {
-    /// Start denying the events of `group`.
+    /// Start denying the events of `group`. Fails, leaving `group` untouched, when it is not a
+    /// fanotify group: answering a descriptor of another kind would parse its bytes as events
+    /// and close and write to whatever descriptors they name.
     pub fn spawn(group: OwnedFd) -> Result<Self> {
+        let link = std::fs::read_link(format!("/proc/self/fd/{}", group.as_raw_fd()))?;
+        if link.as_os_str() != "anon_inode:[fanotify]" {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("fanotify: {} is not a fanotify group", link.display()),
+            ));
+        }
+        Self::spawn_unchecked(group)
+    }
+
+    fn spawn_unchecked(group: OwnedFd) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let thread = std::thread::Builder::new()
             .name("fanotify-deny".into())
             .spawn(move || {
+                let mut failing = None;
                 while !stopping.load(Ordering::Acquire) {
-                    deny_ready_events(group.as_raw_fd(), 100);
+                    match deny_ready_events(group.as_raw_fd(), 100) {
+                        Ok(_) => failing = None,
+                        Err(e) => {
+                            // Logged once per errno; the pause keeps a broken group from spinning.
+                            if failing != e.raw_os_error() {
+                                error!("fanotify: cannot read a denying group's events: {e}");
+                                failing = e.raw_os_error();
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    }
                 }
                 group
             })?;
@@ -2381,29 +2405,43 @@ impl Drop for DenyingGroup {
         self.stop.store(true, Ordering::Release);
         if let Some(Ok(group)) = self.thread.take().map(|thread| thread.join()) {
             // Whatever was raised after the thread's last poll; the group closes after this.
-            while deny_ready_events(group.as_raw_fd(), 0) > 0 {}
+            while matches!(deny_ready_events(group.as_raw_fd(), 0), Ok(n) if n > 0) {}
         }
     }
 }
 
 /// Wait up to `timeout_ms` for `group` to become readable, then deny and close every event of
-/// one read of it. Returns how many events were denied.
-fn deny_ready_events(group: RawFd, timeout_ms: libc::c_int) -> usize {
+/// one read of it. Returns how many events were denied; an error is the kernel's, raw.
+fn deny_ready_events(group: RawFd, timeout_ms: libc::c_int) -> Result<usize> {
     let mut ready = libc::pollfd {
         fd: group,
         events: libc::POLLIN,
         revents: 0,
     };
     // SAFETY: `ready` is one valid `pollfd`.
-    if unsafe { libc::poll(&mut ready, 1, timeout_ms) } <= 0 {
-        return 0;
+    match unsafe { libc::poll(&mut ready, 1, timeout_ms) } {
+        0 => return Ok(0),
+        n if n < 0 => {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::EINTR) => Ok(0),
+                _ => Err(err),
+            };
+        }
+        _ if ready.revents & libc::POLLNVAL != 0 => {
+            return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+        }
+        _ => {}
     }
     let mut buf = vec![0u8; EVENT_BUF_SIZE];
     // SAFETY: `buf` is writable for `buf.len()` bytes; one read after POLLIN does not block.
     let n = unsafe { libc::read(group, buf.as_mut_ptr().cast(), buf.len()) };
-    if n <= 0 {
-        // EMFILE/ENFILE/ENOMEM are transient; the next poll retries.
-        return 0;
+    if n < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::EINTR | libc::EAGAIN) => Ok(0),
+            _ => Err(err),
+        };
     }
     let mut denied = 0;
     for_each_parsable_event(&buf[..n as usize], |meta, _| {
@@ -2413,9 +2451,14 @@ fn deny_ready_events(group: RawFd, timeout_ms: libc::c_int) -> usize {
             // SAFETY: the read handed this event fd to us, to be answered and closed once.
             unsafe { libc::close(event_fd) };
             denied += 1;
+        } else if meta.mask & FAN_Q_OVERFLOW != 0 {
+            error!(
+                "fanotify: a denying group's queue overflowed; the kernel allowed the events it \
+                 dropped, which may have served zeros"
+            );
         }
     });
-    denied
+    Ok(denied)
 }
 
 /// Walk an untrusted event buffer the way the worker does, extracting each record's range, and
@@ -3736,6 +3779,18 @@ mod tests {
         assert_eq!(walk_deniable_events(&buf), vec![7, 9]);
     }
 
+    /// Only a fanotify group is denied: another descriptor parked under the same name, such as
+    /// `/dev/fuse`, would have its bytes parsed as events naming descriptors to close.
+    #[test]
+    fn a_denying_group_refuses_a_descriptor_that_is_not_a_fanotify_group() {
+        let not_a_group: OwnedFd = File::open("/dev/null").unwrap().into();
+        let refused = DenyingGroup::spawn(not_a_group);
+        assert_eq!(
+            refused.err().map(|e| e.kind()),
+            Some(ErrorKind::InvalidInput)
+        );
+    }
+
     #[test]
     fn a_denying_group_answers_an_event_queued_before_it_drops() {
         let mut fds = [0; 2];
@@ -3754,7 +3809,7 @@ mod tests {
         // The event fd the deny closes: a descriptor of this process, as a read hands it over.
         let event_fd = std::os::fd::IntoRawFd::into_raw_fd(File::open("/dev/null").unwrap());
         let event = event_header(event_fd, FAN_PRE_ACCESS, 0);
-        let denying = DenyingGroup::spawn(group).unwrap();
+        let denying = DenyingGroup::spawn_unchecked(group).unwrap();
         // SAFETY: `event` is readable for its length.
         let sent = unsafe { libc::write(peer.as_raw_fd(), event.as_ptr().cast(), event.len()) };
         assert_eq!(sent, event.len() as isize);
