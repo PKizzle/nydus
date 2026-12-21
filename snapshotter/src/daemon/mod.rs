@@ -4029,7 +4029,6 @@ fn build_view(
     source_digest: String,
     stage_dir: &Path,
 ) -> std::result::Result<BuiltView, NodeViewError> {
-    let started = std::time::Instant::now();
     let scratch = tempfile::Builder::new()
         .prefix("view.")
         .tempdir_in(stage_dir)
@@ -4054,26 +4053,16 @@ fn build_view(
     let config = Arc::new(nydus_api::ConfigV2::default());
     let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(&path, config, false)
         .map_err(|e| view_error(e, "the node view does not load"))?;
-    let fingerprinted =
-        nydus_rafs::metadata::kernel_layout::check_node_view(&rs, &path).map_err(|e| {
-            view_error(
-                e,
-                "the node view stores other fingerprints than its chunks give",
-            )
-        })?;
+    nydus_rafs::metadata::kernel_layout::check_node_view(&rs, &path).map_err(|e| {
+        view_error(
+            e,
+            "the node view stores other fingerprints than its chunks give",
+        )
+    })?;
     match source_unfit(FsDriverType::Fanotify, &path, nydus_utils::host_page_size())
         .map_err(|e| view_error(e, "cannot check the node view"))?
     {
-        None => {
-            info!(
-                source = %src.display(),
-                size,
-                fingerprinted,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "built and checked the node view"
-            );
-            Ok(view)
-        }
+        None => Ok(view),
         Some(Unfit::Final(r) | Unfit::Layout(r)) => Err(NodeViewError::Refused(format!(
             "the node view is unfit for a kernel mount: {r}"
         ))),
