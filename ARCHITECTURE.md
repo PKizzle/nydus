@@ -118,7 +118,7 @@ A **reconciler loop** (`snapshotter/src/recon/`) scans the snapshot DB periodica
 
 ### 5. Hot Upgrade via FD Passing
 
-A restart of the binary (upgrade, crash, `kill -9`) keeps live mounts. A daemon's fanotify group, or its FUSE fd under `recover_policy = "failover"`, is parked in systemd's file-descriptor store, and its state is saved with the `upgrade/` crate's persist format under `<root>/daemons/<slug>/upgrade.state`; the next process takes both over without a remount. See [docs/nydus-failover-upgrade.md](./docs/nydus-failover-upgrade.md).
+A restart of the binary (upgrade, crash, `kill -9`) keeps live mounts. A daemon's fanotify group or FUSE fd is parked in systemd's file-descriptor store, and its state is saved with the `upgrade/` crate's persist format under `<root>/daemons/<slug>/upgrade.state`; the next process takes both over without a remount. See [docs/nydus-failover-upgrade.md](./docs/nydus-failover-upgrade.md).
 
 ### 6. Unified TOML Configuration
 
