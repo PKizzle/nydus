@@ -7083,12 +7083,19 @@ mod tests {
                 .env("LISTEN_FDS", "1")
                 .env("LISTEN_FDNAMES", &fd_name),
         };
-        // SAFETY: dup2 is async-signal-safe; it hands the fds over as LISTEN_FDS fds 3 and 4.
+        // SAFETY: dup2 and close are async-signal-safe; they hand the fds over as LISTEN_FDS fds
+        // 3 and 4 and close the copies this test received without close-on-exec, so the successor
+        // holds only what systemd would pass it.
         unsafe {
             command.pre_exec(move || {
                 if libc::dup2(raw, 3) < 0 || raw_token.is_some_and(|token| libc::dup2(token, 4) < 0)
                 {
                     return Err(io::Error::last_os_error());
+                }
+                for fd in std::iter::once(raw).chain(raw_token) {
+                    if fd > 4 {
+                        libc::close(fd);
+                    }
                 }
                 Ok(())
             });
