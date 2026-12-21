@@ -807,7 +807,7 @@ fn render_conversion_seconds(out: &mut String) {
     let name = "snapshotter_auto_zran_conversion_seconds";
     let _ = writeln!(
         out,
-        "# HELP {name} Wall time of completed conversion jobs, from their start (after any wait for a peer's sidecar) to the upload, by stage.\n# TYPE {name} histogram"
+        "# HELP {name} Wall time of conversion jobs that converted the image (not those that found a sidecar), from their start (after any wait for a peer's sidecar) to the upload, by stage.\n# TYPE {name} histogram"
     );
     for (stage, histogram) in crate::auto_zran::conversion_seconds() {
         histogram.render(out, name, &[("stage", stage)]);

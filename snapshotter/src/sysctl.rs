@@ -1896,7 +1896,7 @@ mod tests {
         assert!(body.contains("# TYPE nydus_snapshotter_node_view_seconds histogram\n"));
         for result in ["built", "refused", "failed"] {
             assert!(body.contains(&format!(
-                "nydus_snapshotter_node_view_seconds_bucket{{result=\"{result}\",le=\"0.5\"}} "
+                "nydus_snapshotter_node_view_seconds_bucket{{result=\"{result}\",le=\"0.05\"}} "
             )));
             assert!(body.contains(&format!(
                 "nydus_snapshotter_node_view_seconds_count{{result=\"{result}\"}} "
