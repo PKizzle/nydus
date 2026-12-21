@@ -45,47 +45,77 @@ pub fn stream_cursor_counters() -> (u64, u64) {
 
 /// Bytes held by the cursors of this process.
 static CURSOR_BYTES: AtomicUsize = AtomicUsize::new(0);
-/// Most bytes cursors may hold before a pool stops adding cursors beyond its first.
-static CURSOR_BUDGET: OnceLock<usize> = OnceLock::new();
+/// How many cursors one blob may have and how much memory all cursors may hold.
+static CURSOR_LIMITS: OnceLock<CursorLimits> = OnceLock::new();
 /// Every live pool, so a pool short of budget can free another pool's least recently used one.
 static POOLS: Mutex<Vec<Weak<PoolInner>>> = Mutex::new(Vec::new());
 
-/// The share of memory, `1 / MEMORY_SHARE`, the default cursor budget takes: 16 MiB of a 512 MiB
-/// cgroup, a few level-3 decoders (2 MiB window) beside the blob's first.
-const MEMORY_SHARE: u64 = 32;
+/// Limits on the [`ZstdCursorPool`]s of a process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorLimits {
+    /// Most bytes the cursors of all blobs may hold before a pool stops adding cursors beyond its
+    /// first.
+    pub budget: u64,
+    /// Most cursors one blob may have: the reads of one image that can be in flight at once,
+    /// which is its daemon's worker threads. More could not all be in use together.
+    pub per_blob: usize,
+}
 
-/// The default cursor budget: `1 / 32` of physical memory or of `memory_limit` (the process's
-/// cgroup limit), whichever is smaller.
-pub fn default_cursor_budget(memory_limit: Option<u64>) -> u64 {
-    // SAFETY: sysconf only reads system configuration.
-    let (pages, page) = unsafe {
-        (
-            libc::sysconf(libc::_SC_PHYS_PAGES),
-            libc::sysconf(libc::_SC_PAGESIZE),
+impl CursorLimits {
+    /// Fraction of the memory limit, `1 / MEMORY_SHARE`, the default budget may spend. Cursors are
+    /// anonymous memory the kernel cannot reclaim, and the same limit also has to hold the
+    /// daemon's heap, the decode buffer of every in-flight read (up to `RAFS_MAX_CHUNK_SIZE` each)
+    /// and the page cache of the cache files it fills; a quarter leaves three quarters to those.
+    /// Under a 512 MiB `memory.high` that is 128 MiB: full pools of 4 cursors with 8 MiB windows
+    /// (about 9.3 MiB each, see [`ZstdStreamCursor`]) for three blobs at once.
+    const MEMORY_SHARE: u64 = 4;
+
+    /// The default limits: a budget of a quarter of physical memory or of `memory_limit` (the
+    /// process's cgroup limit), whichever is smaller, and `per_blob` cursors per blob.
+    pub fn derived(memory_limit: Option<u64>, per_blob: usize) -> Self {
+        // SAFETY: sysconf only reads system configuration.
+        let (pages, page) = unsafe {
+            (
+                libc::sysconf(libc::_SC_PHYS_PAGES),
+                libc::sysconf(libc::_SC_PAGESIZE),
+            )
+        };
+        let physical = (pages.max(0) as u64).saturating_mul(page.max(0) as u64);
+        Self {
+            budget: memory_limit.map_or(physical, |l| l.min(physical)) / Self::MEMORY_SHARE,
+            per_blob: per_blob.max(1),
+        }
+    }
+
+    /// Without configuration: no cgroup limit known, and one cursor per CPU per blob, since no
+    /// more reads than that decode at once.
+    fn unconfigured() -> Self {
+        Self::derived(
+            None,
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
         )
-    };
-    let physical = (pages.max(0) as u64).saturating_mul(page.max(0) as u64);
-    memory_limit.map_or(physical, |l| l.min(physical)) / MEMORY_SHARE
+    }
+
+    fn budget(&self) -> usize {
+        usize::try_from(self.budget).unwrap_or(usize::MAX)
+    }
 }
 
-/// Set the process's cursor budget; only the first call has an effect, and it must come before
+/// Set the process's cursor limits; only the first call has an effect, and it must come before
 /// the first read. Returns whether it took effect.
-pub fn set_cursor_budget(bytes: u64) -> bool {
-    CURSOR_BUDGET
-        .set(usize::try_from(bytes).unwrap_or(usize::MAX))
-        .is_ok()
+pub fn set_cursor_limits(limits: CursorLimits) -> bool {
+    CURSOR_LIMITS.set(limits).is_ok()
 }
 
-fn cursor_budget() -> usize {
-    *CURSOR_BUDGET
-        .get_or_init(|| usize::try_from(default_cursor_budget(None)).unwrap_or(usize::MAX))
+fn cursor_limits() -> CursorLimits {
+    *CURSOR_LIMITS.get_or_init(CursorLimits::unconfigured)
 }
 
 /// The bytes the process's cursors hold, and the budget for them.
 pub fn cursor_memory() -> (u64, u64) {
     (
         CURSOR_BYTES.load(Ordering::Relaxed) as u64,
-        cursor_budget() as u64,
+        cursor_limits().budget,
     )
 }
 
@@ -580,8 +610,9 @@ impl ZstdStreamCursor {
 }
 
 /// The [`ZstdStreamCursor`]s of one blob. A read continues the free cursor nearest below its
-/// offset; without one it starts a new cursor while the process's cursor budget allows, and
-/// otherwise restarts the pool's least recently used one. A blob's first cursor is created
+/// offset; without one it starts a new cursor while the blob has fewer than
+/// [`CursorLimits::per_blob`] and the process's cursor budget allows, and otherwise restarts the
+/// pool's least recently used one. A blob's first cursor is created
 /// whatever the budget, so a pool never holds less than the single cursor it replaces. Each
 /// cursor has one reader at a time; readers of different offsets decode in parallel.
 pub struct ZstdCursorPool(Arc<PoolInner>);
@@ -591,8 +622,8 @@ struct PoolInner {
     returned: Condvar,
     /// Memory of one cursor of this blob, once one has been measured; 0 before.
     cursor_size: Arc<AtomicUsize>,
-    /// A budget of its own instead of the process's, for tests.
-    budget: Option<usize>,
+    /// Limits of its own instead of the process's, for tests.
+    limits: Option<CursorLimits>,
     /// Listed in [`POOLS`]: frees other listed pools' cursors and may lose its own to them.
     registered: bool,
 }
@@ -657,12 +688,12 @@ impl ZstdCursorPool {
     }
 
     /// A pool; `registered` lets pools short of budget free its cursors.
-    fn new(budget: Option<usize>, registered: bool) -> Self {
+    fn new(limits: Option<CursorLimits>, registered: bool) -> Self {
         let inner = Arc::new(PoolInner {
             state: Default::default(),
             returned: Condvar::new(),
             cursor_size: Default::default(),
-            budget,
+            limits,
             registered,
         });
         if registered {
@@ -689,18 +720,20 @@ impl ZstdCursorPool {
                 return Ok(self.lease(state, Some(cursor)));
             }
             let size = inner.cursor_size.load(Ordering::Relaxed);
+            let limits = inner.limits.unwrap_or_else(cursor_limits);
+            let room = state.len() < limits.per_blob;
             let charge = if state.len() == 0 {
                 Some(Charge::force(0))
-            } else if size > 0 {
+            } else if room && size > 0 {
                 // Unmeasured (0): the first cursor has not decoded yet, so wait for it.
-                Charge::within_budget(size, inner.budget.unwrap_or_else(cursor_budget))
+                Charge::within_budget(size, limits.budget())
             } else {
                 None
             };
             if let Some(charge) = charge {
                 return self.start(state, ctx, charge);
             }
-            if !freed_elsewhere && inner.registered {
+            if room && size > 0 && !freed_elsewhere && inner.registered {
                 freed_elsewhere = true;
                 drop(state);
                 let freed = free_one_elsewhere(inner);
@@ -1019,13 +1052,21 @@ mod tests {
 
     const MIB: usize = 1024 * 1024;
 
+    /// Limits with `bytes` of budget and no cap on cursors per blob.
+    fn budget(bytes: u64) -> Option<CursorLimits> {
+        Some(CursorLimits {
+            budget: bytes,
+            per_blob: usize::MAX,
+        })
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "calls the C zstd library")]
     fn pool_keeps_interleaved_readers_apart() {
-        for (budget, starts, cursors) in [(usize::MAX, 2, 2), (0, 8, 1)] {
+        for (budget, starts, cursors) in [(u64::MAX, 2, 2), (0, 8, 1)] {
             let (plain, stream, ctx) = single_frame(3 * MIB);
             let src = Source::new(stream, ctx);
-            let pool = ZstdCursorPool::new(Some(budget), false);
+            let pool = ZstdCursorPool::new(self::budget(budget), false);
             let (restarts, _) = stream_cursor_counters();
             for i in 0..8 {
                 for offset in [i * 4096, MIB + i * 4096] {
@@ -1047,7 +1088,7 @@ mod tests {
     fn pool_continues_the_nearest_cursor_below() {
         let (plain, stream, ctx) = single_frame(3 * MIB);
         let src = Source::new(stream, ctx);
-        let pool = ZstdCursorPool::new(Some(usize::MAX), false);
+        let pool = ZstdCursorPool::new(budget(u64::MAX), false);
         src.read(&pool, 2 * MIB, 4096).unwrap();
         src.read(&pool, 0, 4096).unwrap();
         assert_eq!(positions(&pool), [4096, 2 * MIB as u64 + 4096]);
@@ -1070,7 +1111,7 @@ mod tests {
     fn pool_drops_a_cursor_whose_read_failed() {
         let (plain, stream, ctx) = single_frame(MIB);
         let src = Source::new(stream, ctx);
-        let pool = ZstdCursorPool::new(Some(usize::MAX), false);
+        let pool = ZstdCursorPool::new(budget(u64::MAX), false);
         src.read(&pool, 0, 4096).unwrap();
         assert!(src.read(&pool, MIB - 100, 4096).is_err());
         assert!(positions(&pool).is_empty(), "the failed cursor is gone");
@@ -1083,7 +1124,7 @@ mod tests {
     fn pool_serves_concurrent_readers() {
         let (plain, stream, ctx) = single_frame(3 * MIB);
         let src = Source::new(stream, ctx);
-        let pool = ZstdCursorPool::new(Some(usize::MAX), false);
+        let pool = ZstdCursorPool::new(budget(u64::MAX), false);
         let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|s| {
             for base in [0, 2 * MIB] {
@@ -1111,10 +1152,10 @@ mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             (seed >> 33) as usize % bound
         };
-        for budget in [usize::MAX, 0] {
+        for budget in [u64::MAX, 0] {
             let (plain, stream, ctx) = single_frame(2 * MIB);
             let src = Source::new(stream, ctx);
-            let pool = ZstdCursorPool::new(Some(budget), false);
+            let pool = ZstdCursorPool::new(self::budget(budget), false);
             for _ in 0..64 {
                 let offset = next(plain.len());
                 let len = 1 + next((plain.len() - offset).min(64 * 1024));
@@ -1129,12 +1170,12 @@ mod tests {
     fn pool_short_of_budget_frees_another_pools_idle_cursor() {
         let (_, stream, ctx) = single_frame(3 * MIB);
         let src = Source::new(stream, ctx);
-        let rich = ZstdCursorPool::new(Some(usize::MAX), true);
+        let rich = ZstdCursorPool::new(budget(u64::MAX), true);
         src.read(&rich, 2 * MIB, 4096).unwrap();
         src.read(&rich, 0, 4096).unwrap();
         assert_eq!(rich.0.state.lock().unwrap().len(), 2);
 
-        let poor = ZstdCursorPool::new(Some(0), true);
+        let poor = ZstdCursorPool::new(budget(0), true);
         src.read(&poor, 2 * MIB, 4096).unwrap();
         src.read(&poor, 0, 4096).unwrap();
         // The other pool's least recently used cursor goes; it keeps its last one.
@@ -1147,13 +1188,74 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "sysconf(_SC_PHYS_PAGES) is not emulated")]
     fn default_budget_is_a_share_of_the_smaller_memory_limit() {
-        let physical = default_cursor_budget(None) * MEMORY_SHARE;
+        let physical = CursorLimits::derived(None, 4).budget * CursorLimits::MEMORY_SHARE;
         assert!(physical > 0);
         assert_eq!(
-            default_cursor_budget(Some(u64::MAX)),
-            physical / MEMORY_SHARE
+            CursorLimits::derived(Some(u64::MAX), 4).budget,
+            physical / CursorLimits::MEMORY_SHARE
         );
-        assert_eq!(default_cursor_budget(Some(512 << 20)), 16 << 20);
+        let limits = CursorLimits::derived(Some(512 << 20), 0);
+        assert_eq!(limits.budget, 128 << 20);
+        assert_eq!(limits.per_blob, 1, "a blob always gets one cursor");
+    }
+
+    /// Under a 512 MiB memory limit with the default 4 daemon threads, a blob whose frame has an
+    /// 8 MiB window (zstd -19) gets a cursor per interleaved reader.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn default_limits_admit_more_cursors_for_an_8_mib_window() {
+        use zstd::zstd_safe::CParameter;
+        let plain = pattern(24 * MIB, 3);
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 3).unwrap();
+        encoder.set_parameter(CParameter::WindowLog(23)).unwrap();
+        std::io::Write::write_all(&mut encoder, &plain).unwrap();
+        let stream = encoder.finish().unwrap();
+        let ctx = ZranContext {
+            in_offset: 0,
+            out_offset: 0,
+            in_len: stream.len() as u32,
+            out_len: plain.len() as u32,
+            ctx_byte: 0,
+            ctx_bits: 0,
+            dict: Vec::new(),
+        };
+        let src = Source::new(stream, ctx);
+        let pool = ZstdCursorPool::new(Some(CursorLimits::derived(Some(512 << 20), 4)), false);
+        for i in 0..4 {
+            for offset in [i * 4096, 16 * MIB + i * 4096] {
+                assert_eq!(
+                    src.read(&pool, offset, 4096).unwrap(),
+                    plain[offset..offset + 4096]
+                );
+            }
+        }
+        let size = pool.0.cursor_size.load(Ordering::Relaxed);
+        assert!(size > 8 * MIB, "the window is allocated: {size}");
+        assert_eq!(pool.0.state.lock().unwrap().len(), 2);
+        assert_eq!(src.starts(), 2);
+    }
+
+    /// A blob gets no more cursors than reads of its image can be in flight; past that the least
+    /// recently used one restarts.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pool_holds_at_most_per_blob_cursors() {
+        let (plain, stream, ctx) = single_frame(3 * MIB);
+        let src = Source::new(stream, ctx);
+        let limits = CursorLimits {
+            budget: u64::MAX,
+            per_blob: 2,
+        };
+        let pool = ZstdCursorPool::new(Some(limits), false);
+        for offset in [2 * MIB, MIB, 0] {
+            assert_eq!(
+                src.read(&pool, offset, 4096).unwrap(),
+                plain[offset..offset + 4096]
+            );
+        }
+        // The third read found both cursors above it and restarted the older one (at 2 MiB).
+        assert_eq!(positions(&pool), [4096, MIB as u64 + 4096]);
+        assert_eq!(src.starts(), 3);
     }
 
     #[test]

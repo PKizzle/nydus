@@ -61,7 +61,8 @@ borrow = false
 # pending_fill_timeout_secs = 120
 # Memory the decoders of single-frame zstd layers may hold together; more
 # decoders spare readers at different offsets a decode from the frame start.
-# Default: 1/32 of physical memory or of the cgroup memory limit, if smaller.
+# A blob gets at most [snapshotter.daemon] threads decoders.
+# Default: a quarter of physical memory or of the cgroup memory limit, if smaller.
 # zstd_cursor_memory = "64Mi"
 
 # Optional cgroup v2 memory controls for the snapshotter and its in-process

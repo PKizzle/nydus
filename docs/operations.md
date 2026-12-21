@@ -257,11 +257,16 @@ offset; without one it starts another cursor while `nydus_snapshotter_zstd_curso
 memory the cursors hold) stays within `nydus_snapshotter_zstd_cursor_budget_bytes`, first freeing
 the least recently used idle cursor of another blob that has more than one, and otherwise
 restarts its own least recently used cursor. Each blob gets its first cursor regardless of the
-budget. A cursor holds about its frame's window (2 MiB at zstd level 3, 8 MiB at level 19, up to
-128 MiB) plus a 1 MiB input buffer. The budget is `[snapshotter.cache] zstd_cursor_memory`
-(`"64Mi"`, or `"max"`); unset, it is 1/32 of the smaller of physical memory and the snapshotter
-cgroup's `memory.high`/`memory.max` at startup, which is 16 MiB under a 512 MiB `MemoryHigh=`.
-Raise it when restarts grow while the cursor bytes sit at the budget.
+budget, and at most `[snapshotter.daemon] threads` cursors (default 4), since no more reads of
+one image are in flight at once. A cursor holds about its frame's window (2 MiB at zstd level 3,
+8 MiB at level 19, up to 128 MiB) plus a 1 MiB input buffer, so about 9.3 MiB at level 19. The
+budget is `[snapshotter.cache] zstd_cursor_memory` (`"64Mi"`, or `"max"`); unset, it is a quarter
+of the smaller of physical memory and the snapshotter cgroup's `memory.high`/`memory.max` at
+startup. Cursors are memory the kernel cannot reclaim, and the rest of the limit holds the
+daemons' heap, the buffers of in-flight reads and the page cache of the cache files. Under a
+512 MiB `MemoryHigh=` that is 128 MiB, full pools of 4 level-19 cursors for three blobs at once.
+Raise it when restarts grow while the cursor bytes sit at the budget; lower it if the cgroup's
+`memory.events` `high` count grows while the cursor bytes are high.
 
 ## Waiting on another reader's fill
 

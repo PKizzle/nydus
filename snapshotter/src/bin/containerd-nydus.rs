@@ -276,17 +276,20 @@ async fn run(nofile: std::io::Result<(u64, u64)>) -> Result<()> {
         );
     }
 
-    // After the cgroup controls above, so the default budget sees them.
-    let zstd_budget = match config.snapshotter.cache.zstd_cursor_memory()? {
-        Some(bytes) => bytes,
-        None => nydus_utils::compress::zstd_frames::default_cursor_budget(
-            nydus_snapshotter::cgroup::memory_limit(),
-        ),
-    };
-    nydus_utils::compress::zstd_frames::set_cursor_budget(zstd_budget);
+    // After the cgroup controls above, so the default budget sees them. A blob gets at most one
+    // decoder per daemon worker thread, the reads of one image that can be in flight at once.
+    let mut zstd_limits = nydus_utils::compress::zstd_frames::CursorLimits::derived(
+        nydus_snapshotter::cgroup::memory_limit(),
+        config.snapshotter.daemon.threads,
+    );
+    if let Some(bytes) = config.snapshotter.cache.zstd_cursor_memory()? {
+        zstd_limits.budget = bytes;
+    }
+    nydus_utils::compress::zstd_frames::set_cursor_limits(zstd_limits);
     info!(
-        zstd_cursor_memory = zstd_budget,
-        "zstd decoder memory budget"
+        zstd_cursor_memory = zstd_limits.budget,
+        zstd_cursors_per_blob = zstd_limits.per_blob,
+        "zstd decoder limits"
     );
 
     // Probe filesystem drivers and promote the selected one to the front of
