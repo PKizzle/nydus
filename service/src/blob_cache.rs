@@ -1365,6 +1365,64 @@ mod tests {
         );
     }
 
+    /// A fill of chunks another fill holds waits for it, and reports that it did.
+    #[test]
+    fn a_fill_of_chunks_another_owner_holds_waits_for_it() {
+        use nydus_storage::cache::state::PendingOwner;
+        use nydus_storage::device::FillOutcome;
+
+        let (blob, _tmp) = create_data_blob_with("fanotify");
+        blob.blob().add_chunk_digests(&fixture_digests()).unwrap();
+        let n = blob.blob_info().chunk_count();
+        let size = blob.blob_info().uncompressed_size();
+        let map = blob.blob().get_chunk_map().clone();
+        let range = map.as_range_map().unwrap();
+        let claimed = range
+            .check_range_ready_and_mark_pending(0, n, PendingOwner::new())
+            .unwrap();
+        assert_eq!(claimed.map(|v| v.len()), Some(n as usize));
+        let obj = blob.blob().get_blob_object().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // Long enough for the fill below to find the chunks held, not ready.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                range.set_range_ready_and_clear_pending(0, n).unwrap();
+            });
+            assert_eq!(
+                obj.fetch_range_uncompressed(0, size).unwrap(),
+                FillOutcome::Waited
+            );
+        });
+    }
+
+    /// The bytes a fill reports are those it read from the backend: a cached chunk between
+    /// missing ones is read with them.
+    #[test]
+    fn a_fill_counts_every_chunk_it_reads_from_the_backend() {
+        use nydus_storage::device::FillOutcome;
+
+        let (blob, _tmp) = create_fixture_blob("fanotify", SMALL_FILES_BLOB, SMALL_FILES_BOOT);
+        blob.blob()
+            .add_chunk_digests(&boot_digests(SMALL_FILES_BOOT))
+            .unwrap();
+        let n = blob.blob_info().chunk_count();
+        assert!(n >= 3, "{n}");
+        let middle = blob.blob().get_chunk_info(1).unwrap();
+        blob.blob()
+            .get_chunk_map()
+            .set_ready_and_clear_pending(middle.as_ref())
+            .unwrap();
+        let read: u64 = (0..n)
+            .map(|i| blob.blob().get_chunk_info(i).unwrap().uncompressed_size() as u64)
+            .sum();
+        let obj = blob.blob().get_blob_object().unwrap();
+        assert_eq!(
+            obj.fetch_range_uncompressed(0, blob.blob_info().uncompressed_size())
+                .unwrap(),
+            FillOutcome::Filled { bytes: read }
+        );
+    }
+
     /// A fresh cache serves only validated data from the start; one with ready chunks does once
     /// they are verified, and stops when its file is written by anything but a validating fill.
     #[test]

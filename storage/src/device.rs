@@ -1209,8 +1209,9 @@ pub enum FillOutcome {
     Ready,
     /// Other threads were filling the chunks it needed; it waited for them.
     Waited,
-    /// It filled chunks itself, reading `bytes` (uncompressed) from the backend; the rest came
-    /// from another image's cache or were found intact on disk.
+    /// It filled chunks itself: `bytes` is the uncompressed size of every chunk it read from
+    /// the backend, cached chunks inside a run it read included. Chunks from another image's
+    /// cache, or found intact on disk, are not in it.
     Filled { bytes: u64 },
 }
 
@@ -1692,6 +1693,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::test::MockChunkInfo;
 
     #[test]
     fn fill_outcomes_combine_filling_over_waiting_over_ready() {
@@ -1706,7 +1708,6 @@ mod tests {
             Filled { bytes: 7 }
         );
     }
-    use crate::test::MockChunkInfo;
 
     #[test]
     fn test_blob_features_default() {
