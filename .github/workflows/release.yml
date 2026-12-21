@@ -250,7 +250,9 @@ jobs:
       id: latest
       run: |
         # A prerelease or a patch to an older line must not take `latest`.
-        echo "make_latest=$(misc/release/is-latest.sh "${GITHUB_REF#refs/*/}")" >> "$GITHUB_OUTPUT"
+        # Assigned first so a failing script fails the step: an empty make_latest means latest.
+        latest=$(misc/release/is-latest.sh "${GITHUB_REF#refs/*/}")
+        echo "make_latest=$latest" >> "$GITHUB_OUTPUT"
         echo "prerelease=$([[ $GITHUB_REF == *-* ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
     - name: download artifacts
       uses: actions/download-artifact@v7
@@ -295,7 +297,7 @@ jobs:
         cat $GITHUB_ENV
     - name: push release
       if: github.event_name == 'push'
-      uses: softprops/action-gh-release@v2
+      uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
       with:
         name: "Nydus Image Service ${{ env.tag }}"
         prerelease: ${{ steps.latest.outputs.prerelease }}
@@ -321,8 +323,8 @@ jobs:
       matrix:
         arch: [amd64, arm64]
         os: [linux]
-    # After create-release: with no release for the tag yet, goreleaser creates its own draft
-    # (goreleaser.sh), and each arch replaces the other's.
+    # After create-release, so goreleaser adds its packages to the release that job published
+    # (goreleaser.sh keeps its title, notes and draft flag).
     needs: [nydus-linux, create-release]
     permissions:
       contents: write
