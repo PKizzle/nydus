@@ -210,6 +210,13 @@ async fn run(nofile: std::io::Result<(u64, u64)>) -> Result<()> {
         SnapshotterConfig::default()
     };
 
+    if let Some(value) = config.snapshotter.daemon.ignored_recover_policy() {
+        warn!(
+            recover_policy = value,
+            "recover_policy is ignored; FUSE/fanotify failover is always on"
+        );
+    }
+
     // Apply CLI overrides.
     let mut config = config;
     if let Some(address) = args.address {

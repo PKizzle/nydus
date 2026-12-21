@@ -24,10 +24,9 @@ address = "/run/containerd-nydus/containerd-nydus-grpc.sock"
 cleanup_on_close = true
 
 [snapshotter.daemon]
-# "none", "restart", or "failover" (default). failover parks each mount's
-# /dev/fuse fd in systemd's fd store so containers survive a snapshotter
-# restart/crash — requires a Type=notify unit with FileDescriptorStoreMax.
-recover_policy = "failover"
+# Each mount's /dev/fuse fd or fanotify group is parked in systemd's fd store,
+# so containers survive a snapshotter restart or crash. Requires a Type=notify
+# unit with FileDescriptorStoreMax; see docs/nydus-failover-upgrade.md.
 threads = 4
 log_level = "info"
 

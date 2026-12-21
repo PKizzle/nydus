@@ -16,8 +16,6 @@ cleanup_on_close = false
 fs_driver_policy = "auto"
 
 [snapshotter.daemon]
-# How to handle daemon death: "none", "restart" or "failover" (takeover test flips this to failover).
-recover_policy = "restart"
 threads = 4
 log_level = "info"
 

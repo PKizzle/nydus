@@ -32,8 +32,10 @@ so a crash mid-write can never leave a truncated record that silently disables t
 
 ### Snapshotter config
 
-Nothing to set: every FUSE daemon is parked. `[snapshotter.daemon] recover_policy` is still
-accepted for compatibility with older configs, but nothing reads it.
+Nothing to set: every FUSE daemon is parked. `[snapshotter.daemon] recover_policy` is deprecated:
+it is still accepted so older configs load, but it changes nothing, and startup logs
+`recover_policy is ignored; FUSE/fanotify failover is always on` with its value. It will be removed
+in a later minor release; delete it from your config.
 
 ### systemd unit
 

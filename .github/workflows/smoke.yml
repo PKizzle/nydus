@@ -940,7 +940,7 @@ jobs:
         path: target/release
     - name: Prepare Nydus Container Environment
       run: |
-        sudo bash misc/prepare.sh takeover_test
+        sudo bash misc/prepare.sh
     - name: Takeover Test
       run: |
         export NEW_NYDUSD_BINARY_PATH=target/release/nydusd
