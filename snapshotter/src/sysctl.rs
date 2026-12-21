@@ -1876,6 +1876,11 @@ fn system_time_secs(t: SystemTime) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::SnapshotterConfig;
+    use crate::store::SnapshotKind;
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use tempfile::tempdir;
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1896,11 +1901,6 @@ mod tests {
         }
         assert!(body.contains("# TYPE nydus_snapshotter_fanotify_fill_bytes_total counter\n"));
     }
-    use crate::config::SnapshotterConfig;
-    use crate::store::SnapshotKind;
-    use std::collections::HashMap;
-    use std::time::Duration;
-    use tempfile::tempdir;
 
     fn test_controller(root: PathBuf) -> SystemController {
         let mut config = SnapshotterConfig::default();
