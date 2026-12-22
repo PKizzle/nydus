@@ -284,6 +284,36 @@ container's read hangs up to this long before it fails. The Helm chart sets it w
 `config.pendingFillTimeoutSecs`. The value reaches every daemon (fanotify, FUSE, block device)
 as `pending_fill_timeout_secs` in its file cache config when the daemon starts.
 
+## Timeouts of the fanotify path
+
+Two more waits of the fanotify path are bounded, both in `[snapshotter.cache]`:
+
+```toml
+[snapshotter.cache]
+reopen_timeout_secs = 10              # at least 1; unset is 10
+node_view_timeout_secs = 30           # at least 1
+node_view_timeout_secs_per_mib = 1    # 0 makes the node-view timeout flat
+```
+
+`reopen_timeout_secs` bounds the reopen of a daemon's cache files through a private fanotify
+group, which gives descriptors whose fills raise no fanotify events of their own. Every fanotify
+daemon start and group takeover does it before the daemon serves, and with borrowing on, the
+first open of each lender's cache file does it too. A reopen that does not finish in time fails
+with `ETIMEDOUT` instead of blocking: the daemon start fails, and a lender is tried again later.
+Raise it when opens on the cache filesystem are slow, such as a network block device or a disk
+saturated by other I/O. The value reaches every daemon as `reopen_timeout_secs` in its file cache
+config.
+
+`node_view_timeout_secs` plus `node_view_timeout_secs_per_mib` for each MiB of source bootstrap
+bounds `nydus-image node-view`, which builds the node view an image is mounted through when page
+cache sharing is on or its own bootstrap does not fit the host page size. The build blocks the
+image's first mount. A build that runs out of time is killed: the image then mounts its own
+bootstrap without page cache sharing, or fails to start when it needs the view to mount. It reads
+metadata only and normally takes well under a second per MiB, so raise the base on slow storage or
+a heavily loaded node, and the per-MiB part when images with large bootstraps time out.
+The Helm chart sets them with `config.reopenTimeoutSecs`, `config.nodeViewTimeoutSecs` and
+`config.nodeViewTimeoutSecsPerMib`.
+
 ## Waiting for a peer's sidecar
 
 With the peer mirror enabled, an auto-zran job that finds no sidecar in the local content store

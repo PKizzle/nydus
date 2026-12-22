@@ -561,8 +561,8 @@ the blob and which of its chunks that image has read.
 image's `FAN_PRE_ACCESS` mark. An ordinary read of it would raise events in the other image's
 handler, which would fetch the range, answer `EIO` if it has failed, or deadlock with a handler
 borrowing back. Every lender is therefore opened once, through `open_without_events`
-(`FMODE_NONOTIFY` via a private `FAN_OPEN_PERM` group), and shared by all caches of the process
-for as long as the file is linked. Where fanotify permission events are unavailable (no fanotify,
+(`FMODE_NONOTIFY` via a private `FAN_OPEN_PERM` group, bounded by `reopen_timeout_secs`), and
+shared by all caches of the process for as long as the file is linked. Where fanotify permission events are unavailable (no fanotify,
 a kernel without them, or no privilege to create a group) no pre-content mark can exist, and the
 lender is opened plainly. `misc/fanotify/borrow-test.sh` checks that borrowing from a marked file,
 and `SEEK_DATA` on it, raise no event on the marking group.
@@ -631,8 +631,10 @@ origin, through a **node view** of its bootstrap (`nydus-image node-view`, see
 - **Computed where:** on the node, from the bootstrap alone (no layer data is read), in a
   subprocess confined like the auto-accel converter (`[snapshotter.auto_zran]` `nydus_image`,
   `sandbox`) that may write only a scratch dir, never the cache files beside it. It runs at
-  normal priority, since the image's first mount waits for it, and is killed after 30 s plus
-  1 s per MiB of bootstrap. The snapshotter then trusts nothing the subprocess claims: it
+  normal priority, since the image's first mount waits for it, and is killed after
+  `[snapshotter.cache]` `node_view_timeout_secs` (default 30) plus
+  `node_view_timeout_secs_per_mib` (default 1) per MiB of source bootstrap; see
+  [operations.md](operations.md#timeouts-of-the-fanotify-path). The snapshotter then trusts nothing the subprocess claims: it
   recomputes every fingerprint from the view's chunk table and compares it with the xattr each
   inode stores (`kernel_layout::check_node_view`), and discards the view on any difference. The
   view is a RAFS v6 bootstrap at 4 KiB blocks; it replaces the image's own bootstrap as the EROFS
