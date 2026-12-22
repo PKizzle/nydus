@@ -474,9 +474,11 @@ pub enum ConfigError {
 /// Daemon lifecycle configuration.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DaemonConfig {
-    /// Recovery policy: "none", "restart", or "failover" (default "failover").
-    #[serde(default = "default_recover_policy")]
-    pub recover_policy: String,
+    /// Deprecated and ignored: every FUSE and fanotify daemon is parked for failover. Still
+    /// accepted so older configs load; startup warns when it is set. To be removed in a later
+    /// minor release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recover_policy: Option<String>,
     /// Number of worker threads for the daemon runtime.
     #[serde(default = "default_threads")]
     pub threads: usize,
@@ -493,6 +495,13 @@ pub struct DaemonConfig {
     /// the documented `FileDescriptorStoreMax=128`). 0 disables the warning.
     #[serde(default = "default_fdstore_warn_threshold")]
     pub fdstore_warn_threshold: usize,
+}
+
+impl DaemonConfig {
+    /// The `recover_policy` value the config sets, which is ignored: startup warns with it.
+    pub fn ignored_recover_policy(&self) -> Option<&str> {
+        self.recover_policy.as_deref()
+    }
 }
 
 /// Reconciler cadence and mount-health probing (`[snapshotter.recon]`).
@@ -1721,9 +1730,6 @@ fn default_address() -> PathBuf {
 fn default_sysctl_address() -> PathBuf {
     PathBuf::from("/run/containerd-nydus/containerd-nydus-api.sock")
 }
-fn default_recover_policy() -> String {
-    "failover".to_string()
-}
 fn default_fdstore_warn_threshold() -> usize {
     96
 }
@@ -1912,6 +1918,12 @@ mod tests {
         let (config, unknown) =
             SnapshotterConfig::from_toml(example).expect("example config parses");
         assert_eq!(unknown, Vec::<String>::new());
+        assert_eq!(config.snapshotter.daemon.ignored_recover_policy(), None);
+        let chart = include_str!("../../../deploy/helm/nydus-snapshotter/templates/configmap.yaml");
+        assert!(
+            !chart.contains("recover_policy"),
+            "the chart config sets the ignored recover_policy"
+        );
         config.validate().expect("example config validates");
         assert_eq!(config.snapshotter.profile, Profile::Containerd);
         assert!(config.snapshotter.sysctl.enable);
@@ -2123,6 +2135,29 @@ mod tests {
         assert!(!ErofsInodeShare::Auto.enabled(|| false));
         assert!(ErofsInodeShare::On.enabled(unused));
         assert!(!ErofsInodeShare::Off.enabled(unused));
+    }
+
+    #[test]
+    fn recover_policy_is_reported_only_when_set() {
+        // A known (deprecated) key: the deprecation warning, never the unknown-key one.
+        let (set, unknown) =
+            SnapshotterConfig::from_toml("[snapshotter.daemon]\nrecover_policy = \"restart\"\n")
+                .unwrap();
+        assert_eq!(unknown, Vec::<String>::new());
+        assert_eq!(
+            set.snapshotter.daemon.ignored_recover_policy(),
+            Some("restart")
+        );
+        let unset: SnapshotterConfig =
+            toml::from_str("[snapshotter.daemon]\nthreads = 2\n").unwrap();
+        assert_eq!(unset.snapshotter.daemon.ignored_recover_policy(), None);
+        assert_eq!(
+            SnapshotterConfig::default()
+                .snapshotter
+                .daemon
+                .ignored_recover_policy(),
+            None
+        );
     }
 
     #[test]
