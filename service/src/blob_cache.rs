@@ -516,14 +516,25 @@ impl BlobCacheMgr {
         path: PathBuf,
         config: Arc<ConfigV2>,
     ) -> Result<()> {
-        let (rs, _) = RafsSuper::load_from_file(&path, config.clone(), false)?;
-        if rs.meta.is_v5() {
-            return Err(Error::InvalidArguments(
-                "blob_cache: RAFSv5 image is not supported".to_string(),
-            ));
-        }
-
-        let blob_extra_infos = rs.superblock.get_blob_extra_infos()?;
+        // The parse runs before any state changes, so a panic in it leaves nothing behind.
+        let (rs, blob_extra_infos) = crate::contain_parse(
+            || {
+                let (rs, _) = RafsSuper::load_from_file(&path, config.clone(), false)?;
+                if rs.meta.is_v5() {
+                    return Err(Error::InvalidArguments(
+                        "blob_cache: RAFSv5 image is not supported".to_string(),
+                    ));
+                }
+                let blob_extra_infos = rs.superblock.get_blob_extra_infos()?;
+                Ok((rs, blob_extra_infos))
+            },
+            || {
+                Error::InvalidArguments(format!(
+                    "blob_cache: the bootstrap parser panicked reading {}",
+                    path.display()
+                ))
+            },
+        )?;
         let meta = BlobConfig::new_meta_blob(
             domain_id.to_string(),
             id.to_string(),
@@ -1092,6 +1103,21 @@ mod tests {
                 let (res, _buf) = meta_blob.async_read(0x6000, buf).await;
                 assert_eq!(res.unwrap(), 0);
             });
+    }
+
+    /// A parser panic fails the meta blob it was adding and adds nothing.
+    #[test]
+    fn a_bootstrap_parser_panic_adds_no_meta_object() {
+        let root_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let path = PathBuf::from(root_dir).join("../tests/texture/bootstrap/rafs-v6-2.2.boot");
+        let mgr = BlobCacheMgr::new();
+        crate::tests::panic_at_parse(1);
+        let added = mgr.add_meta_object("domain", "meta", path, Arc::new(ConfigV2::default()));
+        assert!(
+            format!("{}", added.unwrap_err()).contains("panicked"),
+            "a parser panic is an error"
+        );
+        assert!(mgr.get_state().id_to_config_map.is_empty());
     }
 
     #[test]
