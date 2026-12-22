@@ -137,12 +137,14 @@ if [ -n "${AUTO_ACCEL_FIXTURE:-}" ]; then
     test -n "$manifest"
     sidecar="containerd.io/gc.ref.content.subject=$manifest.*containerd.io/snapshot/nydus.auto-accel.role=manifest|containerd.io/snapshot/nydus.auto-accel.role=manifest.*containerd.io/gc.ref.content.subject=$manifest"
     timeout 300 sh -c "until $CTR content ls | grep -Eq '$sidecar'; do sleep 2; done"
-    daemons_before=$(grep -cE " $SNAPSHOTTER_ROOT/daemons/[^/ ]+/mnt erofs " /proc/self/mounts || true)
     second=$(timeout 300 $NERDCTL run -d --net=none "$AUTO_ACCEL_FIXTURE" sleep 600)
-    # The second container's rootfs stacks on a new auto-accel EROFS mount.
-    test "$(grep -cE " $SNAPSHOTTER_ROOT/daemons/[^/ ]+/mnt erofs " /proc/self/mounts)" -gt "$daemons_before"
+    # The second container's rootfs stacks on this image's own auto-accel
+    # EROFS mount. The mount is named, not counted: a daemon of an earlier
+    # image may stop at any moment and hide a new mount from a count.
     pid=$($NERDCTL inspect -f '{{.State.Pid}}' "$second")
-    grep -E "lowerdir=[^ ]*$SNAPSHOTTER_ROOT/daemons/[^/ ]+/mnt" "/proc/$pid/mountinfo"
+    accel_mnt=$(grep -oE "lowerdir=[^ ]*$SNAPSHOTTER_ROOT/daemons/[^/ ,:]+/mnt" "/proc/$pid/mountinfo" | grep -oE "$SNAPSHOTTER_ROOT/daemons/[^/ ,:]+/mnt$")
+    test "$(wc -l <<<"$accel_mnt")" -eq 1
+    grep -E " $accel_mnt erofs " /proc/self/mounts
     timeout 300 $NERDCTL exec "$second" sh -c "$CHECKSUMS" > "$WORK_DIR/accel.sha256"
     diff "$WORK_DIR/overlay.sha256" "$WORK_DIR/accel.sha256"
     $NERDCTL rm -f "$first" "$second"
