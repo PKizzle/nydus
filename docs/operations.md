@@ -264,6 +264,20 @@ With auto-accel on, the `/metrics` endpoints report how long node-local conversi
 
 Buckets are 1 s to 30 min.
 
+## zstd decoding restarts
+
+A zstd layer with frames larger than a chunk batch (typically a single-frame layer) is decoded
+by a forward-only cursor per blob; a read behind the cursor starts again at the frame start. The
+sysctl `/metrics` endpoint reports, process-wide:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `nydus_snapshotter_zstd_cursor_restarts_total` | counter | reads behind a cursor's position in its own frame, which decode that frame again from its start; a sequential read moving on to the next frame is not one |
+| `nydus_snapshotter_zstd_cursor_skipped_bytes_total` | counter | decompressed bytes decoded only to reach a read's offset, and then discarded |
+
+Restarts mean such a layer is read out of order, and the skipped bytes are what that costs in
+decoding.
+
 ## Waiting on another reader's fill
 
 When two reads need the same chunk, one fetches it and the other waits for that fill. The wait
