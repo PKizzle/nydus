@@ -202,7 +202,11 @@ fn open_quiet(path: &Path, timeout: Duration) -> Result<File, Open> {
         }
     }
     #[cfg(not(target_os = "linux"))]
-    Ok(plain)
+    {
+        // Only the fanotify reopen has a wait to bound.
+        let _ = timeout;
+        Ok(plain)
+    }
 }
 
 /// The backend identity a cache directory names, if its file is a regular file (not a symlink)
