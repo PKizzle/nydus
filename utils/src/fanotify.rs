@@ -8,15 +8,17 @@ use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-/// How long [`open_without_events`] waits for its own opens to arrive as events.
-pub const OPEN_WITHOUT_EVENTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// Open the inodes behind `fds` again, read-write or read-only, through `FAN_OPEN_PERM` events
 /// of one private fanotify group, returning one descriptor per input, in order. The kernel opens
 /// event descriptors with `FMODE_NONOTIFY`, so I/O through them raises no fanotify events even
-/// while the inodes carry pre-content marks.
-pub fn open_without_events(fds: &[RawFd], writable: bool) -> io::Result<Vec<OwnedFd>> {
-    open_without_events_via(fds, writable, |path| File::open(path))
+/// while the inodes carry pre-content marks. Fails with `ETIMEDOUT` when the opens have not all
+/// arrived as events within `timeout`.
+pub fn open_without_events(
+    fds: &[RawFd],
+    writable: bool,
+    timeout: std::time::Duration,
+) -> io::Result<Vec<OwnedFd>> {
+    open_without_events_via(fds, writable, timeout, |path| File::open(path))
 }
 
 /// [`open_without_events`] with the opener supplied, so a failing open can be tested.
@@ -26,6 +28,7 @@ pub fn open_without_events(fds: &[RawFd], writable: bool) -> io::Result<Vec<Owne
 fn open_without_events_via(
     fds: &[RawFd],
     writable: bool,
+    timeout: std::time::Duration,
     open: impl Fn(&str) -> io::Result<File> + Send + 'static,
 ) -> io::Result<Vec<OwnedFd>> {
     if fds.is_empty() {
@@ -80,7 +83,8 @@ fn open_without_events_via(
         }
     });
 
-    let deadline = std::time::Instant::now() + OPEN_WITHOUT_EVENTS_TIMEOUT;
+    // A timeout past the clock's range never runs out.
+    let deadline = std::time::Instant::now().checked_add(timeout);
     let mut buf = vec![0u8; 4096];
     let mut found: Vec<Option<OwnedFd>> = fds.iter().map(|_| None).collect();
     let result = loop {
@@ -91,7 +95,9 @@ fn open_without_events_via(
         if let Ok(Err(e)) = opened.try_recv() {
             break Err(e);
         }
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = deadline.map_or(std::time::Duration::MAX, |d| {
+            d.saturating_duration_since(std::time::Instant::now())
+        });
         if left.is_zero() {
             break Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
         }
@@ -219,6 +225,8 @@ fn allow(group: RawFd, event_fd: RawFd) {
 mod tests {
     use super::*;
 
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
     /// A reopen that fails raises no open event; waiting for one would block forever, and with
     /// it a takeover at startup. The opener's own error, errno intact, comes back instead.
     #[test]
@@ -228,7 +236,7 @@ mod tests {
         let fds = files.each_ref().map(|f| f.as_file().as_raw_fd());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(super::open_without_events_via(&fds, true, |_| {
+            let _ = tx.send(super::open_without_events_via(&fds, true, TIMEOUT, |_| {
                 Err(std::io::Error::from_raw_os_error(libc::EMFILE))
             }));
         });
@@ -247,7 +255,7 @@ mod tests {
     fn open_without_events_reopens_each_inode_in_order() {
         let files = [(); 3].map(|_| vmm_sys_util::tempfile::TempFile::new().unwrap());
         let fds = files.each_ref().map(|f| f.as_file().as_raw_fd());
-        let reopened = super::open_without_events(&fds, true).unwrap();
+        let reopened = super::open_without_events(&fds, true, TIMEOUT).unwrap();
         assert_eq!(reopened.len(), fds.len());
         for (fd, quiet) in fds.iter().zip(&reopened) {
             assert_eq!(

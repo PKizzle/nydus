@@ -161,6 +161,30 @@ pub struct DiffIdMismatch {
 /// `nydus-image create` exit status for a source that does not match `--diff-id`.
 const DIFF_ID_MISMATCH_STATUS: i32 = 3;
 
+/// Bucket bounds of the conversion histograms in microseconds: 1 s to 30 min.
+pub(crate) const CONVERSION_SECONDS_BOUNDS_US: [u64; 10] = [
+    1_000_000,
+    5_000_000,
+    10_000_000,
+    30_000_000,
+    60_000_000,
+    120_000_000,
+    300_000_000,
+    600_000_000,
+    1_200_000_000,
+    1_800_000_000,
+];
+pub(crate) type ConversionHistogram =
+    nydus_utils::metrics::DurationHistogram<{ CONVERSION_SECONDS_BOUNDS_US.len() }>;
+static STEP_SECONDS: [ConversionHistogram; 2] =
+    [const { ConversionHistogram::new(CONVERSION_SECONDS_BOUNDS_US) }; 2];
+
+/// Wall time of each `nydus-image` conversion subprocess by `step`: `create` (one layer's
+/// `targz-ref` conversion) and `merge`, whether it succeeded or not.
+pub fn step_seconds() -> [(&'static str, &'static ConversionHistogram); 2] {
+    [("create", &STEP_SECONDS[0]), ("merge", &STEP_SECONDS[1])]
+}
+
 /// `nydus-image` exited unsuccessfully.
 #[derive(Debug, thiserror::Error)]
 #[error("nydus-image {what} failed ({status}): {stderr}")]
@@ -351,7 +375,10 @@ pub fn convert(config: &LocalAccelConfig, layers: &[SourceLayer]) -> Result<Node
         fresh_dir(&out_dir)?;
         let bootstrap = out_dir.join("bootstrap");
         let args = targz_ref_args(&layer.path, &layer.diff_id, &bootstrap, &out_dir);
-        if let Err(e) = run(config, &args, &[&layer.path], "targz-ref convert") {
+        let started = std::time::Instant::now();
+        let created = run(config, &args, &[&layer.path], "targz-ref convert");
+        STEP_SECONDS[0].observe(started.elapsed());
+        if let Err(e) = created {
             if e.downcast_ref::<RunFailed>()
                 .is_some_and(|f| f.status.code() == Some(DIFF_ID_MISMATCH_STATUS))
             {
@@ -400,7 +427,10 @@ pub fn convert(config: &LocalAccelConfig, layers: &[SourceLayer]) -> Result<Node
 
     let bootstrap = stage.join("bootstrap");
     let margs = merge_args(&bootstrap, &blob_ids, &layer_bootstraps);
-    run(config, &margs, &[], "merge")?;
+    let started = std::time::Instant::now();
+    let merged = run(config, &margs, &[], "merge");
+    STEP_SECONDS[1].observe(started.elapsed());
+    merged?;
 
     Ok(NodeLocalArtifact {
         bootstrap,
@@ -471,14 +501,15 @@ pub fn node_view(
         // own, so nothing else is signalled. ESRCH (all gone) is fine.
         unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
     };
-    let deadline = std::time::Instant::now() + timeout;
+    // A timeout past the clock's range never runs out.
+    let deadline = std::time::Instant::now().checked_add(timeout);
     let status = loop {
         if let Some(status) = child.try_wait().context("failed to wait for nydus-image")? {
             // Nothing it started may outlive it and write its output after the caller's check.
             kill_group(child.id());
             break status;
         }
-        if std::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             kill_group(child.id());
             let _ = child.wait();
             return Err(
