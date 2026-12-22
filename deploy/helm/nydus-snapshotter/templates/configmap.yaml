@@ -18,7 +18,6 @@ data:
     fs_driver_policy = "auto"
 
     [snapshotter.daemon]
-    recover_policy = "failover"
     log_level = {{ .Values.config.logLevel | quote }}
 
     [snapshotter.cache]

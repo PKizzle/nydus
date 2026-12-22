@@ -24,10 +24,9 @@ address = "/run/containerd-nydus/containerd-nydus-grpc.sock"
 cleanup_on_close = true
 
 [snapshotter.daemon]
-# "none", "restart", or "failover" (default). failover parks each mount's
-# /dev/fuse fd in systemd's fd store so containers survive a snapshotter
-# restart/crash — requires a Type=notify unit with FileDescriptorStoreMax.
-recover_policy = "failover"
+# Each mount's /dev/fuse fd or fanotify group is parked in systemd's fd store,
+# so containers survive a snapshotter restart or crash. Requires a Type=notify
+# unit with FileDescriptorStoreMax; see docs/nydus-failover-upgrade.md.
 threads = 4
 log_level = "info"
 
@@ -126,8 +125,7 @@ address = "/run/containerd-nydus/containerd-nydus-api.sock"
 
 [backends.registry]
 # Registry credentials come from the runtime auth store (PUT /api/v1/auth,
-# nydus-credential-bridge) or this env var; see docs/credentials.md.
-auth_env = "IMAGE_PULL_AUTH"
+# nydus-credential-bridge); see docs/credentials.md.
 skip_verify = false
 # For a private-CA registry, trust extra PEM roots instead of skip_verify.
 # Reaches the blob backend AND referrer detection.
