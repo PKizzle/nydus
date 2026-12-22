@@ -558,6 +558,7 @@ pub(crate) mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support O_PATH")]
     fn an_untouched_upperdir_produces_an_empty_layer() {
         let upper = tempfile::tempdir().unwrap();
         let out = upper.path().parent().unwrap().join("upper-empty.tar");
