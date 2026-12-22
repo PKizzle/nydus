@@ -593,6 +593,12 @@ pub struct DaemonSupervisor {
     /// Slugs whose parked group the startup sweep could not finish. The events-answered token
     /// never lists them, so the next process sweeps them again.
     unswept: StdMutex<HashSet<String>>,
+    /// Parked groups whose takeover failed, by slug, kept open and denying every event until a
+    /// daemon of the slug has armed its marks on the same cache files: a closed group would let
+    /// reads of its mount, live or lazily detached under a container's overlay, through to the
+    /// sparse holes' zeros. See [`Self::release_denying_group`].
+    #[cfg(target_os = "linux")]
+    denying_groups: StdMutex<HashMap<String, DeniedGroup>>,
     /// Daemon records the last read of the records dir could not read, and could not decode.
     records_unreadable: AtomicUsize,
     records_undecodable: AtomicUsize,
@@ -668,6 +674,8 @@ impl DaemonSupervisor {
                     .finish()
             },
             unswept: StdMutex::new(HashSet::new()),
+            #[cfg(target_os = "linux")]
+            denying_groups: StdMutex::default(),
             records_unreadable: AtomicUsize::new(0),
             records_undecodable: AtomicUsize::new(0),
             accel_holds: Arc::default(),
@@ -1097,6 +1105,7 @@ impl DaemonSupervisor {
         let armed = self
             .park_failover_state(&slug, &daemon, &supervisor_sock, &daemon_root)
             .await;
+        self.release_denying_group(&slug, armed);
 
         Ok(Arc::new(DaemonInstance {
             image_ref: image_ref_str.to_string(),
@@ -2886,12 +2895,18 @@ impl DaemonSupervisor {
             .filter(|r| r.live)
             .map(|r| (r.slug.as_str(), r))
             .collect();
-        let reclaim = reclaimable_parked(stored.keys().map(String::as_str), &by_slug, complete);
+        // Owned, so a failed takeover can take its group out of `stored`.
+        let reclaim: Vec<String> =
+            reclaimable_parked(stored.keys().map(String::as_str), &by_slug, complete)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
 
         let mut restored = 0;
-        for (slug, fds) in &stored {
+        let slugs: Vec<String> = stored.keys().cloned().collect();
+        for slug in &slugs {
             let Some(record) = by_slug.get(slug.as_str()) else {
-                if reclaim.contains(&slug.as_str()) {
+                if reclaim.contains(slug) {
                     warn!(
                         slug,
                         "preserved fd has no live daemon record; reclaiming the orphaned mount"
@@ -2908,7 +2923,9 @@ impl DaemonSupervisor {
             };
             // Newest parked generation wins: stores written by builds that
             // predate replace-on-park can hold [dead, ..., live] under one name.
-            let Some(fd) = fds.last() else { continue };
+            let Some(fd) = stored[slug].last().map(|fd| fd.as_raw_fd()) else {
+                continue;
+            };
             // Route by what is actually mounted at the record's mountpoint —
             // never by the configured driver. A fanotify-configured node still
             // mounts fusedev for images a kernel EROFS mount cannot serve
@@ -2917,7 +2934,7 @@ impl DaemonSupervisor {
             // observed mount, not the node-level default.
             match adoption_route(mount_fstype_at(&record.mountpoint).as_deref()) {
                 AdoptionRoute::Fanotify => {
-                    match self.restore_fanotify_instance(record, fd.as_raw_fd()).await {
+                    match self.restore_fanotify_instance(record, fd).await {
                         Ok(()) => {
                             restored += 1;
                             info!(slug, image_ref = %record.image_ref, "took over fanotify mount from preserved group fd");
@@ -2927,25 +2944,26 @@ impl DaemonSupervisor {
                             // (systemd's dup would pin a group nobody drains)
                             // and leave the mount for the record rebuild,
                             // which re-arms fresh marks in place.
-                            warn!(slug, image_ref = %record.image_ref, error = format!("{e:#}"), "fanotify takeover failed; falling back to the record rebuild");
-                            if let Err(e) = crate::fdstore::remove_fd(slug) {
-                                warn!(slug, error = %e, "failed to evict preserved fd from the systemd fd store");
+                            // The group stays in systemd's fd store too, so a crash before a
+                            // daemon of this slug replaces it leaves it to the next takeover
+                            // instead of closing it.
+                            warn!(slug, image_ref = %record.image_ref, error = format!("{e:#}"), "fanotify takeover failed; denying its reads until the record rebuild");
+                            if let Some(group) = stored.remove(slug).and_then(|mut fds| fds.pop()) {
+                                self.deny_group(slug, group);
                             }
                         }
                     }
                 }
-                AdoptionRoute::Fusedev => {
-                    match self.restore_instance(record, fd.as_raw_fd()).await {
-                        Ok(()) => {
-                            restored += 1;
-                            info!(slug, image_ref = %record.image_ref, "took over nydus mount from preserved fuse fd");
-                        }
-                        Err(e) => {
-                            warn!(slug, image_ref = %record.image_ref, error = format!("{e:#}"), "failed to take over mount; reclaiming it");
-                            self.reclaim_unadoptable_fd(slug);
-                        }
+                AdoptionRoute::Fusedev => match self.restore_instance(record, fd).await {
+                    Ok(()) => {
+                        restored += 1;
+                        info!(slug, image_ref = %record.image_ref, "took over nydus mount from preserved fuse fd");
                     }
-                }
+                    Err(e) => {
+                        warn!(slug, image_ref = %record.image_ref, error = format!("{e:#}"), "failed to take over mount; reclaiming it");
+                        self.reclaim_unadoptable_fd(slug);
+                    }
+                },
                 AdoptionRoute::Evict => {
                     // Nothing (or something unrecognizable) is mounted there:
                     // the fd cannot be adopted. Evict it from the store, but
@@ -2963,6 +2981,70 @@ impl DaemonSupervisor {
             }
         }
         restored
+    }
+
+    /// Deny every event of `group`, the parked group of `slug` whose takeover failed, until
+    /// [`Self::release_denying_group`] closes it.
+    fn deny_group(&self, slug: &str, group: std::os::fd::OwnedFd) {
+        #[cfg(target_os = "linux")]
+        {
+            let cache_files = file_identities(&self.daemons_root().join(slug).join("stage"));
+            match nydus_service::fanotify::DenyingGroup::spawn(group) {
+                Ok(denying) => {
+                    let denied = DeniedGroup {
+                        _denying: denying,
+                        cache_files,
+                    };
+                    let replaced = self
+                        .denying_groups
+                        .lock()
+                        .unwrap()
+                        .insert(slug.to_string(), denied);
+                    drop(replaced);
+                }
+                Err(e) => {
+                    error!(slug, error = %e, "cannot deny the events of a parked fanotify group")
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (slug, group);
+    }
+
+    /// Close the group of `slug` that `restore_from_store` kept denying, now that a daemon of
+    /// the slug has armed its marks (`armed`: and parked its group in systemd's fd store), if
+    /// the cache files that group marks are still those at the same paths: the new marks then
+    /// serve every reader of them, through any mount. Otherwise, a stage staged anew under a
+    /// still-used mount, the group keeps denying for as long as this process lives.
+    fn release_denying_group(&self, slug: &str, armed: bool) {
+        #[cfg(target_os = "linux")]
+        {
+            let released = {
+                let mut groups = self.denying_groups.lock().unwrap();
+                match groups.get(slug) {
+                    Some(denied) if identities_unchanged(&denied.cache_files) => {
+                        groups.remove(slug)
+                    }
+                    Some(_) => {
+                        warn!(
+                            slug,
+                            "the cache files under a denying fanotify group changed; it keeps denying"
+                        );
+                        None
+                    }
+                    None => None,
+                }
+            };
+            if released.is_some() && !armed {
+                // A daemon that parked its own group replaced this one in the fd store.
+                if let Err(e) = crate::fdstore::remove_fd(slug) {
+                    warn!(slug, error = %e, "failed to evict preserved fd from the systemd fd store");
+                }
+            }
+            drop(released);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (slug, armed);
     }
 
     /// Rebuild live daemon instances from their persisted records at startup.
@@ -3051,6 +3133,8 @@ impl DaemonSupervisor {
                             }
                         }
                     }
+                    // A denying group of this slug stays: the detach is lazy, so a container's
+                    // overlay may still read through the mount.
                     self.clear_failover_state(&record.slug);
                     let _ = fs::remove_file(self.record_path(&record.slug));
                 }
@@ -3318,7 +3402,13 @@ impl DaemonSupervisor {
         let has_auth = backend.registry.as_ref().is_some_and(|r| r.auth.is_some());
         let blobs = Some(self.fanotify_blob_list(slug, backend)?);
         let (daemon, poll) = self
-            .adopt_fanotify_group(image_ref_str, slug, fan_fd, state, blobs, |_| ())
+            .adopt_fanotify_group(image_ref_str, slug, fan_fd, state, blobs, |daemon| {
+                // Its workers stop without answering; the caller denies the group's events.
+                #[cfg(target_os = "linux")]
+                stop_without_answering(daemon);
+                #[cfg(not(target_os = "linux"))]
+                let _ = daemon;
+            })
             .await?;
 
         let (refcount, holders) = restored_holder_state(record);
@@ -3497,14 +3587,8 @@ impl DaemonSupervisor {
                     group.as_raw_fd(),
                     state,
                     Some(blobs),
-                    |new| {
-                        // Its workers stop without answering; the old ones take the queue back.
-                        if let Ok(controller) = controller(new) {
-                            drop(controller.suspend_fanotify_handlers());
-                        }
-                        let _ = new.trigger_stop();
-                        let _ = new.wait();
-                    },
+                    // Its workers stop without answering; the old ones take the queue back.
+                    stop_without_answering,
                 )
                 .await;
             let (daemon, poll) = match adopted {
@@ -4111,14 +4195,19 @@ fn build_checked_view(
 /// exactly the fingerprints its chunks give, and a kernel mount reads it exactly.
 fn check_view(path: &Path) -> std::result::Result<(), NodeViewError> {
     let config = Arc::new(nydus_api::ConfigV2::default());
-    let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(path, config, false)
-        .map_err(|e| view_error(e, "the node view does not load"))?;
-    nydus_rafs::metadata::kernel_layout::check_node_view(&rs, path).map_err(|e| {
-        view_error(
-            e,
-            "the node view stores other fingerprints than its chunks give",
-        )
-    })?;
+    crate::source::contain_parse(
+        || {
+            let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(path, config, false)
+                .map_err(|e| view_error(e, "the node view does not load"))?;
+            nydus_rafs::metadata::kernel_layout::check_node_view(&rs, path).map_err(|e| {
+                view_error(
+                    e,
+                    "the node view stores other fingerprints than its chunks give",
+                )
+            })
+        },
+        || NodeViewError::Refused("the node view check panicked".to_string()),
+    )?;
     match source_unfit(FsDriverType::Fanotify, path, nydus_utils::host_page_size())
         .map_err(|e| view_error(e, "cannot check the node view"))?
     {
@@ -5259,8 +5348,12 @@ fn source_unfit(
         ))));
     }
     let config = Arc::new(nydus_api::ConfigV2::default());
-    let (sb, _) = RafsSuper::load_from_file(bootstrap, config, false)
-        .with_context(|| format!("failed to load bootstrap {}", bootstrap.display()))?;
+    // A panic loading it is an error, not a reason: FUSE would load it the same way.
+    let (sb, _) = crate::source::contain_parse(
+        || RafsSuper::load_from_file(bootstrap, config, false).map_err(anyhow::Error::new),
+        || anyhow::anyhow!("the bootstrap parser panicked"),
+    )
+    .with_context(|| format!("failed to load bootstrap {}", bootstrap.display()))?;
     if !sb.meta.is_v6() {
         return Ok(Some(Unfit::Final("RAFS v5 bootstrap".to_string())));
     }
@@ -5275,12 +5368,17 @@ fn source_unfit(
             "bootstrap has no EROFS device table".to_string(),
         )));
     }
-    match sb.check_v6_block_addrs(bootstrap) {
-        Ok(()) => Ok(None),
-        Err(e @ RafsError::InvalidMetadata(_)) => Ok(Some(Unfit::Layout(format!(
+    // A panic here is an error too: FUSE walks the same chunk tables in-process.
+    match crate::source::contain_parse(|| Ok(sb.check_v6_block_addrs(bootstrap)), || ()) {
+        Err(()) => Err(anyhow::anyhow!(
+            "the chunk layout check of {} panicked",
+            bootstrap.display()
+        )),
+        Ok(Ok(())) => Ok(None),
+        Ok(Err(e @ RafsError::InvalidMetadata(_))) => Ok(Some(Unfit::Layout(format!(
             "chunk layout a kernel mount would misread: {e}"
         )))),
-        Err(e) => Err(anyhow::Error::new(e).context(format!(
+        Ok(Err(e)) => Err(anyhow::Error::new(e).context(format!(
             "failed to check the chunk layout of {}",
             bootstrap.display()
         ))),
@@ -5536,6 +5634,57 @@ async fn deny_stranded_events(
         let _ = (groups, fd_limit);
         Vec::new()
     }
+}
+
+/// A parked group [`DaemonSupervisor::deny_group`] keeps denying, with the identity of the
+/// blob cache files of its stage dir when it began: the files it marks.
+#[cfg(target_os = "linux")]
+struct DeniedGroup {
+    _denying: nydus_service::fanotify::DenyingGroup,
+    cache_files: Vec<(PathBuf, (u64, u64))>,
+}
+
+/// The device and inode of each blob cache file (`*.blob.data`) in `dir`.
+#[cfg(target_os = "linux")]
+fn file_identities(dir: &Path) -> Vec<(PathBuf, (u64, u64))> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            if !entry.file_name().to_string_lossy().ends_with(".blob.data") {
+                return None;
+            }
+            let meta = fs::symlink_metadata(entry.path()).ok()?;
+            meta.is_file()
+                .then(|| (entry.path(), (meta.dev(), meta.ino())))
+        })
+        .collect()
+}
+
+/// Whether every file of `files` is still the same file at the same path.
+#[cfg(target_os = "linux")]
+fn identities_unchanged(files: &[(PathBuf, (u64, u64))]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    files.iter().all(|(path, id)| {
+        fs::symlink_metadata(path).is_ok_and(|meta| (meta.dev(), meta.ino()) == *id)
+    })
+}
+
+/// Stop a fanotify daemon whose takeover failed, its workers first and without answering
+/// what is queued, so whoever holds the group next answers every event exactly once.
+#[cfg(target_os = "linux")]
+fn stop_without_answering(daemon: &Arc<dyn NydusDaemon>) {
+    if let Some(controller) = daemon
+        .as_any()
+        .downcast_ref::<nydus_service::ServiceController>()
+    {
+        drop(controller.suspend_fanotify_handlers());
+    }
+    let _ = daemon.trigger_stop();
+    let _ = daemon.wait();
 }
 
 /// Stop a daemon's service threads WITHOUT unmounting its mountpoint or
@@ -6593,6 +6742,34 @@ mod tests {
         );
     }
 
+    /// A panic parsing an untrusted bootstrap fails that image instead of aborting the process,
+    /// in loading it and in the chunk layout check alike: FUSE would walk the same tables
+    /// in-process, outside any containment, so neither may send the image to FUSE.
+    #[test]
+    fn a_bootstrap_parser_panic_fails_the_image_not_the_process() {
+        let v6 = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/texture/bootstrap/rafs-v6-2.2.boot");
+        crate::source::tests::panic_at_parse(1);
+        let loaded = source_unfit(FsDriverType::Fanotify, &v6, 4096);
+        assert!(
+            format!("{:#}", loaded.unwrap_err()).contains("panicked"),
+            "a load panic is an error"
+        );
+        crate::source::tests::panic_at_parse(2);
+        let checked = source_unfit(FsDriverType::Fanotify, &v6, 4096);
+        assert!(
+            checked
+                .as_ref()
+                .is_err_and(|e| format!("{e:#}").contains("layout check")),
+            "a layout check panic is an error, not a reason to take FUSE: {checked:?}"
+        );
+        // Nothing is left behind: the next check of the same image is unaffected.
+        assert_eq!(
+            source_unfit(FsDriverType::Fanotify, &v6, 4096).unwrap(),
+            None
+        );
+    }
+
     #[test]
     fn kernel_mount_serves_only_consistent_v6_images_on_fanotify_nodes() {
         let texture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/texture/bootstrap");
@@ -6999,6 +7176,12 @@ mod tests {
     /// `artifact/backend/` of a zran image, laid out as an auto-accel sidecar.
     /// With `NYDUS_TAKEOVER_STATE_WITHOUT_BLOB_LIST` set, the successor starts
     /// from the state as releases up to 3.3.0 saved it.
+    /// With `NYDUS_TAKEOVER_CORRUPT_STATE` set, the state cannot be decoded and the
+    /// takeover fails: the successor keeps the group open and denying, so reads
+    /// fail rather than return zeros, until the record rebuild serves the mount.
+    /// With `NYDUS_TAKEOVER_REBUILD_FAILS` set as well, the rebuild fails too (its
+    /// bootstrap is gone): a reader still holding the lazily detached mount keeps
+    /// getting EIO, never zeros.
     /// With `NYDUS_TAKEOVER_REMOVE_BLOB` naming a file of the backend dir (a zran
     /// index blob), the predecessor reads a file before it is killed and the
     /// file is removed before the successor starts, as containerd's garbage
@@ -7051,8 +7234,41 @@ mod tests {
                 // SAFETY: set before anything else in this process reads the environment.
                 unsafe { std::env::set_var("LISTEN_PID", std::process::id().to_string()) };
                 let supervisor = supervisor();
-                assert_eq!(runtime.block_on(supervisor.restore_from_store()), 1);
                 let mountpoint = PathBuf::from(std::env::var("NYDUS_TAKEOVER_MNT").unwrap());
+                if std::env::var_os("NYDUS_TAKEOVER_CORRUPT_STATE").is_some() {
+                    assert_eq!(runtime.block_on(supervisor.restore_from_store()), 0);
+                    // Until the rebuild serves the mount, a read of data never fetched fails
+                    // instead of returning the sparse hole's zeros.
+                    let read = fs::read(mountpoint.join("passwd"));
+                    assert_eq!(
+                        read.as_ref().map_err(|e| e.raw_os_error()).err(),
+                        Some(Some(libc::EIO)),
+                        "a read before the rebuild returned {read:?}"
+                    );
+                    if std::env::var_os("NYDUS_TAKEOVER_REBUILD_FAILS").is_some() {
+                        // A container still reading the mount when its rebuild fails: the
+                        // detach is lazy, so its reads keep reaching the cache files.
+                        let mut held = fs::File::open(mountpoint.join("passwd")).unwrap();
+                        let source = root.join("artifact/stage/bootstrap");
+                        let moved = source.with_extension("gone");
+                        fs::rename(&source, &moved).unwrap();
+                        let rebuilt = runtime.block_on(supervisor.rebuild_from_records());
+                        fs::rename(&moved, &source).unwrap();
+                        assert_eq!(rebuilt, 0, "the rebuild without its bootstrap succeeded");
+                        let read = io::Read::read_to_end(&mut held, &mut Vec::new());
+                        assert_eq!(
+                            read.as_ref().map_err(|e| e.raw_os_error()).err(),
+                            Some(Some(libc::EIO)),
+                            "a read after the failed rebuild returned {read:?}"
+                        );
+                        println!("SUCCESSOR_READ_OK");
+                        let _ = io::Read::read_to_end(&mut io::stdin(), &mut Vec::new());
+                        return;
+                    }
+                    assert_eq!(runtime.block_on(supervisor.rebuild_from_records()), 1);
+                } else {
+                    assert_eq!(runtime.block_on(supervisor.restore_from_store()), 1);
+                }
                 // After a graceful exit the stranded read stays blocked, holding the pages a
                 // read of the same file would wait for; every other file is served.
                 let files: &[&str] = if std::env::var_os("NYDUS_TAKEOVER_GRACEFUL").is_some() {
@@ -7159,6 +7375,10 @@ mod tests {
         if let Some(blob) = std::env::var_os("NYDUS_TAKEOVER_REMOVE_BLOB") {
             fs::remove_file(root.join("artifact/backend").join(blob)).unwrap();
         }
+        // A state the successor cannot decode, as after a rollback across a state change.
+        if std::env::var_os("NYDUS_TAKEOVER_CORRUPT_STATE").is_some() {
+            atomic_write(&supervisor().failover_state_path(&fd_name), b"not a state").unwrap();
+        }
         // An upgrade from a release whose saved state has no blob list.
         if std::env::var_os("NYDUS_TAKEOVER_STATE_WITHOUT_BLOB_LIST").is_some() {
             let state_path = supervisor().failover_state_path(&fd_name);
@@ -7214,12 +7434,19 @@ mod tests {
                 .env("LISTEN_FDS", "1")
                 .env("LISTEN_FDNAMES", &fd_name),
         };
-        // SAFETY: dup2 is async-signal-safe; it hands the fds over as LISTEN_FDS fds 3 and 4.
+        // SAFETY: dup2 and close are async-signal-safe; they hand the fds over as LISTEN_FDS fds
+        // 3 and 4 and close the copies this test received without close-on-exec, so the successor
+        // holds only what systemd would pass it.
         unsafe {
             command.pre_exec(move || {
                 if libc::dup2(raw, 3) < 0 || raw_token.is_some_and(|token| libc::dup2(token, 4) < 0)
                 {
                     return Err(io::Error::last_os_error());
+                }
+                for fd in std::iter::once(raw).chain(raw_token) {
+                    if fd > 4 {
+                        libc::close(fd);
+                    }
                 }
                 Ok(())
             });

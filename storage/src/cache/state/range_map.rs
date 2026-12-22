@@ -67,13 +67,13 @@ impl RangeMap for BlobRangeMap {
     }
 
     /// Check whether all data in the range are ready for use.
+    // The per-range checks read the bits asked about, never `is_range_all_ready`: that
+    // confirms a complete map by reading every bit.
     fn is_range_ready(&self, start: u64, count: u64) -> StorageResult<bool> {
-        if !self.is_range_all_ready() {
-            let (start_index, end_index) = self.get_range(start, count)?;
-            for index in start_index..end_index {
-                if !self.map.is_chunk_ready(index).0 {
-                    return Ok(false);
-                }
+        let (start_index, end_index) = self.get_range(start, count)?;
+        for index in start_index..end_index {
+            if !self.map.is_chunk_ready(index).0 {
+                return Ok(false);
             }
         }
 
@@ -86,33 +86,26 @@ impl RangeMap for BlobRangeMap {
         count: u64,
         _owner: PendingOwner,
     ) -> StorageResult<Option<Vec<u64>>> {
-        if self.is_range_all_ready() {
+        let (start_index, end_index) = self.get_range(start, count)?;
+        let mut vec = Vec::with_capacity(count as usize);
+
+        for index in start_index..end_index {
+            if !self.map.is_chunk_ready(index).0 {
+                vec.push((index as u64) << self.shift);
+            }
+        }
+
+        if vec.is_empty() {
             Ok(None)
         } else {
-            let (start_index, end_index) = self.get_range(start, count)?;
-            let mut vec = Vec::with_capacity(count as usize);
-
-            for index in start_index..end_index {
-                if !self.map.is_chunk_ready(index).0 {
-                    vec.push((index as u64) << self.shift);
-                }
-            }
-
-            if vec.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(vec))
-            }
+            Ok(Some(vec))
         }
     }
 
     fn set_range_ready_and_clear_pending(&self, start: u64, count: u64) -> StorageResult<()> {
-        if !self.is_range_all_ready() {
-            let (start_index, end_index) = self.get_range(start, count)?;
-
-            for index in start_index..end_index {
-                self.map.set_chunk_ready(index)?;
-            }
+        let (start_index, end_index) = self.get_range(start, count)?;
+        for index in start_index..end_index {
+            self.map.set_chunk_ready(index)?;
         }
 
         Ok(())

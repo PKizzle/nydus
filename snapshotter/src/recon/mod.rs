@@ -1439,14 +1439,21 @@ fn dead_mount_transitions<'a>(
 /// without it. Anything the blob table does not name is not opened.
 fn unopenable_blobs(bootstrap: &Path, backend: &Path, cache_dir: &Path) -> Result<Vec<String>> {
     use nydus_storage::device::BlobFeatures;
-    let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(
-        bootstrap,
-        Arc::new(nydus_api::ConfigV2::default()),
-        false,
+    let blobs = crate::source::contain_parse(
+        || {
+            nydus_rafs::metadata::RafsSuper::load_from_file(
+                bootstrap,
+                Arc::new(nydus_api::ConfigV2::default()),
+                false,
+            )
+            .map(|(rs, _)| rs.superblock.get_blob_infos())
+            .map_err(anyhow::Error::new)
+        },
+        || anyhow::anyhow!("the bootstrap parser panicked"),
     )
     .with_context(|| format!("load bootstrap {}", bootstrap.display()))?;
     let mut ids = Vec::new();
-    for blob in rs.superblock.get_blob_infos() {
+    for blob in blobs {
         ids.push(blob.raw_blob_id().to_string());
         // As `source::trust::check_blob_binding` names the separate meta blob.
         if blob.has_feature(BlobFeatures::SEPARATE)
@@ -2636,6 +2643,14 @@ proc /proc proc rw,nosuid 0 0
             "{body}"
         );
         assert!(body.contains("snapshotter_auto_accel_live_mounts_unchecked 1\n"));
+    }
+
+    #[test]
+    fn a_bootstrap_parser_panic_fails_only_the_blob_count() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::source::tests::panic_at_parse(1);
+        let counted = unopenable_blobs(&dir.path().join("bootstrap"), dir.path(), dir.path());
+        assert!(format!("{:#}", counted.unwrap_err()).contains("panicked"));
     }
 
     /// The blob table of a real bootstrap: an empty backend misses its blob, a link to an
