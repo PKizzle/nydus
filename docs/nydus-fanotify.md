@@ -687,7 +687,9 @@ of the staged view, the node view format (`NODE_VIEW_FORMAT`), the snapshotter v
 host page size. That record is written only after `check_node_view` and the layout checks passed.
 A record that differs only in the snapshotter version (another release checked the view) makes
 the running release run those checks on the staged view again: it is mounted, and the record
-rewritten, only if they pass. So the view a mount uses was built as this view format, checked by
+rewritten, only if they pass. The record of 3.6.3 and 3.6.4 names no format; their views are
+format 1 byte for byte, so it is read as format 1 and goes through the same checks. Older
+releases wrote another EROFS uuid, and their views are built again. So the view a mount uses was built as this view format, checked by
 this release, padded to this page size, and its bytes are unchanged since; anything else builds
 the view again. The builder test `node_view_golden` pins the view of a fixture to the format, so a
 change to what the builder writes fails until the format is bumped. `bootstrap.view-of` stays while a view
