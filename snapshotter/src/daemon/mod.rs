@@ -4299,10 +4299,26 @@ fn view_check(view: &Path) -> io::Result<String> {
     ))
 }
 
-/// Whether two [`view_check`] records differ in the snapshotter version only.
-fn differs_in_version_only(a: &str, b: &str) -> bool {
+/// Releases whose check record names no view format, and whose `nydus-image node-view` writes the
+/// same bytes as [`NODE_VIEW_FORMAT`] 1 for the same source. 3.6.2 and older write another EROFS
+/// uuid, so their views are built again.
+const FORMAT_1_RELEASES: [&str; 2] = ["3.6.3", "3.6.4"];
+
+/// `record` with the view format a release of [`FORMAT_1_RELEASES`] built its view as, in the
+/// form of [`view_check`]; any other record as it is.
+fn with_view_format(record: &str) -> String {
+    match record.split(' ').collect::<Vec<_>>()[..] {
+        [hash, version, page] if FORMAT_1_RELEASES.contains(&version) => {
+            format!("{hash} format-1 {version} {page}")
+        }
+        _ => record.to_string(),
+    }
+}
+
+/// Whether two [`view_check`] records agree in all but the snapshotter version.
+fn agree_but_in_version(a: &str, b: &str) -> bool {
     let (a, b): (Vec<_>, Vec<_>) = (a.split(' ').collect(), b.split(' ').collect());
-    a.len() == 4 && b.len() == 4 && a[2] != b[2] && (a[0], a[1], a[3]) == (b[0], b[1], b[3])
+    a.len() == 4 && b.len() == 4 && (a[0], a[1], a[3]) == (b[0], b[1], b[3])
 }
 
 /// Whether the stage dir holds a node view of the source with SHA-256 `digest` that can be mounted
@@ -4332,7 +4348,8 @@ fn staged_view_is_current(digest: &str, stage_dir: &Path) -> io::Result<bool> {
         return Ok(true);
     }
     // Another release built and checked it: its checks may have been weaker than these.
-    if !differs_in_version_only(checked.trim(), &current) || check_view(&staged).is_err() {
+    let checked = with_view_format(checked.trim());
+    if !agree_but_in_version(&checked, &current) || check_view(&staged).is_err() {
         return Ok(false);
     }
     atomic_write(&stage_dir.join(VIEW_CHECK_RECORD), current.as_bytes())?;
@@ -6221,11 +6238,11 @@ mod tests {
         assert!(!stage_mount_source(&viewer(&tool), &src, &stage, true, None).unwrap());
         assert_eq!(runs(), 2);
 
-        // One built as another view format is built again, as is the record of older releases,
-        // which named the crate version only.
+        // One built as another view format is built again, as is the record of a release that
+        // named the crate version only and wrote another format.
         for other in [
             format!("{hash} format-0 {version} {page}"),
-            format!("{hash} {version} {page}"),
+            format!("{hash} 3.6.2 {page}"),
         ] {
             stage_view(&view);
             fs::write(stage.join(VIEW_CHECK_RECORD), other).unwrap();
@@ -6300,6 +6317,59 @@ mod tests {
             fs::read_to_string(stage.join(VIEW_CHECK_RECORD)).unwrap(),
             view_check(&staged).unwrap()
         );
+    }
+
+    /// The record of a release before view formats names its version only. A view of a release
+    /// known to write format 1 is checked again and mounted without building it; one of any other
+    /// release is built again, though it is the same view.
+    #[test]
+    fn a_view_of_a_release_before_view_formats_is_checked_by_its_version() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let texture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/texture/bootstrap");
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        fs::copy(texture.join("rafs-v6-2.2.boot"), &src).unwrap();
+        let stage = dir.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        let staged = stage.join("bootstrap");
+        let ran = dir.path().join("ran");
+        let tool = dir.path().join("nydus-image");
+        fs::write(
+            &tool,
+            format!("#!/bin/sh\ntouch {}\nexit 2\n", ran.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let page = nydus_utils::host_page_size();
+
+        for (version, rebuilt) in [
+            ("3.6.4", false),
+            ("3.6.3", false),
+            ("3.6.2", true),
+            ("0.0.1", true),
+        ] {
+            let _ = fs::remove_file(&ran);
+            fs::copy(texture.join("rafs-v6-2.2.view"), &staged).unwrap();
+            nydus_service::erofs_folio::pad_to_page_size(&staged).unwrap();
+            fs::write(stage.join(VIEW_SOURCE_RECORD), source_digest(&src).unwrap()).unwrap();
+            let hash = source_digest(&staged).unwrap();
+            fs::write(
+                stage.join(VIEW_CHECK_RECORD),
+                format!("{hash} {version} {page}"),
+            )
+            .unwrap();
+
+            let is_view = stage_mount_source(&viewer(&tool), &src, &stage, true, None).unwrap();
+            assert_eq!(ran.exists(), rebuilt, "{version}");
+            assert_eq!(is_view, !rebuilt, "{version}");
+            if !rebuilt {
+                assert_eq!(
+                    fs::read_to_string(stage.join(VIEW_CHECK_RECORD)).unwrap(),
+                    view_check(&staged).unwrap()
+                );
+            }
+        }
     }
 
     /// A view rebuilt for a new snapshotter version keeps `bootstrap.view-of` while the tool runs,
