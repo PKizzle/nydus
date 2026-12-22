@@ -3805,6 +3805,7 @@ mod tests {
     /// Only a fanotify group is denied: another descriptor parked under the same name, such as
     /// `/dev/fuse`, would have its bytes parsed as events naming descriptors to close.
     #[test]
+    #[cfg_attr(miri, ignore = "Miri file descriptors are not in /proc/self/fd")]
     fn a_denying_group_refuses_a_descriptor_that_is_not_a_fanotify_group() {
         let not_a_group: OwnedFd = File::open("/dev/null").unwrap().into();
         let refused = DenyingGroup::spawn(not_a_group);
@@ -3815,6 +3816,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support SOCK_SEQPACKET")]
     fn a_denying_group_answers_an_event_queued_before_it_drops() {
         let mut fds = [0; 2];
         // SAFETY: `fds` is a writable array of two descriptors, as `socketpair` requires.
