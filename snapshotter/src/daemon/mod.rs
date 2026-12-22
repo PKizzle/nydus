@@ -6576,6 +6576,11 @@ mod tests {
         let count = |i: usize| node_view_seconds()[i].1.count();
         let (refused, failed) = (count(1), count(2));
         let src = dir.path().join("bootstrap");
+        // Written before anything here spawns: a fork that inherits its write descriptor would
+        // fail its exec with ETXTBSY.
+        let refuse = dir.path().join("refuse");
+        fs::write(&refuse, "#!/bin/sh\nexit 2\n").unwrap();
+        fs::set_permissions(&refuse, fs::Permissions::from_mode(0o755)).unwrap();
         // A viewer that cannot run says nothing about the image.
         let digest = || "0".repeat(64);
         let err = build_view(
@@ -6590,9 +6595,6 @@ mod tests {
         assert!(count(2) > failed);
         // Exit status 2 is the viewer's verdict that the image has no view.
         fs::write(&src, b"bootstrap").unwrap();
-        let refuse = dir.path().join("refuse");
-        fs::write(&refuse, "#!/bin/sh\nexit 2\n").unwrap();
-        fs::set_permissions(&refuse, fs::Permissions::from_mode(0o755)).unwrap();
         let err = build_view(&viewer(&refuse), &src, digest(), dir.path())
             .err()
             .unwrap();
