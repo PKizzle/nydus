@@ -75,6 +75,17 @@ Because nydusd is in-process, upgrading nydusd **is** upgrading the snapshotter:
 With the fd store armed, running containers keep their mounts across the restart; the new binary
 adopts them via `restore_from_store`. This replaces the old "hot upgrade nydusd" flow entirely.
 
+When a fanotify takeover fails (the saved state is missing or cannot be decoded, for example after
+a rollback, or the daemon does not reach RUNNING in time), the snapshotter logs `fanotify takeover
+failed; denying its reads until the record rebuild` and keeps the parked group open, answering its
+events with `EIO`. The group also stays in the fd store, so a crash in between leaves it to the next
+takeover. It is closed once a new daemon of the image has armed its marks on the same cache files,
+normally the record rebuild that follows; reads of data never fetched fail until then instead of
+returning the sparse holes' zeros. If the rebuild fails too, the mount is detached lazily and the
+group keeps denying for as long as the process runs, since a container's overlay may still read
+through it; it is closed when a later start of the image arms the same cache files, and kept when
+their files changed.
+
 ## Replacing live daemons via the API
 
 The sysctl API (default socket `/run/containerd-nydus/containerd-nydus-api.sock`) exposes a
