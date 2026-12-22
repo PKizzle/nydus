@@ -16,9 +16,10 @@
 //! On settle (no new files for `settle_idle`, or `settle_max` elapsed
 //! whichever first), the capture gives up its share of the mount mark, so a
 //! settled image costs no further events, and the accumulator is flushed as a
-//! [`PrefetchProfile`] into the existing controller — same code path the optimizer NRI plugin uses via
-//! the sysctl `/api/v1/prefetch/profile` endpoint — which persists it and
-//! enqueues a conversion job in [`AutoZranManager`].
+//! [`PrefetchProfile`] into the existing controller — same code path the
+//! optimizer NRI plugin uses via the sysctl `/api/v1/prefetch/profile`
+//! endpoint — which persists it and enqueues a conversion job in
+//! [`AutoZranManager`].
 //!
 //! In the two-stage auto-accel model this settle-driven enqueue is STAGE 2
 //! (`AutoZranStage::Optimize`): stage 1 (`Base`, empty prefetch) is enqueued
