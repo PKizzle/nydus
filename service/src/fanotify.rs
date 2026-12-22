@@ -1221,6 +1221,13 @@ impl FanotifyHandler {
 
     /// The mounted files, relative to the mountpoint, that read each chunk of `backing`'s blob.
     fn chunk_users(&self, backing: &BlobBacking) -> Result<HashMap<u32, Vec<PathBuf>>> {
+        crate::contain_parse(
+            || self.walk_chunk_users(backing),
+            || std::io::Error::other("fanotify: the bootstrap parser panicked walking chunk users"),
+        )
+    }
+
+    fn walk_chunk_users(&self, backing: &BlobBacking) -> Result<HashMap<u32, Vec<PathBuf>>> {
         let (rs, _) = RafsSuper::load_from_file(
             &self.bootstrap_path,
             Arc::new(nydus_api::ConfigV2::default()),
@@ -2176,9 +2183,15 @@ fn install_bootstrap_digests(
             bootstrap.display()
         )
     };
-    let (rs, _) = RafsSuper::load_from_file(bootstrap, config.clone(), false).inspect_err(log)?;
-    let blobs = rs.superblock.get_blob_infos();
-    let tables = chunk_digest_tables(&rs).inspect_err(log)?;
+    let (blobs, tables) = crate::contain_parse(
+        || {
+            let (rs, _) =
+                RafsSuper::load_from_file(bootstrap, config.clone(), false).inspect_err(log)?;
+            let tables = chunk_digest_tables(&rs).inspect_err(log)?;
+            Ok::<_, std::io::Error>((rs.superblock.get_blob_infos(), tables))
+        },
+        || std::io::Error::other("fanotify: the bootstrap parser panicked reading chunk digests"),
+    )?;
     for backing in backings {
         let info = backing.blob.blob_info();
         // A tarfs device is the layer's tar itself; nothing is ever filled into it.
@@ -3282,6 +3295,16 @@ mod tests {
         let plain = File::open(dir.path()).unwrap();
         assert_eq!(deny_stranded_events(plain.as_raw_fd(), 1).unwrap(), None);
         drop(group);
+    }
+
+    /// A parser panic reading a bootstrap's chunk digests fails the handler's construction.
+    #[test]
+    fn a_bootstrap_parser_panic_fails_installing_chunk_digests() {
+        let bootstrap = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/texture/bootstrap/rafs-v6-2.2.boot");
+        crate::tests::panic_at_parse(1);
+        let installed = super::install_bootstrap_digests(&bootstrap, &Default::default(), &[]);
+        assert!(installed.unwrap_err().to_string().contains("panicked"));
     }
 
     #[test]
