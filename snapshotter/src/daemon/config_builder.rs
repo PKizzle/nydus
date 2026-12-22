@@ -76,6 +76,7 @@ pub fn file_cache_options(cfg: &SnapshotterConfig) -> FileCacheConfig {
     FileCacheConfig {
         borrow_from: borrow_patterns(cfg),
         pending_fill_timeout_secs: cfg.snapshotter.cache.pending_fill_timeout_secs,
+        reopen_timeout_secs: cfg.snapshotter.cache.reopen_timeout_secs,
         ..Default::default()
     }
 }
@@ -631,7 +632,8 @@ mod tests {
         );
     }
 
-    /// `pending_fill_timeout_secs` reaches the file cache of every driver's daemon.
+    /// `pending_fill_timeout_secs` and `reopen_timeout_secs` reach the file cache of every
+    /// driver's daemon.
     #[test]
     fn pending_fill_timeout_reaches_every_driver_config() {
         let image = parse_image_ref("docker.io/library/nginx:latest").unwrap();
@@ -650,16 +652,17 @@ mod tests {
                 ),
             ]
             .map(|c| {
-                c.cache
-                    .unwrap()
-                    .file_cache
-                    .unwrap()
-                    .pending_fill_timeout_secs
+                let file_cache = c.cache.unwrap().file_cache.unwrap();
+                (
+                    file_cache.pending_fill_timeout_secs,
+                    file_cache.reopen_timeout_secs,
+                )
             })
         };
-        assert_eq!(timeouts(&cfg), [None, None]);
+        assert_eq!(timeouts(&cfg), [(None, None); 2]);
         cfg.snapshotter.cache.pending_fill_timeout_secs = Some(600);
-        assert_eq!(timeouts(&cfg), [Some(600), Some(600)]);
+        cfg.snapshotter.cache.reopen_timeout_secs = Some(60);
+        assert_eq!(timeouts(&cfg), [(Some(600), Some(60)); 2]);
     }
 
     #[test]
