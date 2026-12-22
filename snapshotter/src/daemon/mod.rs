@@ -2864,13 +2864,20 @@ impl DaemonSupervisor {
     pub async fn restore_from_store(&self) -> usize {
         // Before anything adopts or heals a mount, so both see padded sources.
         let daemons = self.config.snapshotter.root.join("daemons");
-        let padded = blocking::unblock(move || {
-            pad_live_erofs_sources(
+        let (padded, scratch) = blocking::unblock(move || {
+            let padded = pad_live_erofs_sources(
                 &fs::read_to_string("/proc/self/mounts").unwrap_or_default(),
                 &daemons,
-            )
+            );
+            (padded, remove_view_scratch_dirs(&daemons))
         })
         .await;
+        if scratch > 0 {
+            info!(
+                scratch,
+                "removed node view scratch dirs left by a stopped build"
+            );
+        }
         if padded > 0 {
             info!(
                 padded,
@@ -4055,6 +4062,36 @@ fn pad_live_erofs_sources(mounts: &str, daemons: &Path) -> usize {
         }
     }
     padded
+}
+
+/// Removes the scratch dirs [`build_view`] makes in `daemons/<slug>/stage/`, and returns how
+/// many. One is left only by a process that died mid-build, since its `TempDir` never dropped;
+/// call it at startup, before anything builds a view. The cache GC counts stage files as pinned,
+/// so a leftover would otherwise stay forever.
+fn remove_view_scratch_dirs(daemons: &Path) -> usize {
+    let mut removed = 0;
+    let Ok(slugs) = fs::read_dir(daemons) else {
+        return 0;
+    };
+    for slug in slugs.flatten() {
+        let Ok(entries) = fs::read_dir(slug.path().join("stage")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let scratch = entry.file_name().to_string_lossy().starts_with("view.")
+                && entry.file_type().is_ok_and(|t| t.is_dir());
+            if !scratch {
+                continue;
+            }
+            match fs::remove_dir_all(entry.path()) {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    warn!(dir = %entry.path().display(), error = %e, "failed to remove a node view scratch dir")
+                }
+            }
+        }
+    }
+    removed
 }
 
 /// File in a fanotify stage dir recording the source its staged `bootstrap` is the node view of:
@@ -6060,6 +6097,44 @@ mod tests {
         fs::copy(&dst, &src).unwrap();
         stage_bootstrap(&src, &dst).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), staged);
+    }
+
+    /// Only `view.*` dirs directly in a stage dir go: the staged view, its records, the caches
+    /// and anything outside a stage dir stay.
+    #[test]
+    fn remove_view_scratch_dirs_removes_only_scratch_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemons = dir.path().join("daemons");
+        let stage = daemons.join("a").join("stage");
+        let scratch = stage.join("view.Ab12Cd");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join("bootstrap"), "partial view").unwrap();
+        fs::write(scratch.join("node-view.stderr"), "").unwrap();
+        let keep = [
+            stage.join("bootstrap"),
+            stage.join(VIEW_SOURCE_RECORD),
+            stage.join(VIEW_CHECK_RECORD),
+            stage.join("view.file"),
+            stage.join("0123.blob.data"),
+        ];
+        for f in &keep {
+            fs::write(f, "x").unwrap();
+        }
+        let elsewhere = daemons.join("b").join("mnt").join("view.x");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(daemons.join("c")).unwrap();
+
+        assert_eq!(remove_view_scratch_dirs(&daemons), 1);
+        assert!(!scratch.exists());
+        assert!(keep.iter().all(|f| f.exists()));
+        assert!(elsewhere.exists());
+        // So the cache GC finds nothing of it to count as pinned.
+        let mut left = Vec::new();
+        for e in fs::read_dir(&stage).unwrap() {
+            left.push(e.unwrap().file_name());
+        }
+        assert_eq!(left.len(), keep.len());
+        assert_eq!(remove_view_scratch_dirs(&dir.path().join("missing")), 0);
     }
 
     #[test]
