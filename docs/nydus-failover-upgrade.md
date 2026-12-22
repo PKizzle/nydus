@@ -11,8 +11,8 @@ running containers must keep their rootfs mounts working while the process bounc
 
 ## How failover works
 
-1. When a nydus image is mounted with `recover_policy = "failover"`, the supervisor snapshots the
-   daemon's state (`daemon.save()`), writes it atomically to
+1. When a nydus image is mounted over FUSE, the supervisor snapshots the daemon's state
+   (`daemon.save()`), writes it atomically to
    `<root>/daemons/<slug>/upgrade.state`, and parks the mount's `/dev/fuse` descriptor in
    **systemd's file-descriptor store** via `sd_notify(FDSTORE=1, FDNAME=<slug>)`
    (`snapshotter/src/fdstore.rs`, `snapshotter/src/failover.rs`).
@@ -32,11 +32,8 @@ so a crash mid-write can never leave a truncated record that silently disables t
 
 ### Snapshotter config
 
-```toml
-[snapshotter.daemon]
-# "none", "restart", or "failover" (the default).
-recover_policy = "failover"
-```
+Nothing to set: every FUSE daemon is parked. `[snapshotter.daemon] recover_policy` is still
+accepted for compatibility with older configs, but nothing reads it.
 
 ### systemd unit
 
@@ -116,4 +113,4 @@ The response reports `attempted`/`upgraded`/`skipped`/`failed` per daemon.
   container's rootfs is still readable and `journalctl -u nydus-snapshotter` shows
   `resumed nydus daemons from preserved fuse descriptors` after the restart.
 - CI: the takeover smoke test (`.github/workflows/smoke.yml`, `takeover-test`) exercises the
-  full kill/adopt loop with `recover_policy = "failover"` on every PR.
+  full kill/adopt loop on every PR.
