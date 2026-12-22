@@ -1,4 +1,4 @@
-# Operations: memory stats and CPU profiling for the Rust snapshotter
+# Operations: memory stats, profiling and releases for the Rust snapshotter
 
 The Go snapshotter (`containerd/nydus-snapshotter`) exposes `net/http/pprof` for live
 heap/goroutine/CPU profiling. The Rust snapshotter (`snapshotter/`) does **not** port that
@@ -80,6 +80,36 @@ Pretty-printed with `jq`:
 curl -s --unix-socket /run/containerd-nydus/containerd-nydus-api.sock \
   http://localhost/debug/allocator | jq .
 ```
+
+## Startup and systemd's start timeout
+
+Before it sends `READY=1`, the snapshotter takes over the daemons whose fds systemd preserved,
+rebuilds the remaining live daemon records, sweeps orphaned mounts and opens the snapshot store,
+importing a legacy bbolt `metadata.db` into an empty one. How long that takes grows with the
+number of records, mounts and snapshots, so no fixed `TimeoutStartSec` suits every node. Before
+each unit of that work the snapshotter sends `EXTEND_TIMEOUT_USEC` (`sd_notify(3)`), asking for
+the time that unit may take. systemd then stops a start only when a single unit overruns its own
+budget, however many units there are, and never shortens the unit's own `TimeoutStartSec`.
+
+| Unit of work | Time asked for |
+|---|---|
+| one fd takeover | `reopen_timeout_secs` (a fanotify takeover reopening its cache files) + `startup_timeout_secs` |
+| one record rebuild | the node-view build timeout for its bootstrap (`node_view_timeout_secs` + `node_view_timeout_secs_per_mib` per MiB) + the takeover budget |
+| one mount layer swept | `startup_timeout_secs` |
+| opening the snapshot store | `startup_timeout_secs` |
+| one legacy snapshot imported | `startup_timeout_secs` |
+
+```toml
+[snapshotter.daemon]
+# How long a started daemon may take to reach RUNNING, and the time asked for each
+# unit of startup progress above. Unset: 30, the daemon wait used before it was
+# configurable.
+startup_timeout_secs = 30
+```
+
+Hashing, staging, mount syscalls, the journal replay and the bbolt import have no timeout of
+their own; they block only on the local disk. On a node whose disk can stall longer than
+`startup_timeout_secs` for one such step, raise it.
 
 ## cgroup v2 memory controls
 
@@ -212,6 +242,7 @@ The sysctl `/metrics` endpoint reports:
 |---|---|---|
 | `nydus_snapshotter_fanotify_starts_total{stage="warm\|cold"}` | counter | fanotify starts after a release (or of a new image) that found a staged mount source, and those that did not |
 | `nydus_snapshotter_node_views_total{result="reused\|built"}` | counter | node views mounted again as staged, and built |
+| `nydus_snapshotter_node_view_seconds{result="built\|refused\|failed"}` | histogram | node view builds: `refused` when the image has no view or the view fails its checks, `failed` when the node could not build one (a timeout included). Buckets 50 ms to 120 s |
 | `nydus_snapshotter_retention_evictions_total{reason}` | counter | evicted stages: `idle`, `max_bytes`, `min_free`, `gc_max_bytes` |
 | `nydus_snapshotter_retained_stages`, `nydus_snapshotter_retained_bytes` | gauge | retained stages and their allocated bytes after the last pass |
 | `nydus_snapshotter_retention_max_bytes`, `nydus_snapshotter_retention_min_free_bytes` | gauge | the effective limits |
@@ -220,6 +251,25 @@ The sysctl `/metrics` endpoint reports:
 The gauges appear once a retention pass has run. `GET /api/v1/daemons` lists the stopped records
 of retained (and evicted) stages with `live: false`; `updated_at` is the stop time, and
 `released_at` the time of the release, and `start_gap` the image's learned start gap in seconds.
+
+## Fanotify responses
+
+Every pre-content event a fanotify daemon answers is counted, on both `/metrics` endpoints:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `nydus_snapshotter_fanotify_responses_total{slug,verdict,errno}` | counter | events answered by the daemon of `daemons/<slug>`: `verdict="allow"`; `verdict="deny"` with the errno it denied with (`EIO`, `ENOSPC`, `EDQUOT`), for an event the daemon could not fill or that failed validation; `verdict="deny_failed"` (`EIO`) for every event of a failed handler waiting to be replaced, or of the group of a failed takeover kept open under its mount |
+
+A series appears with its first count. A daemon that replaces another on the same mount (a heal,
+an in-process takeover, a restart of the image) counts on from where the last one stopped, and a
+series stays, with its last counts, once its daemon is gone; a restart of the snapshotter starts
+every series over. Use `rate()` or `increase()`. A denied read is an `EIO` in a
+container (EROFS reports every denial as `EIO`), and an `mmap` reader of a page that cannot be
+filled gets `SIGBUS`, so any sustained denial rate is worth an alert, for example
+`sum by (verdict, errno) (rate(nydus_snapshotter_fanotify_responses_total{verdict!="allow"}[5m])) > 0`
+held for 10 minutes. A serving handler also logs each denial (`failed to serve pre-content event`), but a flood
+of them can exceed journald's per-unit rate limit, which then drops every other line of the unit
+too.
 
 ## Cache borrowing
 
@@ -237,6 +287,31 @@ Borrowing happens only between caches of the same backend: each cache dir names 
 `borrow-identity` file written at the image's first start with borrowing on. Opening a lender for
 the first time briefly creates a fanotify group (one of `fs.fanotify.max_user_groups`); an open
 that fails for such a limit is retried later with a backoff.
+
+## On-demand fill latency
+
+The sysctl `/metrics` endpoint reports how fanotify pre-access events on a blob a daemon serves
+were answered, process-wide (no image label):
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `nydus_snapshotter_fanotify_event_seconds{result="ready\|filled\|waited"}` | histogram | time from identifying the blob to the range being ready: `ready` found every chunk cached, `filled` fetched chunks itself (from the backend, another image's cache, or intact bytes already on disk), `waited` waited for other events fetching them. Buckets 50 µs to 120 s |
+| `nydus_snapshotter_fanotify_fill_bytes_total` | counter | uncompressed bytes those events read from the backend, cached chunks inside a run they read included |
+
+The `_count` series split events into cache hits (`ready`) and fills. Events that fail, and
+events on files no daemon manages (the bootstrap), are not in the histogram. A fill amplifies the
+range to `user_io_batch_size`, so the fill bytes are larger than the bytes read.
+
+## Conversion time
+
+With auto-accel on, the `/metrics` endpoints report how long node-local conversions take:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `snapshotter_auto_zran_step_seconds{step="create\|merge"}` | histogram | wall time of each `nydus-image` subprocess, one `create` per layer and one `merge` per job, failed runs included |
+| `snapshotter_auto_zran_conversion_seconds{stage="base\|optimize"}` | histogram | jobs that converted the image, from the start of the conversion to the upload of the sidecar; a wait for a peer's sidecar before it is not included, nor are jobs that found a sidecar already there |
+
+Buckets are 1 s to 30 min.
 
 ## zstd decoding restarts
 
@@ -296,6 +371,36 @@ container's read hangs up to this long before it fails. The Helm chart sets it w
 `config.pendingFillTimeoutSecs`. The value reaches every daemon (fanotify, FUSE, block device)
 as `pending_fill_timeout_secs` in its file cache config when the daemon starts.
 
+## Timeouts of the fanotify path
+
+Two more waits of the fanotify path are bounded, both in `[snapshotter.cache]`:
+
+```toml
+[snapshotter.cache]
+reopen_timeout_secs = 10              # at least 1; unset is 10
+node_view_timeout_secs = 30           # at least 1
+node_view_timeout_secs_per_mib = 1    # 0 makes the node-view timeout flat
+```
+
+`reopen_timeout_secs` bounds the reopen of a daemon's cache files through a private fanotify
+group, which gives descriptors whose fills raise no fanotify events of their own. Every fanotify
+daemon start and group takeover does it before the daemon serves, and with borrowing on, the
+first open of each lender's cache file does it too. A reopen that does not finish in time fails
+with `ETIMEDOUT` instead of blocking: the daemon start fails, and a lender is tried again later.
+Raise it when opens on the cache filesystem are slow, such as a network block device or a disk
+saturated by other I/O. The value reaches every daemon as `reopen_timeout_secs` in its file cache
+config.
+
+`node_view_timeout_secs` plus `node_view_timeout_secs_per_mib` for each MiB of source bootstrap
+bounds `nydus-image node-view`, which builds the node view an image is mounted through when page
+cache sharing is on or its own bootstrap does not fit the host page size. The build blocks the
+image's first mount. A build that runs out of time is killed: the image then mounts its own
+bootstrap without page cache sharing, or fails to start when it needs the view to mount. It reads
+metadata only and normally takes well under a second per MiB, so raise the base on slow storage or
+a heavily loaded node, and the per-MiB part when images with large bootstraps time out.
+The Helm chart sets them with `config.reopenTimeoutSecs`, `config.nodeViewTimeoutSecs` and
+`config.nodeViewTimeoutSecsPerMib`.
+
 ## Waiting for a peer's sidecar
 
 With the peer mirror enabled, an auto-zran job that finds no sidecar in the local content store
@@ -342,6 +447,65 @@ How the defaults are derived:
   was rebooting; the other ten lasted at most 68 s. Five minutes covers that burst
   with over 50% headroom for a slower reboot. The wait runs on the one conversion worker, so jobs
   queued behind a waiting job wait as well; once a burst ends, their own lookups succeed at once.
+
+## Rolling out and rolling back a release
+
+The chart deploys the release image (`image.tag`, which defaults to the chart's `appVersion`), so
+a rollout is a `helm upgrade` and a rollback is a `helm rollback`. Both run the same path on each
+node: in `hostSystemd` mode the pod installs the image's binaries and restarts the unit only where
+a file changed, which is the fd-store takeover, so running containers keep their mounts. In `pod`
+mode the snapshotter restarts with its pod, and FUSE mounts of running containers fail with
+`ENOTCONN` until those containers restart: drain the nydus workloads from a node first.
+
+**Before a rollout or a rollback**, read the release notes of every release in between for state
+the other version reads differently. A change of the auto-accel sidecar manifest version
+(`AUTO_ACCEL_MANIFEST_VERSION` in `snapshotter/src/auto_zran.rs`) makes every sidecar of the
+other version stale, in both directions: it is never served, and each accelerated image is
+converted again on every node, which costs CPU, disk and time while images run on overlay.
+
+**Canary first.** Upgrade one node of each page size the cluster runs (4K, and 16K or 64K if
+present) before the rest: some faults show only on large-page kernels. A DaemonSet rollout
+cannot be paused, so upgrade with `--set daemonset.updateStrategy.type=OnDelete` and delete the
+pods of the canary nodes by hand (`kubectl delete pod -n <namespace> --field-selector
+spec.nodeName=<node> -l app.kubernetes.io/instance=<release>`); the other nodes keep the old
+pod until their pods are deleted too. Do not narrow `daemonset.nodeSelector` for a canary: it
+deletes the pods of the nodes left out, which in `pod` mode stops their snapshotter.
+
+**Check that data is served, not only that containers start.** An accelerated mount can start
+cleanly and fail every file read with `EIO`. On each canary node, read every file of every
+running container's root file system from the host:
+
+```bash
+for pid in $(pgrep -f containerd-shim); do
+  for c in $(pgrep -P "$pid"); do
+    find "/proc/$c/root/" -xdev -type f -exec cat {} + > /dev/null 2> "/tmp/read-$c.err" ||
+      echo "read errors in pid $c: /tmp/read-$c.err"
+  done
+done
+```
+
+Run it right after the rollout and again at the end of the soak: errors that need page-cache
+eviction to show can take hours. It reads every byte, so it fully materialises lazily served
+images (network, disk and time for each); its stderr is left in `/tmp/read-<pid>.err`, so
+remove those files afterwards.
+
+**Soak for at least 24 hours**, then roll out to the rest: either delete the remaining nodes'
+pods the same way, one node at a time, or switch back with `helm upgrade ... --reuse-values
+--set daemonset.updateStrategy.type=RollingUpdate`, which rolls them. `--reuse-values` keeps
+`OnDelete` until it is set back, so later upgrades would otherwise reach no node. Roll back if any of these appears on
+a canary:
+
+- `nydus_snapshotter_dead_mounts` or `snapshotter_auto_accel_live_blobs_missing` above 0;
+- `panic` or `event queue overflow` in the journal (`journalctl -u nydus-snapshotter`);
+- a restart of the unit (`systemctl show -p NRestarts nydus-snapshotter`);
+- a file read error from the check above.
+
+**Rolling back.** `helm history <release>` lists the revisions; `helm rollback <release>
+<revision>` returns to one. To pin a version instead, `helm upgrade <release> <chart> --version
+<previous chart version>` (or `--set image.tag=v<previous>`). Then confirm on each node that the
+previous binary runs: in `hostSystemd` mode `/usr/local/bin/containerd-nydus --version`, and
+`containerd-nydus healthcheck --ready --socket <sysctl socket>` for readiness. Run the file read check again: a rollback
+across a format change (above) is itself a rollout.
 
 ## CPU profiling: `perf` and `samply`
 

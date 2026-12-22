@@ -4,12 +4,13 @@
 
 //! The file-backed EROFS partial-folio metadata bug: detection and mitigation.
 //!
-//! Linux 7.3 (from e587a984d332, "erofs: use dedicated meta inodes for file-backed mounts") reads
+//! Linux 7.3.0 to 7.3.4 (from e587a984d332, "erofs: use dedicated meta inodes for file-backed mounts") read
 //! the metadata of a file-backed EROFS mount one page-cache folio at a time. When that folio
 //! extends past the end of the backing file the read is short, and `erofs_fileio_ki_complete()`
 //! fails it with `EIO` ("failed to read inode meta block"). Inodes in the last, partial page of an
 //! image cannot be read, and an image smaller than a page cannot be mounted. Fixed upstream by
-//! [`UPSTREAM_FIX`] ("erofs: fix metadata reads at the end of file-backed images").
+//! [`UPSTREAM_FIX`] ("erofs: fix metadata reads at the end of file-backed images", 7.4-rc1),
+//! backported to 7.3.5 as b4fa91e396c6; 6.18.y never had the bug.
 //!
 //! The metadata folio is always one page (the meta mapping does not enable large folios), so the
 //! trigger is an image whose length is not a multiple of the host page size: 4 KiB-block images

@@ -103,6 +103,31 @@ pub fn notify_ready() -> Result<bool> {
     Ok(true)
 }
 
+/// Ask systemd for `budget` more start time, counted from now (`EXTEND_TIMEOUT_USEC`). Each
+/// message replaces the previous extension and none shortens `TimeoutStartSec`, so a startup
+/// that sends one per unit of work is killed only when one unit overruns its own budget. No-op
+/// without a notify socket.
+pub fn notify_extend_timeout(budget: std::time::Duration) -> Result<bool> {
+    let Some(sock) = notify_socket()? else {
+        return Ok(false);
+    };
+    sock.send(extend_timeout_payload(budget).as_bytes())
+        .context("sd_notify EXTEND_TIMEOUT_USEC")?;
+    Ok(true)
+}
+
+/// [`notify_extend_timeout`] before a unit of startup work, logging a failure: the unit runs
+/// either way, and systemd then holds it to the time left of the previous extension.
+pub fn extend_start_timeout(budget: std::time::Duration) {
+    if let Err(e) = notify_extend_timeout(budget) {
+        warn!(error = %e, "sd_notify EXTEND_TIMEOUT_USEC failed");
+    }
+}
+
+fn extend_timeout_payload(budget: std::time::Duration) -> String {
+    format!("EXTEND_TIMEOUT_USEC={}\n", budget.as_micros())
+}
+
 /// Reclaim the descriptors systemd passed on (re)start, keyed by the `FDNAME`
 /// each was stored under. Returns empty when not socket-activated.
 ///
@@ -429,6 +454,20 @@ mod tests {
             assert!(!store_fd("slug", f.as_raw_fd()).unwrap());
             assert!(!is_available());
         }
+    }
+
+    #[test]
+    fn extend_timeout_payload_is_microseconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("notify.sock");
+        let receiver = UnixDatagram::bind(&sock_path).unwrap();
+        let sender = connect_dgram(sock_path.as_os_str().as_bytes()).unwrap();
+        let payload = extend_timeout_payload(std::time::Duration::from_secs(94));
+        sender.send(payload.as_bytes()).unwrap();
+
+        let mut buf = [0u8; 64];
+        let n = receiver.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"EXTEND_TIMEOUT_USEC=94000000\n");
     }
 
     #[test]

@@ -855,7 +855,7 @@ impl CacheConfigV2 {
         if self
             .file_cache
             .as_ref()
-            .is_some_and(|c| c.pending_fill_timeout().is_err())
+            .is_some_and(|c| c.pending_fill_timeout().is_err() || c.reopen_timeout().is_err())
         {
             return false;
         }
@@ -945,10 +945,20 @@ pub struct FileCacheConfig {
     /// fanotify path such a reader stays blocked in the kernel that long when the backend stalls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_fill_timeout_secs: Option<u64>,
+    /// Seconds reopening a cache file through a private fanotify group, for descriptors that
+    /// raise no fanotify events, may take before it fails with `ETIMEDOUT`; at least 1, unset is
+    /// [DEFAULT_REOPEN_TIMEOUT_SECS]. It bounds the reopen of
+    /// every blob cache file when a fanotify daemon starts or takes over a group, and the first
+    /// open of a lender's cache file. Raise it when opens on the cache filesystem are slow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen_timeout_secs: Option<u64>,
 }
 
 /// The longest `pending_fill_timeout_secs` accepted: an hour.
 pub const MAX_PENDING_FILL_TIMEOUT_SECS: u64 = 3600;
+
+/// The reopen wait when `reopen_timeout_secs` is unset.
+pub const DEFAULT_REOPEN_TIMEOUT_SECS: u64 = 10;
 
 impl FileCacheConfig {
     /// Get the working directory.
@@ -966,6 +976,19 @@ impl FileCacheConfig {
                 value: secs.to_string(),
                 reason: format!("expected 1 to {MAX_PENDING_FILL_TIMEOUT_SECS} seconds"),
             }),
+        }
+    }
+
+    /// The configured wait for a reopen without fanotify events, or the default.
+    pub fn reopen_timeout(&self) -> ConfigResult<Duration> {
+        match self.reopen_timeout_secs {
+            None => Ok(Duration::from_secs(DEFAULT_REOPEN_TIMEOUT_SECS)),
+            Some(0) => Err(ConfigError::InvalidValue {
+                field: "cache.filecache.reopen_timeout_secs",
+                value: "0".to_string(),
+                reason: "must be at least 1 second".to_string(),
+            }),
+            Some(secs) => Ok(Duration::from_secs(secs)),
         }
     }
 }
@@ -2098,6 +2121,29 @@ mod tests {
         assert!(cache(MAX_PENDING_FILL_TIMEOUT_SECS).validate());
         assert!(!cache(0).validate());
         assert!(!cache(MAX_PENDING_FILL_TIMEOUT_SECS + 1).validate());
+    }
+
+    #[test]
+    fn test_reopen_timeout() {
+        let config: FileCacheConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.reopen_timeout().unwrap(), Duration::from_secs(10));
+        assert!(!serde_json::to_string(&config).unwrap().contains("reopen"));
+
+        let config: FileCacheConfig = serde_json::from_str("{\"reopen_timeout_secs\":60}").unwrap();
+        assert_eq!(config.reopen_timeout().unwrap(), Duration::from_secs(60));
+
+        let cache = |secs: u64| CacheConfigV2 {
+            cache_type: "filecache".to_string(),
+            file_cache: Some(FileCacheConfig {
+                work_dir: "/tmp".to_string(),
+                reopen_timeout_secs: Some(secs),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(cache(1).validate());
+        assert!(cache(u64::MAX).validate());
+        assert!(!cache(0).validate());
     }
 
     #[test]

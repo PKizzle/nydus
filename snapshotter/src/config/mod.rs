@@ -457,8 +457,18 @@ pub enum ConfigError {
     },
     #[error("invalid [snapshotter.cache].zstd_cursor_memory value {value:?}: {reason}")]
     InvalidZstdCursorMemory { value: String, reason: String },
+    #[error("[snapshotter.daemon].startup_timeout_secs must be positive")]
+    InvalidDaemonStartupTimeout,
     #[error("invalid [snapshotter.cache].pending_fill_timeout_secs")]
     InvalidPendingFillTimeout(#[source] nydus_api::ConfigError),
+    #[error("invalid [snapshotter.cache].reopen_timeout_secs")]
+    InvalidReopenTimeout(#[source] nydus_api::ConfigError),
+    #[error("invalid [snapshotter.cache].{field} value {value}: {reason}")]
+    InvalidCacheTimeout {
+        field: &'static str,
+        value: u64,
+        reason: String,
+    },
     #[error("invalid [snapshotter.cgroup].{field} value {value:?}: {reason}")]
     InvalidCgroupMemorySetting {
         field: &'static str,
@@ -476,9 +486,11 @@ pub enum ConfigError {
 /// Daemon lifecycle configuration.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DaemonConfig {
-    /// Recovery policy: "none", "restart", or "failover" (default "failover").
-    #[serde(default = "default_recover_policy")]
-    pub recover_policy: String,
+    /// Deprecated and ignored: every FUSE and fanotify daemon is parked for failover. Still
+    /// accepted so older configs load; startup warns when it is set. To be removed in a later
+    /// minor release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recover_policy: Option<String>,
     /// Number of worker threads for the daemon runtime.
     #[serde(default = "default_threads")]
     pub threads: usize,
@@ -495,6 +507,35 @@ pub struct DaemonConfig {
     /// the documented `FileDescriptorStoreMax=128`). 0 disables the warning.
     #[serde(default = "default_fdstore_warn_threshold")]
     pub fdstore_warn_threshold: usize,
+    /// Seconds a started daemon may take to reach RUNNING (default
+    /// [`DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS`]). Before READY it is also the bound systemd is
+    /// asked to allow for each unit of startup progress: one mount swept, the snapshot store
+    /// opened, one legacy snapshot migrated (see docs/operations.md). Must be positive.
+    #[serde(default)]
+    pub startup_timeout_secs: Option<u64>,
+}
+
+/// The wait for a daemon to reach RUNNING when `startup_timeout_secs` is unset: the value the
+/// supervisor used before it was configurable, so an unset field changes nothing.
+pub const DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS: u64 = 30;
+
+impl DaemonConfig {
+    /// `startup_timeout_secs`, or its default.
+    pub fn startup_timeout(&self) -> Result<std::time::Duration, ConfigError> {
+        match self.startup_timeout_secs {
+            Some(0) => Err(ConfigError::InvalidDaemonStartupTimeout),
+            secs => Ok(std::time::Duration::from_secs(
+                secs.unwrap_or(DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS),
+            )),
+        }
+    }
+}
+
+impl DaemonConfig {
+    /// The `recover_policy` value the config sets, which is ignored: startup warns with it.
+    pub fn ignored_recover_policy(&self) -> Option<&str> {
+        self.recover_policy.as_deref()
+    }
 }
 
 /// Reconciler cadence and mount-health probing (`[snapshotter.recon]`).
@@ -648,6 +689,20 @@ pub struct CacheConfig {
     /// stays blocked in the kernel this long when the backend stalls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_fill_timeout_secs: Option<u64>,
+    /// Seconds a fanotify daemon's reopen of its cache files without fanotify events, and the
+    /// first open of a borrowed lender's cache file, may take before failing with `ETIMEDOUT`,
+    /// at least 1; unset is 10. Raise it when opens on the cache filesystem are slow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen_timeout_secs: Option<u64>,
+    /// Seconds `nydus-image node-view` may take for any bootstrap, before
+    /// `node_view_timeout_secs_per_mib` adds to it; at least 1. The build blocks the image's
+    /// first fanotify mount. Raise it on slow storage or a heavily loaded node.
+    #[serde(default = "default_node_view_timeout_secs")]
+    pub node_view_timeout_secs: u64,
+    /// Seconds added to `node_view_timeout_secs` per MiB of source bootstrap; 0 makes the
+    /// timeout flat. Raise it when large bootstraps time out.
+    #[serde(default = "default_node_view_timeout_secs_per_mib")]
+    pub node_view_timeout_secs_per_mib: u64,
     /// Optional hard cap on the memory the decoders of single-frame zstd layers hold together
     /// (`"64Mi"`, or `"max"`). Each blob gets its first decoder regardless, and at most
     /// `[snapshotter.daemon] threads` decoders; more decoders let readers at different offsets
@@ -656,6 +711,37 @@ pub struct CacheConfig {
     /// Without memory pressure information (no PSI) they start only within this cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zstd_cursor_memory: Option<String>,
+}
+
+fn default_node_view_timeout_secs() -> u64 {
+    30
+}
+
+fn default_node_view_timeout_secs_per_mib() -> u64 {
+    1
+}
+
+impl CacheConfig {
+    /// How long `nydus-image node-view` may take for a source bootstrap of `size` bytes.
+    pub fn node_view_timeout(&self, size: u64) -> Duration {
+        Duration::from_secs(
+            (size >> 20)
+                .saturating_mul(self.node_view_timeout_secs_per_mib)
+                .saturating_add(self.node_view_timeout_secs),
+        )
+    }
+
+    /// A zero base would kill every build at once; any per-MiB value works.
+    fn validate_node_view_timeout(&self) -> Result<(), ConfigError> {
+        if self.node_view_timeout_secs == 0 {
+            return Err(ConfigError::InvalidCacheTimeout {
+                field: "node_view_timeout_secs",
+                value: 0,
+                reason: "must be at least 1 second".to_string(),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Default for CacheConfig {
@@ -673,6 +759,9 @@ impl Default for CacheConfig {
             retention_idle_limit: default_retention_idle_limit(),
             borrow: false,
             pending_fill_timeout_secs: None,
+            reopen_timeout_secs: None,
+            node_view_timeout_secs: default_node_view_timeout_secs(),
+            node_view_timeout_secs_per_mib: default_node_view_timeout_secs_per_mib(),
             zstd_cursor_memory: None,
         }
     }
@@ -1551,20 +1640,58 @@ impl BackendsConfig {
     }
 }
 
+/// The dotted TOML path of `path`. `Display` writes a `?` segment for every `Option` and newtype
+/// on the way, which is no key an operator could write.
+fn key_path(path: &serde_ignored::Path) -> String {
+    use serde_ignored::Path;
+    match path {
+        Path::Root => String::new(),
+        Path::Seq { parent, index } => join_key(key_path(parent), &index.to_string()),
+        Path::Map { parent, key } => join_key(key_path(parent), key),
+        Path::Some { parent }
+        | Path::NewtypeStruct { parent }
+        | Path::NewtypeVariant { parent } => key_path(parent),
+    }
+}
+
+fn join_key(parent: String, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_string()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
 impl SnapshotterConfig {
+    /// Parse the unified TOML config. Also returns the dotted path of every key the schema does
+    /// not know, so a misspelled key can be reported instead of silently taking its default.
+    pub fn from_toml(content: &str) -> Result<(Self, Vec<String>), toml::de::Error> {
+        let mut unknown = Vec::new();
+        let config = serde_ignored::deserialize(toml::Deserializer::parse(content)?, |path| {
+            unknown.push(key_path(&path))
+        })?;
+        Ok((config, unknown))
+    }
+
     /// Validate the parsed configuration after [`Self::resolve_profile`].
     /// Checks the `[backends.*]` selection and resource controls; extend as
     /// new cross-section invariants appear.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.backends.validate()?;
+        self.snapshotter.daemon.startup_timeout()?;
         self.snapshotter.cgroup.memory_controls()?;
         crate::retention::Policy::from_config(&self.snapshotter.cache)?;
         self.snapshotter.cache.zstd_cursor_memory()?;
         self.snapshotter.auto_zran.peer_sidecar_wait()?;
         self.snapshotter.auto_zran.peer_sidecar_retry()?;
-        crate::daemon::config_builder::file_cache_options(self)
+        let file_cache = crate::daemon::config_builder::file_cache_options(self);
+        file_cache
             .pending_fill_timeout()
             .map_err(ConfigError::InvalidPendingFillTimeout)?;
+        file_cache
+            .reopen_timeout()
+            .map_err(ConfigError::InvalidReopenTimeout)?;
+        self.snapshotter.cache.validate_node_view_timeout()?;
         for rule in &self.snapshotter.referrer_trust.rules {
             crate::source::trust::validate_rule(rule).map_err(|source| {
                 ConfigError::InvalidReferrerTrustRule {
@@ -1717,9 +1844,6 @@ fn default_address() -> PathBuf {
 }
 fn default_sysctl_address() -> PathBuf {
     PathBuf::from("/run/containerd-nydus/containerd-nydus-api.sock")
-}
-fn default_recover_policy() -> String {
-    "failover".to_string()
 }
 fn default_fdstore_warn_threshold() -> usize {
     96
@@ -1880,12 +2004,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn from_toml_reports_unknown_keys() {
+        let (config, unknown) = SnapshotterConfig::from_toml(
+            "[snapshotter]\nreferer_detect = true\n\n[snapshotter.cache]\nretention = true\ngc_max_byte = 1\n\n[backends.registry]\nauth_env = \"X\"\n\n[bogus]\nx = 1\n",
+        )
+        .expect("unknown keys do not fail the parse");
+        assert!(config.snapshotter.cache.retention);
+        let mut unknown = unknown;
+        unknown.sort();
+        assert_eq!(
+            unknown,
+            [
+                // `backends.registry` is an `Option`: no `?` segment in the path.
+                "backends.registry.auth_env",
+                "bogus",
+                "snapshotter.cache.gc_max_byte",
+                "snapshotter.referer_detect"
+            ]
+        );
+    }
+
     /// The example config shipped in the release tarball must always parse
-    /// and validate against the current schema.
+    /// and validate against the current schema, with no key the schema ignores.
     #[test]
     fn shipped_example_config_parses_and_validates() {
         let example = include_str!("../../../misc/configs/containerd-nydus-config.toml");
-        let config: SnapshotterConfig = toml::from_str(example).expect("example config parses");
+        let (config, unknown) =
+            SnapshotterConfig::from_toml(example).expect("example config parses");
+        assert_eq!(unknown, Vec::<String>::new());
+        assert_eq!(config.snapshotter.daemon.ignored_recover_policy(), None);
+        let chart = include_str!("../../../deploy/helm/nydus-snapshotter/templates/configmap.yaml");
+        assert!(
+            !chart.contains("recover_policy"),
+            "the chart config sets the ignored recover_policy"
+        );
         config.validate().expect("example config validates");
         assert_eq!(config.snapshotter.profile, Profile::Containerd);
         assert!(config.snapshotter.sysctl.enable);
@@ -2097,6 +2250,29 @@ mod tests {
         assert!(!ErofsInodeShare::Auto.enabled(|| false));
         assert!(ErofsInodeShare::On.enabled(unused));
         assert!(!ErofsInodeShare::Off.enabled(unused));
+    }
+
+    #[test]
+    fn recover_policy_is_reported_only_when_set() {
+        // A known (deprecated) key: the deprecation warning, never the unknown-key one.
+        let (set, unknown) =
+            SnapshotterConfig::from_toml("[snapshotter.daemon]\nrecover_policy = \"restart\"\n")
+                .unwrap();
+        assert_eq!(unknown, Vec::<String>::new());
+        assert_eq!(
+            set.snapshotter.daemon.ignored_recover_policy(),
+            Some("restart")
+        );
+        let unset: SnapshotterConfig =
+            toml::from_str("[snapshotter.daemon]\nthreads = 2\n").unwrap();
+        assert_eq!(unset.snapshotter.daemon.ignored_recover_policy(), None);
+        assert_eq!(
+            SnapshotterConfig::default()
+                .snapshotter
+                .daemon
+                .ignored_recover_policy(),
+            None
+        );
     }
 
     #[test]
@@ -2712,6 +2888,108 @@ mirrors = ["https://mirror.example.test"]
                 Err(ConfigError::InvalidPendingFillTimeout(_))
             ));
         }
+    }
+
+    #[test]
+    fn config_reopen_timeout_is_parsed_and_validated() {
+        let parse = |cache: &str| -> SnapshotterConfig {
+            toml::from_str(&format!("[snapshotter]\n\n[snapshotter.cache]\n{cache}\n"))
+                .expect("parse")
+        };
+        let config = parse("");
+        assert_eq!(config.snapshotter.cache.reopen_timeout_secs, None);
+        config.validate().unwrap();
+
+        let config = parse("reopen_timeout_secs = 60");
+        assert_eq!(config.snapshotter.cache.reopen_timeout_secs, Some(60));
+        config.validate().unwrap();
+
+        parse(&format!("reopen_timeout_secs = {}", i64::MAX))
+            .validate()
+            .unwrap();
+        assert!(matches!(
+            parse("reopen_timeout_secs = 0").validate(),
+            Err(ConfigError::InvalidReopenTimeout(_))
+        ));
+    }
+
+    #[test]
+    fn config_node_view_timeout_is_parsed_validated_and_derived() {
+        let parse = |cache: &str| -> SnapshotterConfig {
+            toml::from_str(&format!("[snapshotter]\n\n[snapshotter.cache]\n{cache}\n"))
+                .expect("parse")
+        };
+        let mib = 1 << 20;
+        let config = parse("");
+        assert_eq!(config.snapshotter.cache.node_view_timeout_secs, 30);
+        assert_eq!(config.snapshotter.cache.node_view_timeout_secs_per_mib, 1);
+        assert_eq!(
+            config.snapshotter.cache.node_view_timeout(0),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            config.snapshotter.cache.node_view_timeout(5 * mib + 1),
+            Duration::from_secs(35)
+        );
+        config.validate().unwrap();
+
+        let config = parse("node_view_timeout_secs = 120\nnode_view_timeout_secs_per_mib = 4");
+        config.validate().unwrap();
+        assert_eq!(
+            config.snapshotter.cache.node_view_timeout(5 * mib),
+            Duration::from_secs(140)
+        );
+        let config = parse("node_view_timeout_secs_per_mib = 0");
+        config.validate().unwrap();
+        assert_eq!(
+            config.snapshotter.cache.node_view_timeout(5 * mib),
+            Duration::from_secs(30)
+        );
+
+        // Huge values saturate instead of overflowing.
+        let config = parse(&format!(
+            "node_view_timeout_secs = {max}\nnode_view_timeout_secs_per_mib = {max}",
+            max = i64::MAX
+        ));
+        config.validate().unwrap();
+        assert_eq!(
+            config.snapshotter.cache.node_view_timeout(u64::MAX),
+            Duration::from_secs(u64::MAX)
+        );
+
+        assert!(matches!(
+            parse("node_view_timeout_secs = 0").validate(),
+            Err(ConfigError::InvalidCacheTimeout { .. })
+        ));
+    }
+
+    #[test]
+    fn config_daemon_startup_timeout_is_parsed_and_validated() {
+        let parse = |daemon: &str| -> SnapshotterConfig {
+            toml::from_str(&format!(
+                "[snapshotter]\n\n[snapshotter.daemon]\n{daemon}\n"
+            ))
+            .expect("parse")
+        };
+        let config = parse("");
+        assert_eq!(
+            config.snapshotter.daemon.startup_timeout().unwrap(),
+            std::time::Duration::from_secs(DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS)
+        );
+        config.validate().unwrap();
+
+        let config = parse("startup_timeout_secs = 120");
+        assert_eq!(
+            config.snapshotter.daemon.startup_timeout().unwrap(),
+            std::time::Duration::from_secs(120)
+        );
+        config.validate().unwrap();
+
+        let config = parse("startup_timeout_secs = 0");
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::InvalidDaemonStartupTimeout)
+        ));
     }
 
     #[test]
