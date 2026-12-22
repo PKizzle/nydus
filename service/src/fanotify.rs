@@ -918,6 +918,18 @@ impl FanotifyHandler {
             })
             .collect();
         let inode_share_domain = common_domain(&domains);
+        // The longest reopen wait any of the mount's blobs is configured with.
+        let reopen_timeout = configs
+            .iter()
+            .map(|cfg| {
+                let cache = cfg.config_v2().cache.as_ref();
+                let file_cache = cache.and_then(|c| c.file_cache.clone()).unwrap_or_default();
+                file_cache.reopen_timeout()
+            })
+            .try_fold(std::time::Duration::ZERO, |longest, t| {
+                t.map(|t| longest.max(t))
+            })
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
 
         let runtime = compio::runtime::Runtime::new()
             .map_err(|e| std::io::Error::other(format!("fanotify: compio runtime: {}", e)))?;
@@ -954,7 +966,7 @@ impl FanotifyHandler {
             .iter()
             .map(|backing| backing.blob.file().as_raw_fd())
             .collect();
-        let quiet_fds = open_without_events(&file_fds, true)?;
+        let quiet_fds = open_without_events(&file_fds, true, reopen_timeout)?;
         for (backing, quiet) in blob_backings.iter().zip(&quiet_fds) {
             let cache_fd = backing
                 .blob
