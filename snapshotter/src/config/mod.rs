@@ -505,6 +505,10 @@ pub struct DaemonConfig {
     /// the documented `FileDescriptorStoreMax=128`). 0 disables the warning.
     #[serde(default = "default_fdstore_warn_threshold")]
     pub fdstore_warn_threshold: usize,
+    /// After a fresh fanotify start of an auto-accelerated image, fill the chunks its access
+    /// profile lists in the background, one fill at a time per process (default false).
+    #[serde(default)]
+    pub warm_up: bool,
     /// Seconds a started daemon may take to reach RUNNING (default
     /// [`DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS`]). Before READY it is also the bound systemd is
     /// asked to allow for each unit of startup progress: one mount swept, the snapshot store

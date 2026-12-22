@@ -112,6 +112,13 @@ impl PrefetchProfileStore {
         Ok(profiles)
     }
 
+    /// The valid profile stored for `image`, if any.
+    pub fn get(&self, image: &str) -> Option<PrefetchProfile> {
+        let bytes = fs::read(self.profile_path(image)).ok()?;
+        let profile: PrefetchProfile = serde_json::from_slice(&bytes).ok()?;
+        (profile.image == image && validate_profile(&profile).is_ok()).then_some(profile)
+    }
+
     pub fn restore_runtime(&self) -> Result<usize> {
         let profiles = self.list()?;
         let entries = profiles

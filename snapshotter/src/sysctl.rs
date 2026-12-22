@@ -1103,6 +1103,26 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        let (bytes, failures) = nydus_service::fanotify::warm_up_counts();
+        for (name, help, value) in [
+            (
+                "nydus_snapshotter_fanotify_warmup_bytes_total",
+                "Bytes of profiled ranges the fanotify warm-up brought into the cache or found there.",
+                bytes,
+            ),
+            (
+                "nydus_snapshotter_fanotify_warmup_failures_total",
+                "Profiled ranges the fanotify warm-up could not fill.",
+                failures,
+            ),
+        ] {
+            body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
+            push_metric(&mut body, name, value);
+        }
+    }
+
     let borrowed = nydus_storage::cache::borrow_counters();
     for (name, help, value) in [
         (

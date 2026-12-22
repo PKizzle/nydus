@@ -530,6 +530,22 @@ A retained cache is trusted no more than any cache a stopped daemon left behind 
 validation](#fill-validation)): unless it still reads as verified, its ready chunks are checked
 again while serving goes on.
 
+## Warm-up
+
+With `[snapshotter.daemon] warm_up = true` (off by default), a fresh fanotify start of an
+auto-accelerated image that has an access profile (`prefetch-profiles/`, written when the access
+tracer settles) starts one `fanotify-warmup` thread per handler once the mount is up. It resolves
+the profile's paths in the staged bootstrap, skips paths the image does not have and files it
+already visited, and fills their chunks: blobs in the order the profile first reaches them, each
+blob's ranges by offset (one forward pass over a single-frame zstd layer), at most 1 MiB per fill.
+It fills through the same validating `fetch_range_uncompressed` as the event path, under the
+blob's shared `io_lock`, so a reader that meets a chunk it is filling waits for that fill, and a
+blob it completes drops its mark. One warm-up fill runs at a time in the process. It never reads
+the group or answers an event; `stop_workers` joins it, and it ends at the next range once the
+handler stops or fails. A fill error is logged and skipped; a panic fails the handler, as on the
+event path. Restored, healed and taken-over handlers and daemons rebuilt at startup do not warm up.
+Metrics: `nydus_snapshotter_fanotify_warmup_bytes_total`, `..._warmup_failures_total`.
+
 ## Borrowing
 
 Every image keeps its own cache file per data blob: `daemons/<slug>/stage/<blob id>.blob.data` on
