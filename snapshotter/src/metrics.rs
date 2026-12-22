@@ -323,6 +323,7 @@ impl SnapshotterMetrics {
                 value,
             );
         }
+        render_conversion_seconds(out);
     }
 
     fn render_release_missing(&self, out: &mut String) {
@@ -793,6 +794,26 @@ fn render_cgroup_pressure(out: &mut String, root: &Path) {
     }
 }
 
+/// Conversion wall times: per `nydus-image` step, and per completed job.
+fn render_conversion_seconds(out: &mut String) {
+    let name = "snapshotter_auto_zran_step_seconds";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Wall time of each nydus-image conversion subprocess: create (one layer) or merge.\n# TYPE {name} histogram"
+    );
+    for (step, histogram) in crate::local_accel::step_seconds() {
+        histogram.render(out, name, &[("step", step)]);
+    }
+    let name = "snapshotter_auto_zran_conversion_seconds";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Wall time of conversion jobs that converted the image (not those that found a sidecar), from their start (after any wait for a peer's sidecar) to the upload, by stage.\n# TYPE {name} histogram"
+    );
+    for (stage, histogram) in crate::auto_zran::conversion_seconds() {
+        histogram.render(out, name, &[("stage", stage)]);
+    }
+}
+
 fn render_containerd_reachable(out: &mut String, reachable: Option<bool>) {
     if let Some(reachable) = reachable {
         push_help_gauge(
@@ -995,6 +1016,38 @@ mod tests {
         );
     }
     use super::*;
+
+    #[test]
+    fn conversion_step_and_job_seconds_are_exported() {
+        let mut out = String::new();
+        render_conversion_seconds(&mut out);
+        for (name, label) in [
+            ("snapshotter_auto_zran_step_seconds", "step=\"create\""),
+            ("snapshotter_auto_zran_step_seconds", "step=\"merge\""),
+            ("snapshotter_auto_zran_conversion_seconds", "stage=\"base\""),
+            (
+                "snapshotter_auto_zran_conversion_seconds",
+                "stage=\"optimize\"",
+            ),
+        ] {
+            assert!(
+                out.contains(&format!("# TYPE {name} histogram\n")),
+                "{name}"
+            );
+            assert!(
+                out.contains(&format!("{name}_bucket{{{label},le=\"1\"}} ")),
+                "{name} {label}"
+            );
+            assert!(
+                out.contains(&format!("{name}_bucket{{{label},le=\"1800\"}} ")),
+                "{name} {label}"
+            );
+            assert!(
+                out.contains(&format!("{name}_count{{{label}}} ")),
+                "{name} {label}"
+            );
+        }
+    }
 
     #[test]
     fn tcp_metrics_body_reuses_render_prometheus() {
