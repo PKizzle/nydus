@@ -1371,6 +1371,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support readahead")]
     fn fill_outcome_says_whether_the_range_was_fetched() {
         use nydus_storage::device::FillOutcome;
 
@@ -1393,6 +1394,7 @@ mod tests {
 
     /// A fill of chunks another fill holds waits for it, and reports that it did.
     #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support readahead")]
     fn a_fill_of_chunks_another_owner_holds_waits_for_it() {
         use nydus_storage::cache::state::PendingOwner;
         use nydus_storage::device::FillOutcome;
@@ -1424,6 +1426,7 @@ mod tests {
     /// The bytes a fill reports are those it read from the backend: a cached chunk between
     /// missing ones is read with them.
     #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support readahead")]
     fn a_fill_counts_every_chunk_it_reads_from_the_backend() {
         use nydus_storage::device::FillOutcome;
 
