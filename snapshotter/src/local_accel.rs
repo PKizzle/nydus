@@ -460,6 +460,27 @@ pub fn node_view(
         .with_context(|| format!("failed to create {}", stderr_path.display()))?;
     // Its own process group, so that whatever it leaves running is killed with it.
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    // And it dies with this process: a unit with `KillMode=process` stops only the snapshotter,
+    // so a child it left would finish a build nobody takes and leave its scratch dir behind. The
+    // signal fires when the spawning thread exits, and that thread waits for the child below.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: getpid takes nothing and returns an integer.
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: prctl and getppid are syscalls on integers; nothing here allocates.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The parent died before the prctl: the signal will never come.
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
     let mut child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -922,6 +943,76 @@ mod tests {
         assert!(!out.status.success());
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("Permission denied"), "stderr: {stderr}");
+    }
+
+    /// A node-view child dies with the process that runs it: this test runs itself again as that
+    /// process, kills it, and the fake tool it started must be gone too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn node_view_dies_with_the_snapshotter() {
+        use std::time::{Duration, Instant};
+        const NAME: &str = "local_accel::tests::node_view_dies_with_the_snapshotter";
+        const ROLE: &str = "NYDUS_NODE_VIEW_PARENT";
+        if let Some(dir) = std::env::var_os(ROLE) {
+            let dir = PathBuf::from(dir);
+            let config = LocalAccelConfig {
+                nydus_image: dir.join("nydus-image"),
+                work_dir: dir.clone(),
+                sched: SchedClass::Normal,
+                nice: 0,
+                sandbox: false,
+            };
+            let _ = node_view(
+                &config,
+                &dir.join("source"),
+                &dir.join("bootstrap"),
+                Duration::from_secs(600),
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let tool = dir.path().join("nydus-image");
+        std::fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\necho $$ > '{0}.tmp' && mv '{0}.tmp' '{0}'\nexec sleep 600\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let mut parent = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env(ROLE, dir.path())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let pid: libc::pid_t = loop {
+            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                break pid.trim().parse().unwrap();
+            }
+            assert!(Instant::now() < deadline, "the fake tool never started");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        // Gone, or a zombie nobody has reaped yet.
+        let alive = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+                s.rsplit_once(") ")
+                    .is_some_and(|(_, r)| !r.starts_with('Z'))
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survived = alive();
+        // SAFETY: kill(2) on the fake tool's pid, which this test read from it.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(!survived, "the node-view child outlived its parent");
     }
 
     /// A child under the sandbox holds no capability but `CAP_DAC_READ_SEARCH`: in its
