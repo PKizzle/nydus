@@ -2860,6 +2860,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
     fn tar_source_decodes_single_frame_zstd() {
         let dir = tempfile::tempdir().unwrap();
         let tar = sample_tar();
@@ -2872,6 +2873,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
     fn tar_source_decodes_every_frame_of_a_multi_frame_layer() {
         let dir = tempfile::tempdir().unwrap();
         let tar = sample_tar();
@@ -2894,6 +2896,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C zlib library")]
     fn tar_source_passes_gzip_and_plain_tar_through() {
         let dir = tempfile::tempdir().unwrap();
         let tar = sample_tar();

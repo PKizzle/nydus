@@ -1,8 +1,24 @@
 # Evaluating upstream's `v3` branch
 
 *Assessed against `upstream/v3` @ `3f9e12ed`, re-checked at tags `v3.0.0-alpha.1` and
-`v3.0.0-beta.1` (`fc2c3dfc`) and `v3.0.0-beta.3` (`bdff19e9`), last at branch head `3ed9ab0b`.
-Re-check before acting on any of this — the branch is still moving.*
+`v3.0.0-beta.1` (`fc2c3dfc`) and `v3.0.0-beta.3` (`bdff19e9`), at branch head `3ed9ab0b`, and last
+at tag `v3.0.0-rc.8` (`8e3cae7f`). Re-check before acting on any of this — the line is still moving.*
+
+> **Re-checked at `v3.0.0-rc.8` / `8e3cae7f`** (released 2026-12-18, a day after `rc.7`). The v3
+> line is upstream's default branch now: `main` carries it and the release candidates are cut from
+> it; `master` is the v2 line. Decision unchanged, but one of the two revisit preconditions is met:
+> - **(b) Snapshotter — met.** `nydus-snapshotter/` is in tree (checked at `rc.7` and `rc.8`: the
+>   Go proxy snapshotter of PR #2215, 117 Go files, its own e2e workflow `e2e-snapshotter.yml`;
+>   `rc.7` added its Prometheus metrics). Its scope is unchanged from the PR: one `nydus fuse`
+>   daemon per image, v3 images only, `fuse` the only driver (`fanotify` is an unimplemented
+>   extension point), plain OCI layers downloaded and unpacked by containerd, and FUSE failover,
+>   hot upgrade and cache repair after an unclean reboot out of scope.
+> - **(a) Lazy serving of an unmodified OCI layer with no push — not met.** `git grep -i zran
+>   v3.0.0-rc.8` is still empty, and an OCI image still runs as a fully unpacked overlay.
+> - tokio is still a workspace dependency (`Cargo.toml`, `nydus-backend`).
+>
+> Re-run the same checks next time: `git grep -i zran <tag>` and whether its snapshotter serves an
+> OCI layer without unpacking it.
 
 > **Re-checked at `3ed9ab0b`.** Decision unchanged. `git grep -i zran upstream/v3` and
 > `git grep -il snapshotter upstream/v3 -- '*.rs'` are both still empty, the README still says
@@ -99,7 +115,7 @@ Against this fork, v3 is a large capability regression (v3 column as of `02156de
 
 | | our fork | upstream v3 |
 |---|---|---|
-| containerd snapshotter | yes (`snapshotter/`) | **none** — no gRPC/proxy-plugin at all (a Go one is open PR #2215) |
+| containerd snapshotter | yes (`snapshotter/`) | Go, in tree as of `v3.0.0-rc.7` (`nydus-snapshotter/`): FUSE only, v3 images only, OCI layers unpacked |
 | zran / `targz-ref` | yes, end to end | **none** — gzip is decoded on build input only; every layer is re-encoded |
 | backends | registry, localfs, oss, s3, localdisk, http-proxy, mirrors | `local`, `registry`, Dragonfly |
 | compressors | lz4, zstd, gzip, none | `{none, zstd, lz4}` + native `erofs-{none,lz4,zstd}` |

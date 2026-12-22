@@ -344,6 +344,7 @@ fn migrate_store(args: StoreArgs) -> Result<()> {
             output_root: &output_root,
             fs_driver: args.fs_driver.as_str(),
             commit: args.commit,
+            step_timeout: None,
         },
     )?;
 

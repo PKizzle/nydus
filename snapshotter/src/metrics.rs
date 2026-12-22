@@ -278,6 +278,8 @@ impl SnapshotterMetrics {
         self.render_auto_zran(&mut out);
         render_containerd_reachable(&mut out, crate::containerd_grpc::containerd_reachable());
         render_cgroup_pressure(&mut out, Path::new("/"));
+        #[cfg(target_os = "linux")]
+        render_fanotify_responses(&mut out, nydus_service::fanotify::response_counts());
         out
     }
 
@@ -323,6 +325,7 @@ impl SnapshotterMetrics {
                 value,
             );
         }
+        render_conversion_seconds(out);
     }
 
     fn render_release_missing(&self, out: &mut String) {
@@ -793,6 +796,26 @@ fn render_cgroup_pressure(out: &mut String, root: &Path) {
     }
 }
 
+/// Conversion wall times: per `nydus-image` step, and per completed job.
+fn render_conversion_seconds(out: &mut String) {
+    let name = "snapshotter_auto_zran_step_seconds";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Wall time of each nydus-image conversion subprocess: create (one layer) or merge.\n# TYPE {name} histogram"
+    );
+    for (step, histogram) in crate::local_accel::step_seconds() {
+        histogram.render(out, name, &[("step", step)]);
+    }
+    let name = "snapshotter_auto_zran_conversion_seconds";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Wall time of conversion jobs that converted the image (not those that found a sidecar), from their start (after any wait for a peer's sidecar) to the upload, by stage.\n# TYPE {name} histogram"
+    );
+    for (stage, histogram) in crate::auto_zran::conversion_seconds() {
+        histogram.render(out, name, &[("stage", stage)]);
+    }
+}
+
 fn render_containerd_reachable(out: &mut String, reachable: Option<bool>) {
     if let Some(reachable) = reachable {
         push_help_gauge(
@@ -801,6 +824,37 @@ fn render_containerd_reachable(out: &mut String, reachable: Option<bool>) {
             "Whether the latest call to containerd reached it (1) or could not connect (0).",
         );
         push_metric(out, "snapshotter_containerd_reachable", reachable as u64);
+    }
+}
+
+/// Render the fanotify permission responses of every daemon this process ran, summed per slug (the
+/// directory above its mountpoint). Series that are still zero are left out.
+#[cfg(target_os = "linux")]
+fn render_fanotify_responses(out: &mut String, rows: Vec<nydus_service::fanotify::ResponseCount>) {
+    const NAME: &str = "nydus_snapshotter_fanotify_responses_total";
+    let mut by_slug: BTreeMap<(String, &str, &str), u64> = BTreeMap::new();
+    for (mountpoint, verdict, errno, count) in rows {
+        let slug = mountpoint
+            .parent()
+            .and_then(Path::file_name)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        *by_slug.entry((slug, verdict, errno)).or_default() += count;
+    }
+    let _ = writeln!(
+        out,
+        "# HELP {NAME} Fanotify pre-content events answered, by daemon slug, verdict (allow; deny; deny_failed, by a failed handler or takeover) and errno of a denial."
+    );
+    let _ = writeln!(out, "# TYPE {NAME} counter");
+    for ((slug, verdict, errno), count) in by_slug {
+        if count > 0 {
+            push_labeled_metric(
+                out,
+                NAME,
+                &[(&slug, "slug"), (verdict, "verdict"), (errno, "errno")],
+                count,
+            );
+        }
     }
 }
 
@@ -995,6 +1049,67 @@ mod tests {
         );
     }
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fanotify_responses_are_summed_per_slug_without_zero_series() {
+        let mnt = |slug: &str| std::path::PathBuf::from(format!("/r/daemons/{slug}/mnt"));
+        let mut out = String::new();
+        render_fanotify_responses(
+            &mut out,
+            vec![
+                (mnt("a"), "allow", "", 5),
+                (mnt("a"), "deny", "EIO", 2),
+                (mnt("a"), "deny", "ENOSPC", 0),
+                // Two mountpoints under one slug are summed.
+                (mnt("a"), "deny", "EIO", 1),
+                (mnt("b"), "deny_failed", "EIO", 7),
+            ],
+        );
+        assert!(out.contains("# TYPE nydus_snapshotter_fanotify_responses_total counter"));
+        assert!(out.contains(
+            r#"nydus_snapshotter_fanotify_responses_total{slug="a",verdict="allow",errno=""} 5"#
+        ));
+        assert!(out.contains(
+            r#"nydus_snapshotter_fanotify_responses_total{slug="a",verdict="deny",errno="EIO"} 3"#
+        ));
+        assert!(out.contains(
+            r#"nydus_snapshotter_fanotify_responses_total{slug="b",verdict="deny_failed",errno="EIO"} 7"#
+        ));
+        assert!(!out.contains("ENOSPC"));
+    }
+
+    #[test]
+    fn conversion_step_and_job_seconds_are_exported() {
+        let mut out = String::new();
+        render_conversion_seconds(&mut out);
+        for (name, label) in [
+            ("snapshotter_auto_zran_step_seconds", "step=\"create\""),
+            ("snapshotter_auto_zran_step_seconds", "step=\"merge\""),
+            ("snapshotter_auto_zran_conversion_seconds", "stage=\"base\""),
+            (
+                "snapshotter_auto_zran_conversion_seconds",
+                "stage=\"optimize\"",
+            ),
+        ] {
+            assert!(
+                out.contains(&format!("# TYPE {name} histogram\n")),
+                "{name}"
+            );
+            assert!(
+                out.contains(&format!("{name}_bucket{{{label},le=\"1\"}} ")),
+                "{name} {label}"
+            );
+            assert!(
+                out.contains(&format!("{name}_bucket{{{label},le=\"1800\"}} ")),
+                "{name} {label}"
+            );
+            assert!(
+                out.contains(&format!("{name}_count{{{label}}} ")),
+                "{name} {label}"
+            );
+        }
+    }
 
     #[test]
     fn tcp_metrics_body_reuses_render_prometheus() {
