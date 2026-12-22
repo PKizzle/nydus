@@ -470,7 +470,8 @@ fn probe_erofs_partial_folio(work_dir: &Path) {
             "kernel has the file-backed EROFS partial-folio metadata bug: metadata in a page that \
              extends past the end of an image fails with EIO. nydus pads every EROFS image it \
              mounts from now on to the page size; mounts adopted from before and file-backed \
-             EROFS mounts by other tools are not covered. Use a kernel with the upstream fix"
+             EROFS mounts by other tools are not covered. Use 7.3.5 or later, or a kernel with the \
+             upstream fix"
         ),
         PartialFolioStatus::Unaffected => {
             info!(

@@ -1053,6 +1053,8 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
     );
 
     render_retention_metrics(&mut body, &controller.supervisor);
+    #[cfg(target_os = "linux")]
+    render_fanotify_event_metrics(&mut body);
 
     #[cfg(target_os = "linux")]
     if let Some(status) = nydus_service::erofs_folio::detected() {
@@ -1122,6 +1124,8 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
         body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
         push_metric(&mut body, name, value);
     }
+
+    render_zstd_cursor_metrics(&mut body);
 
     body.push_str("# HELP nydusd_counts The counts of nydus daemon.\n");
     body.push_str("# TYPE nydusd_counts gauge\n");
@@ -1328,6 +1332,54 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
     }
 }
 
+/// How long served pre-access events took and how much they fetched, process-wide.
+#[cfg(target_os = "linux")]
+fn render_fanotify_event_metrics(body: &mut String) {
+    let name = "nydus_snapshotter_fanotify_event_seconds";
+    body.push_str(&format!(
+        "# HELP {name} Pre-access events on managed blobs, from identifying the blob to the range being ready: ready (nothing to fetch), filled (fetched by this event) or waited (fetched by another).\n# TYPE {name} histogram\n"
+    ));
+    for (result, histogram) in nydus_service::fanotify::event_seconds() {
+        histogram.render(body, name, &[("result", result)]);
+    }
+    let name = "nydus_snapshotter_fanotify_fill_bytes_total";
+    body.push_str(&format!(
+        "# HELP {name} Uncompressed bytes pre-access events fetched from the backend.\n# TYPE {name} counter\n"
+    ));
+    push_metric(body, name, nydus_service::fanotify::fill_bytes_total());
+}
+
+/// How long node view builds took, by result.
+fn render_node_view_seconds(body: &mut String) {
+    let name = "nydus_snapshotter_node_view_seconds";
+    body.push_str(&format!(
+        "# HELP {name} Node view builds: built, refused (the image has no view or it failed its checks) or failed (the node could not build one).\n# TYPE {name} histogram\n"
+    ));
+    for (result, histogram) in crate::daemon::node_view_seconds() {
+        histogram.render(body, name, &[("result", result)]);
+    }
+}
+
+/// Decoding of zstd contexts too large to decode at once, process-wide.
+fn render_zstd_cursor_metrics(body: &mut String) {
+    let (restarts, skipped) = nydus_utils::compress::zstd_frames::stream_cursor_counters();
+    for (name, help, value) in [
+        (
+            "nydus_snapshotter_zstd_cursor_restarts_total",
+            "Reads behind the decoding position in a large zstd context, which decode it again from its start; moving on to the next context is not one.",
+            restarts,
+        ),
+        (
+            "nydus_snapshotter_zstd_cursor_skipped_bytes_total",
+            "Decompressed bytes of large zstd contexts decoded only to reach a read's offset.",
+            skipped,
+        ),
+    ] {
+        body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
+        push_metric(body, name, value);
+    }
+}
+
 /// Stage retention: starts, view staging and evictions always; the gauges once a retention pass
 /// has run (retention on).
 fn render_retention_metrics(body: &mut String, supervisor: &crate::daemon::DaemonSupervisor) {
@@ -1349,6 +1401,7 @@ fn render_retention_metrics(body: &mut String, supervisor: &crate::daemon::Daemo
         &[("stage", "cold")],
         cold,
     );
+    render_node_view_seconds(body);
     let (reused, built) = crate::daemon::view_staging_counts();
     body.push_str(
         "# HELP nydus_snapshotter_node_views_total Node views staged for fanotify starts: reused as staged or built.\n",
@@ -1862,6 +1915,56 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
     use tempfile::tempdir;
+
+    #[test]
+    fn node_view_seconds_are_exported_by_result() {
+        let mut body = String::new();
+        render_node_view_seconds(&mut body);
+        assert!(body.contains("# TYPE nydus_snapshotter_node_view_seconds histogram\n"));
+        for result in ["built", "refused", "failed"] {
+            assert!(body.contains(&format!(
+                "nydus_snapshotter_node_view_seconds_bucket{{result=\"{result}\",le=\"0.05\"}} "
+            )));
+            assert!(body.contains(&format!(
+                "nydus_snapshotter_node_view_seconds_count{{result=\"{result}\"}} "
+            )));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fanotify_event_latency_and_fill_bytes_are_exported() {
+        let mut body = String::new();
+        render_fanotify_event_metrics(&mut body);
+        assert!(body.contains("# TYPE nydus_snapshotter_fanotify_event_seconds histogram\n"));
+        for result in ["ready", "filled", "waited"] {
+            assert!(body.contains(&format!(
+                "nydus_snapshotter_fanotify_event_seconds_bucket{{result=\"{result}\",le=\"0.00005\"}} "
+            )));
+            assert!(body.contains(&format!(
+                "nydus_snapshotter_fanotify_event_seconds_bucket{{result=\"{result}\",le=\"120\"}} "
+            )));
+            assert!(body.contains(&format!(
+                "nydus_snapshotter_fanotify_event_seconds_count{{result=\"{result}\"}} "
+            )));
+        }
+        assert!(body.contains("# TYPE nydus_snapshotter_fanotify_fill_bytes_total counter\n"));
+    }
+
+    #[test]
+    fn zstd_cursor_counters_are_exported() {
+        let mut body = String::new();
+        render_zstd_cursor_metrics(&mut body);
+        for name in [
+            "nydus_snapshotter_zstd_cursor_restarts_total",
+            "nydus_snapshotter_zstd_cursor_skipped_bytes_total",
+        ] {
+            assert!(
+                body.contains(&format!("# TYPE {name} counter\n{name} ")),
+                "{name}"
+            );
+        }
+    }
 
     fn test_controller(root: PathBuf) -> SystemController {
         let mut config = SnapshotterConfig::default();
