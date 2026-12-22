@@ -424,6 +424,38 @@ How the defaults are derived:
   with over 50% headroom for a slower reboot. The wait runs on the one conversion worker, so jobs
   queued behind a waiting job wait as well; once a burst ends, their own lookups succeed at once.
 
+## Removing legacy Go-snapshotter directories
+
+The startup migration from the Go snapshotter's bbolt `metadata.db` copies (hardlinks where it
+can) each `snapshots/<numeric-id>/` directory to its stable-key name and never deletes the source.
+`nydus-migrate sweep-legacy-dirs` finds the sources nothing uses any more. It never runs on its
+own, and without `--delete` it only reports:
+
+```bash
+nydus-migrate sweep-legacy-dirs --root /var/lib/rancher/k3s/agent/containerd/nydus/snapshotter
+```
+
+The JSON report lists each candidate with its allocated bytes: `single_link_bytes` for files with
+one link, and `multi_link_bytes` for hardlinked files, counted once per inode. Most multi-link
+files are shared with the migrated copies, so removing a candidate frees them only when every link
+lies inside the candidates; `freed_bytes_estimate` is that total. `kept` lists the directories with
+a legacy name that stay, with the reason.
+
+A directory is a candidate only if all of these hold:
+
+- its name is a legacy id: a decimal number without a leading zero;
+- no fjall record maps to it or names it in its key, parent, image ref or labels;
+- if `metadata.db` exists, no bbolt record with this id is missing from fjall or lacks its
+  migrated copy;
+- no short link under `l/` points into it;
+- no mount in `/proc/self/mountinfo` sits on or beneath it, and no overlay mount names it in
+  `lowerdir`, `upperdir` or `workdir` (absolute, relative or through a short link).
+
+The tool refuses to run if the fjall store is missing or empty, or if any of these sources cannot
+be read or parsed. With `--delete` (snapshotter stopped: fjall opens single-writer) each candidate
+is renamed to `.nydus-migrate-trash-<id>` in the same directory and then removed without following
+symlinks, so an interrupted run leaves only trash names, which the next `--delete` removes.
+
 ## Rolling out and rolling back a release
 
 The chart deploys the release image (`image.tag`, which defaults to the chart's `appVersion`), so

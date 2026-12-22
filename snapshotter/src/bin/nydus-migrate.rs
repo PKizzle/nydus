@@ -49,6 +49,27 @@ enum Command {
     /// lost on an unclean shutdown — wedge pod creation with `snapshot ...
     /// does not exist` or `target snapshot ... already exists`).
     ReconcileSnapshots(ReconcileSnapshotsArgs),
+    /// Remove legacy Go-snapshotter snapshot directories that no fjall
+    /// record, bbolt record still awaiting import, short link or live mount
+    /// uses. Dry run unless `--delete` is given.
+    SweepLegacyDirs(SweepLegacyDirsArgs),
+}
+
+#[derive(Parser, Debug)]
+struct SweepLegacyDirsArgs {
+    /// Snapshotter root holding `snapshots/`, `l/`, `metadata.fjall` and,
+    /// on migrated nodes, the legacy `metadata.db`.
+    #[arg(
+        long,
+        default_value = "/var/lib/rancher/k3s/agent/containerd/nydus/snapshotter"
+    )]
+    root: PathBuf,
+
+    /// Actually remove the candidates (and trash left by an interrupted
+    /// run). Requires the snapshotter to be stopped, because fjall opens
+    /// single-writer.
+    #[arg(long)]
+    delete: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -256,6 +277,7 @@ fn main() -> Result<()> {
         Command::Store(args) => migrate_store(args),
         Command::RepairLabels(args) => repair_labels(args),
         Command::ReconcileSnapshots(args) => reconcile_snapshots(args),
+        Command::SweepLegacyDirs(args) => sweep_legacy_dirs(args),
     }
 }
 
@@ -743,6 +765,42 @@ fn reconcile_snapshots(args: ReconcileSnapshotsArgs) -> Result<()> {
     report.cleared = cleared;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+fn sweep_legacy_dirs(args: SweepLegacyDirsArgs) -> Result<()> {
+    use nydus_snapshotter::{legacy_sweep, migrate};
+
+    info!(root = %args.root.display(), delete = args.delete, "starting legacy directory sweep");
+    let store_path = args.root.join(migrate::FJALL_DB_DIR);
+    // `SnapshotStore::open` would create a missing store, and an empty one
+    // describes nothing; `legacy_sweep::plan` refuses the latter.
+    if !store_path.is_dir() {
+        bail!(
+            "snapshotter fjall store {} does not exist",
+            store_path.display()
+        );
+    }
+    let store = SnapshotStore::open(&store_path).with_context(|| {
+        format!(
+            "failed to open snapshotter fjall store at {} (is the snapshotter still running?)",
+            store_path.display()
+        )
+    })?;
+    let mountinfo =
+        std::fs::read_to_string("/proc/self/mountinfo").context("read /proc/self/mountinfo")?;
+    let mut report = legacy_sweep::plan(
+        &args.root,
+        &store,
+        &args.root.join(migrate::LEGACY_BBOLT_DB_FILE),
+        &mountinfo,
+    )?;
+    let result = if args.delete {
+        legacy_sweep::execute(&mut report)
+    } else {
+        Ok(())
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    result
 }
 
 fn run_k3s_ctr(k3s: &Path, args: &[&str]) -> Result<String> {

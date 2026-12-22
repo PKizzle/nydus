@@ -356,6 +356,15 @@ pub fn validate_legacy_bbolt_db(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `(key, numeric id)` of every snapshot in a legacy bbolt `metadata.db`. The
+/// id names the snapshot's directory under the legacy root's `snapshots/`.
+pub fn legacy_snapshot_ids(path: &Path) -> Result<Vec<(String, u64)>> {
+    Ok(read_legacy_snapshots(path)?
+        .into_iter()
+        .map(|snapshot| (snapshot.key, snapshot.id))
+        .collect())
+}
+
 fn read_legacy_snapshots(path: &Path) -> Result<Vec<LegacySnapshot>> {
     let db = Bolt::open_ro(path).with_context(|| {
         format!(
@@ -601,25 +610,25 @@ fn now_unix() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bbolt_rs::{BucketRwApi, DbRwAPI, TxRwRefApi};
     use tempfile::tempdir;
 
     const KIND_ACTIVE: u8 = 2;
-    const KIND_COMMITTED: u8 = 3;
+    pub(crate) const KIND_COMMITTED: u8 = 3;
 
-    struct FixtureSnapshot<'a> {
-        key: &'a str,
-        id: u64,
-        kind: u8,
-        parent: Option<&'a str>,
+    pub(crate) struct FixtureSnapshot<'a> {
+        pub(crate) key: &'a str,
+        pub(crate) id: u64,
+        pub(crate) kind: u8,
+        pub(crate) parent: Option<&'a str>,
     }
 
     /// Write a bbolt database shaped like the legacy Go snapshotter's
     /// `metadata.db` (bucket `v1/snapshots/<key>` with `id` uvarint, `kind`
     /// byte, optional `parent`, and a `labels` sub-bucket).
-    fn write_legacy_fixture(path: &Path, snapshots: &[FixtureSnapshot<'_>]) {
+    pub(crate) fn write_legacy_fixture(path: &Path, snapshots: &[FixtureSnapshot<'_>]) {
         let mut db = Bolt::open(path).unwrap();
         db.update(|mut tx| {
             for snapshot in snapshots {
