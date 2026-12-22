@@ -806,9 +806,89 @@ impl BlobcacheMetrics {
     }
 }
 
+/// A Prometheus histogram of durations, in seconds, safe to update from hot paths: an
+/// observation is a bucket search and three relaxed atomic adds, with no lock and no allocation.
+#[derive(Debug)]
+pub struct DurationHistogram<const N: usize> {
+    /// Upper bounds of the buckets in microseconds, ascending; `+Inf` is implicit.
+    bounds_us: [u64; N],
+    /// Observations per bucket, not cumulative. Those above the last bound are only in `count`.
+    buckets: [AtomicU64; N],
+    sum_us: AtomicU64,
+    count: AtomicU64,
+}
+
+impl<const N: usize> DurationHistogram<N> {
+    /// A histogram with these ascending upper bounds, in microseconds.
+    pub const fn new(bounds_us: [u64; N]) -> Self {
+        Self {
+            bounds_us,
+            buckets: [const { AtomicU64::new(0) }; N],
+            sum_us: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+        }
+    }
+
+    pub fn observe(&self, elapsed: Duration) {
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        if let Some(i) = self.bounds_us.iter().position(|b| us <= *b) {
+            self.buckets[i].fetch_add(1, Ordering::Relaxed);
+        }
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Observations so far.
+    pub fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// Append the `_bucket`, `_sum` and `_count` samples of `name` with `labels` to `out`, in
+    /// the Prometheus text format. The `# HELP`/`# TYPE` lines are the caller's.
+    pub fn render(&self, out: &mut String, name: &str, labels: &[(&str, &str)]) {
+        use std::fmt::Write as _;
+        let mut prefix = String::new();
+        for (k, v) in labels {
+            let _ = write!(prefix, "{k}=\"{v}\",");
+        }
+        let mut cumulative = 0;
+        for (bound, bucket) in self.bounds_us.iter().zip(&self.buckets) {
+            cumulative += bucket.load(Ordering::Relaxed);
+            let le = *bound as f64 / 1e6;
+            let _ = writeln!(out, "{name}_bucket{{{prefix}le=\"{le}\"}} {cumulative}");
+        }
+        // Loaded after the buckets, so concurrent observations can only make it larger.
+        let count = self.count().max(cumulative);
+        let _ = writeln!(out, "{name}_bucket{{{prefix}le=\"+Inf\"}} {count}");
+        let labels = prefix.trim_end_matches(',');
+        let sum = self.sum_us.load(Ordering::Relaxed) as f64 / 1e6;
+        let _ = writeln!(out, "{name}_sum{{{labels}}} {sum}");
+        let _ = writeln!(out, "{name}_count{{{labels}}} {count}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duration_histogram_renders_cumulative_buckets_sum_and_count() {
+        let h = DurationHistogram::new([100, 1_000]);
+        h.observe(Duration::from_micros(50));
+        h.observe(Duration::from_micros(100));
+        h.observe(Duration::from_micros(500));
+        h.observe(Duration::from_secs(2));
+        let mut out = String::new();
+        h.render(&mut out, "x_seconds", &[("result", "ready")]);
+        assert_eq!(
+            out,
+            "x_seconds_bucket{result=\"ready\",le=\"0.0001\"} 2\n\
+             x_seconds_bucket{result=\"ready\",le=\"0.001\"} 3\n\
+             x_seconds_bucket{result=\"ready\",le=\"+Inf\"} 4\n\
+             x_seconds_sum{result=\"ready\"} 2.00065\n\
+             x_seconds_count{result=\"ready\"} 4\n"
+        );
+    }
 
     #[test]
     fn test_request_size_index() {
