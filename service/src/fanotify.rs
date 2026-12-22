@@ -29,7 +29,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Mutex, RwLock};
+use std::sync::{Arc, Barrier, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use mio::unix::SourceFd;
@@ -282,6 +282,81 @@ fn deny_errno_for(e: &std::io::Error) -> libc::c_int {
     }
 }
 
+/// The errnos a handler denies with, as [`ResponseCounts`] counts them; any other is counted as
+/// `EIO`, the errno the kernel falls back to.
+const DENY_ERRNOS: [(libc::c_int, &str); 3] = [
+    (libc::EIO, "EIO"),
+    (libc::ENOSPC, "ENOSPC"),
+    (libc::EDQUOT, "EDQUOT"),
+];
+
+/// How many permission events the handlers of one mountpoint answered, by verdict.
+#[derive(Default)]
+struct ResponseCounts {
+    allowed: AtomicU64,
+    /// Denied while serving, indexed like [`DENY_ERRNOS`].
+    denied: [AtomicU64; DENY_ERRNOS.len()],
+    /// Denied, with `EIO`, by a failed handler or a [`DenyingGroup`] of the mountpoint.
+    denied_failed: AtomicU64,
+}
+
+impl ResponseCounts {
+    fn record(&self, response: u32, failed: bool) {
+        let counter = if response == FAN_ALLOW {
+            &self.allowed
+        } else if failed {
+            &self.denied_failed
+        } else {
+            let errno = ((response >> 24) & 0xff) as libc::c_int;
+            let slot = DENY_ERRNOS.iter().position(|(e, _)| *e == errno);
+            &self.denied[slot.unwrap_or(0)]
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The response counts of every mountpoint a handler of this process served. A handler that
+/// replaces another on the same mountpoint (a heal, a takeover, a restart of the image) counts
+/// on from where the last one stopped, so the counts only ever grow.
+type ResponseRegistry = Mutex<HashMap<PathBuf, Arc<ResponseCounts>>>;
+static RESPONSE_COUNTS: LazyLock<ResponseRegistry> = LazyLock::new(Default::default);
+
+/// The response counts of `mountpoint`, registered on first use.
+fn response_counts_of(mountpoint: &Path) -> Arc<ResponseCounts> {
+    RESPONSE_COUNTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(mountpoint.to_path_buf())
+        .or_default()
+        .clone()
+}
+
+/// One row of [`response_counts`]: the handler's mountpoint, the verdict (`allow`, `deny`, or
+/// `deny_failed` for a failed handler or a [`DenyingGroup`], which deny everything), the errno
+/// name of a denial (empty for `allow`), and how many events got that answer.
+pub type ResponseCount = (PathBuf, &'static str, &'static str, u64);
+
+/// How many permission events the handlers of each mountpoint answered in this process, by
+/// verdict and errno. A mountpoint stays listed, with its last counts, once its handler is gone.
+pub fn response_counts() -> Vec<ResponseCount> {
+    let registry = RESPONSE_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rows = Vec::new();
+    for (mountpoint, counts) in registry.iter() {
+        let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        rows.push((mountpoint.clone(), "allow", "", load(&counts.allowed)));
+        for ((_, name), denied) in DENY_ERRNOS.iter().zip(&counts.denied) {
+            rows.push((mountpoint.clone(), "deny", *name, load(denied)));
+        }
+        rows.push((
+            mountpoint.clone(),
+            "deny_failed",
+            "EIO",
+            load(&counts.denied_failed),
+        ));
+    }
+    rows
+}
+
 /// Exactly-once owner of a permission event's fd between parse and answer.
 ///
 /// A pre-content permission event MUST be answered: an event that is dropped
@@ -381,6 +456,9 @@ pub struct FanotifyHandler {
     device_blobs: Vec<PathBuf>,
     /// EROFS `domain_id` to mount with `inode_share`, from the blobs' fanotify cache config.
     inode_share_domain: Option<String>,
+    /// Every answer the handlers of this mountpoint wrote, by verdict; listed by
+    /// [`response_counts`].
+    responses: Arc<ResponseCounts>,
 }
 
 // Helper: open the blob directory and enumerate blob files.
@@ -1032,7 +1110,9 @@ impl FanotifyHandler {
             device_blobs.push(device_path);
         }
 
+        let responses = response_counts_of(mp);
         Ok(FanotifyHandler {
+            responses,
             active: AtomicBool::new(true),
             failed: AtomicBool::new(false),
             #[cfg(test)]
@@ -1884,6 +1964,7 @@ impl FanotifyHandler {
 
     /// Answer `event_fd` on this handler's group; see [`write_response`].
     fn write_response(&self, event_fd: RawFd, response: u32) {
+        self.responses.record(response, self.is_failed());
         write_response(self.fan_fd.as_raw_fd(), event_fd, response);
     }
 
@@ -2439,13 +2520,16 @@ pub fn deny_stranded_events(group: RawFd, fd_limit: RawFd) -> Result<Option<usiz
 pub struct DenyingGroup {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<OwnedFd>>,
+    /// The counts of the mountpoint the group marks; its denials are `deny_failed` ones.
+    responses: Arc<ResponseCounts>,
 }
 
 impl DenyingGroup {
     /// Start denying the events of `group`. Fails, leaving `group` untouched, when it is not a
     /// fanotify group: answering a descriptor of another kind would parse its bytes as events
     /// and close and write to whatever descriptors they name.
-    pub fn spawn(group: OwnedFd) -> Result<Self> {
+    /// Its denials are counted under `mountpoint`, the mount the group marks.
+    pub fn spawn(group: OwnedFd, mountpoint: &Path) -> Result<Self> {
         let link = std::fs::read_link(format!("/proc/self/fd/{}", group.as_raw_fd()))?;
         if link.as_os_str() != "anon_inode:[fanotify]" {
             return Err(std::io::Error::new(
@@ -2453,19 +2537,23 @@ impl DenyingGroup {
                 format!("fanotify: {} is not a fanotify group", link.display()),
             ));
         }
-        Self::spawn_unchecked(group)
+        Self::spawn_unchecked(group, response_counts_of(mountpoint))
     }
 
-    fn spawn_unchecked(group: OwnedFd) -> Result<Self> {
+    fn spawn_unchecked(group: OwnedFd, responses: Arc<ResponseCounts>) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
+        let counts = responses.clone();
         let thread = std::thread::Builder::new()
             .name("fanotify-deny".into())
             .spawn(move || {
                 let mut failing = None;
                 while !stopping.load(Ordering::Acquire) {
                     match deny_ready_events(group.as_raw_fd(), 100) {
-                        Ok(_) => failing = None,
+                        Ok(n) => {
+                            counts.denied_failed.fetch_add(n as u64, Ordering::Relaxed);
+                            failing = None
+                        }
                         Err(e) => {
                             // Logged once per errno; the pause keeps a broken group from spinning.
                             if failing != e.raw_os_error() {
@@ -2481,6 +2569,7 @@ impl DenyingGroup {
         Ok(Self {
             stop,
             thread: Some(thread),
+            responses,
         })
     }
 }
@@ -2490,7 +2579,11 @@ impl Drop for DenyingGroup {
         self.stop.store(true, Ordering::Release);
         if let Some(Ok(group)) = self.thread.take().map(|thread| thread.join()) {
             // Whatever was raised after the thread's last poll; the group closes after this.
-            while matches!(deny_ready_events(group.as_raw_fd(), 0), Ok(n) if n > 0) {}
+            while let Ok(n @ 1..) = deny_ready_events(group.as_raw_fd(), 0) {
+                self.responses
+                    .denied_failed
+                    .fetch_add(n as u64, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -3608,6 +3701,49 @@ mod tests {
         h.stop();
     }
 
+    /// Every answer is counted by verdict and errno, under the handler's mountpoint.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support copy_file_range")]
+    fn responses_are_counted_by_verdict_and_errno() {
+        let h = SocketHandler::start(1);
+        let counts = |verdict: &str, errno: &str| {
+            super::response_counts()
+                .into_iter()
+                .find(|(mnt, v, e, _)| {
+                    mnt == h.handler.mountpoint() && *v == verdict && *e == errno
+                })
+                .map(|(_, _, _, count)| count)
+        };
+        let allowed = event_fd();
+        h.send(&pre_access_event(allowed));
+        assert_eq!(h.response(), (allowed, FAN_ALLOW));
+        // An event that cannot be filled is denied, as a fill that fails validation is.
+        let denied = event_fd();
+        h.send(&event_header(denied, FAN_PRE_ACCESS, 0));
+        assert_eq!(h.response(), (denied, fan_deny_errno(libc::EIO)));
+        h.handler.fail(&"test");
+        let failed = event_fd();
+        h.send(&pre_access_event(failed));
+        assert_eq!(h.response(), (failed, fan_deny_errno(libc::EIO)));
+
+        assert_eq!(counts("allow", ""), Some(1));
+        assert_eq!(counts("deny", "EIO"), Some(1));
+        assert_eq!(counts("deny", "ENOSPC"), Some(0));
+        assert_eq!(counts("deny_failed", "EIO"), Some(1));
+        let mountpoint = h.handler.mountpoint().to_path_buf();
+        h.stop();
+        let after_stop = |verdict: &str, errno: &str| {
+            super::response_counts()
+                .into_iter()
+                .find(|(mnt, v, e, _)| *mnt == mountpoint && *v == verdict && *e == errno)
+                .map(|(_, _, _, count)| count)
+        };
+        // The mountpoint keeps its counts once its handler is gone, so a handler replacing it
+        // counts on instead of starting the series over.
+        assert_eq!(after_stop("allow", ""), Some(1));
+        assert_eq!(after_stop("deny", "EIO"), Some(1));
+    }
+
     /// `FAN_Q_OVERFLOW` fails the whole handler: no worker serves the stream afterwards.
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support copy_file_range")]
@@ -3901,7 +4037,7 @@ mod tests {
     #[test]
     fn a_denying_group_refuses_a_descriptor_that_is_not_a_fanotify_group() {
         let not_a_group: OwnedFd = File::open("/dev/null").unwrap().into();
-        let refused = DenyingGroup::spawn(not_a_group);
+        let refused = DenyingGroup::spawn(not_a_group, Path::new("/nonexistent"));
         assert_eq!(
             refused.err().map(|e| e.kind()),
             Some(ErrorKind::InvalidInput)
@@ -3926,7 +4062,8 @@ mod tests {
         // The event fd the deny closes: a descriptor of this process, as a read hands it over.
         let event_fd = std::os::fd::IntoRawFd::into_raw_fd(File::open("/dev/null").unwrap());
         let event = event_header(event_fd, FAN_PRE_ACCESS, 0);
-        let denying = DenyingGroup::spawn_unchecked(group).unwrap();
+        let counts = Arc::new(ResponseCounts::default());
+        let denying = DenyingGroup::spawn_unchecked(group, counts.clone()).unwrap();
         // SAFETY: `event` is readable for its length.
         let sent = unsafe { libc::write(peer.as_raw_fd(), event.as_ptr().cast(), event.len()) };
         assert_eq!(sent, event.len() as isize);
@@ -3941,6 +4078,7 @@ mod tests {
             u32::from_ne_bytes(resp[4..].try_into().unwrap()),
             fan_deny_errno(libc::EIO)
         );
+        assert_eq!(counts.denied_failed.load(Ordering::Relaxed), 1);
     }
 
     /// Collect the fds that [`FanotifyHandler::deny_events_in_buffer`] would answer.

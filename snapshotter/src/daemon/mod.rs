@@ -2992,7 +2992,7 @@ impl DaemonSupervisor {
                             // instead of closing it.
                             warn!(slug, image_ref = %record.image_ref, error = format!("{e:#}"), "fanotify takeover failed; denying its reads until the record rebuild");
                             if let Some(group) = stored.remove(slug).and_then(|mut fds| fds.pop()) {
-                                self.deny_group(slug, group);
+                                self.deny_group(slug, &record.mountpoint, group);
                             }
                         }
                     }
@@ -3028,11 +3028,11 @@ impl DaemonSupervisor {
 
     /// Deny every event of `group`, the parked group of `slug` whose takeover failed, until
     /// [`Self::release_denying_group`] closes it.
-    fn deny_group(&self, slug: &str, group: std::os::fd::OwnedFd) {
+    fn deny_group(&self, slug: &str, mountpoint: &Path, group: std::os::fd::OwnedFd) {
         #[cfg(target_os = "linux")]
         {
             let cache_files = file_identities(&self.daemons_root().join(slug).join("stage"));
-            match nydus_service::fanotify::DenyingGroup::spawn(group) {
+            match nydus_service::fanotify::DenyingGroup::spawn(group, mountpoint) {
                 Ok(denying) => {
                     let denied = DeniedGroup {
                         _denying: denying,
@@ -3051,7 +3051,7 @@ impl DaemonSupervisor {
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = (slug, group);
+        let _ = (slug, mountpoint, group);
     }
 
     /// Close the group of `slug` that `restore_from_store` kept denying, now that a daemon of
