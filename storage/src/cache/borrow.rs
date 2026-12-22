@@ -85,6 +85,8 @@ pub(crate) struct Lender {
     // Failed opens in a row, and when the next may be tried.
     open_failures: AtomicU32,
     next_open: Mutex<Option<Instant>>,
+    // How long a quiet open may wait for its own open event.
+    reopen_wait: Duration,
 }
 
 impl Lender {
@@ -96,7 +98,7 @@ impl Lender {
     /// (unlinked, released, replaced by another file, or struck out), and while an open that
     /// failed for a passing reason waits to be tried again.
     pub(crate) fn file(&self) -> Option<Arc<File>> {
-        self.file_at(Instant::now(), open_quiet)
+        self.file_at(Instant::now(), |path| open_quiet(path, self.reopen_wait))
     }
 
     /// [`Self::file`] at the time `now`, opening with `open`.
@@ -173,7 +175,7 @@ enum Open {
 /// Open `path` read-only without following a symlink, through a descriptor that raises no
 /// fanotify events. Where no fanotify permission events are available no pre-content mark can
 /// exist, and a plain descriptor is used.
-fn open_quiet(path: &Path) -> Result<File, Open> {
+fn open_quiet(path: &Path, timeout: Duration) -> Result<File, Open> {
     let plain = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -185,7 +187,7 @@ fn open_quiet(path: &Path) -> Result<File, Open> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
-        match nydus_utils::fanotify::open_without_events(&[plain.as_raw_fd()], false) {
+        match nydus_utils::fanotify::open_without_events(&[plain.as_raw_fd()], false, timeout) {
             Ok(mut fds) => fds.pop().map(File::from).ok_or(Open::Gone),
             // No fanotify, no permission events, or no right to create a group.
             Err(e)
@@ -200,7 +202,11 @@ fn open_quiet(path: &Path) -> Result<File, Open> {
         }
     }
     #[cfg(not(target_os = "linux"))]
-    Ok(plain)
+    {
+        // Only the fanotify reopen has a wait to bound.
+        let _ = timeout;
+        Ok(plain)
+    }
 }
 
 /// The backend identity a cache directory names, if its file is a regular file (not a symlink)
@@ -227,6 +233,7 @@ pub(crate) fn find_lenders(
     own_dir: &Path,
     file_name: &str,
     own: &File,
+    reopen_wait: Duration,
 ) -> Vec<Lender> {
     let Ok(own) = own.metadata() else {
         return Vec::new();
@@ -276,6 +283,7 @@ pub(crate) fn find_lenders(
                 strikes: AtomicU32::new(0),
                 open_failures: AtomicU32::new(0),
                 next_open: Mutex::new(None),
+                reopen_wait,
             });
             if lenders.len() == MAX_LENDERS {
                 return lenders;
@@ -310,6 +318,8 @@ pub(crate) fn has_data(file: &File, offset: u64, len: u64) -> bool {
 mod tests {
     use super::*;
 
+    const REOPEN: Duration = Duration::from_secs(nydus_api::DEFAULT_REOPEN_TIMEOUT_SECS);
+
     fn cache_dir(path: PathBuf) -> PathBuf {
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join(BORROW_IDENTITY_FILE), "same").unwrap();
@@ -338,7 +348,7 @@ mod tests {
             format!("{}/empty/*", root.path().display()),
             format!("{}/full/*", root.path().display()),
         ];
-        let lenders = find_lenders(&patterns, &own_dir, name, &own);
+        let lenders = find_lenders(&patterns, &own_dir, name, &own, REOPEN);
         let paths: Vec<_> = lenders.iter().map(|l| l.path.clone()).collect();
         assert_eq!(paths, vec![full.join(name)], "empty files took the slots");
     }
@@ -357,7 +367,7 @@ mod tests {
         }
         let patterns = [format!("{}/full/*", root.path().display())];
         assert_eq!(
-            find_lenders(&patterns, &own_dir, name, &own).len(),
+            find_lenders(&patterns, &own_dir, name, &own, REOPEN).len(),
             MAX_LENDERS
         );
     }
@@ -377,6 +387,7 @@ mod tests {
             strikes: AtomicU32::new(0),
             open_failures: AtomicU32::new(0),
             next_open: Mutex::new(None),
+            reopen_wait: REOPEN,
         };
         let opens = std::sync::atomic::AtomicUsize::new(0);
         let emfile = |_: &Path| {

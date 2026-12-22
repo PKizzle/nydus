@@ -19,7 +19,7 @@ Starting with v3.0, the **containerd remote snapshotter** (formerly a separate G
 │                                                                      │
 │  ┌────────────────────┐   ┌────────────────────────────────────────┐ │
 │  │ proxy-plugin gRPC  │   │           Daemon Supervisor            │ │
-│  │ (containerd-       │   │  (in-process, async, state machine)    │ │
+│  │ (containerd-       │   │  (in-process, async)                   │ │
 │  │  snapshots crate)  │   └──────────┬─────────────────────────────┘ │
 │  └─────────┬──────────┘              │ spawns tasks, not processes   │
 │            │                         ▼                               │
@@ -118,7 +118,7 @@ A **reconciler loop** (`snapshotter/src/recon/`) scans the snapshot DB periodica
 
 ### 5. Hot Upgrade via FD Passing
 
-The single binary `exec()`s itself for hot upgrade, passing file descriptors (FUSE fd, fanotify fd, listener sockets) via `SCM_RIGHTS`. The `upgrade/` crate's state machine is reused.
+A restart of the binary (upgrade, crash, `kill -9`) keeps live mounts. A daemon's fanotify group or FUSE fd is parked in systemd's file-descriptor store, and its state is saved with the `upgrade/` crate's persist format under `<root>/daemons/<slug>/upgrade.state`; the next process takes both over without a remount. See [docs/nydus-failover-upgrade.md](./docs/nydus-failover-upgrade.md).
 
 ### 6. Unified TOML Configuration
 
@@ -491,17 +491,20 @@ Same flow, but `FanotifyHandler` is replaced by `FusedevDaemon` and the mount is
 
 ## Daemon Instance State Machine
 
-```
-Init ──▶ Probing ──▶ Ready ──▶ Serving ──▶ Upgrading ──▶ Serving
-                         │         │                         │
-                         │         │ (crash)                 │ (success)
-                         │         ▼                         │
-                         │     Failed ──▶ (restart/failover) │
-                         │         │                         │
-                         └─────────┘                         │
-                                                             ▼
-                                                          Stopped
-```
+Each in-process daemon runs nydus-service's state machine (`daemon_state_machine` in
+`service/src/daemon.rs`); the supervisor keeps no state machine of its own.
+
+| State | Input | Next state |
+| --- | --- | --- |
+| Init | Mount, or Takeover (restore around a live mount after a restart) | Ready |
+| Init | Stop | Die |
+| Ready | Start | Running |
+| Ready | Stop (unmount) or Exit | Die |
+| Running | Stop | Ready |
+
+The reported `DaemonState` (`INIT`, `READY`, `RUNNING`, `STOPPED`) follows these transitions,
+except that a fanotify daemon whose handler failed reports `UNKNOWN`: it answers reads with `EIO`
+until the reconciler or the next `Prepare` replaces it.
 
 ## Persistence Model (fjall)
 
@@ -544,7 +547,6 @@ not lost if systemd `kill -9`s the successor mid-failover. `max_journaling_size`
 
 ## Out of Scope (v1.0)
 
-- tarfs driver (planned for v3.1)
 - stargz adaptor
 - Dragonfly P2P mirror integration
 - Windows/macOS support (runtime path is Linux-only; build/convert tooling compiles on macOS)
@@ -581,7 +583,7 @@ All four are built on the new `registry-client/` crate (bearer-auth OCI distribu
 push, `HEAD`/mount-blob dedup — the piece that never existed anywhere in the Rust workspace before)
 and drive `nydus-image`/`nydusd` as subprocesses, mirroring the `local_accel.rs` convention. See
 [docs/nydusify-rust.md](./docs/nydusify-rust.md) for usage and the ecosystem loop (`convert
---with-referrer` → the snapshotter's default-on referrer serving, Decision 8). Live end-to-end
+--with-referrer` → the snapshotter's opt-in, signature-gated referrer serving, Decision 8). Live end-to-end
 verification against a real registry is still pending.
 
 This is the registry-side OCI→Nydus **push/convert** tool and is distinct from the node-local,

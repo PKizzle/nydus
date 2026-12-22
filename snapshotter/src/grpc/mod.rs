@@ -1617,6 +1617,9 @@ fn create_private_dirs(root: &Path) -> Result<()> {
 pub fn open_store_for_config(config: &SnapshotterConfig) -> Result<Arc<SnapshotStore>> {
     let root = PathBuf::from(&config.snapshotter.root);
     create_private_dirs(&root)?;
+    // Runs before READY at startup: opening replays the journal, which has no timeout of its own.
+    let step_timeout = config.snapshotter.daemon.startup_timeout()?;
+    crate::fdstore::extend_start_timeout(step_timeout);
     let store = Arc::new(SnapshotStore::open(&root.join("metadata.fjall"))?);
     // Import a legacy Go-snapshotter bbolt `metadata.db` (if one sits under
     // the root and the fjall store is fresh) so operators don't have to run
@@ -1645,7 +1648,7 @@ pub fn open_store_for_config(config: &SnapshotterConfig) -> Result<Arc<SnapshotS
                 crate::config::FsDriverType::Tarfs => "tarfs",
             })
             .unwrap_or("fusedev");
-        crate::migrate::auto_migrate_at_startup(&root, &store, fs_driver);
+        crate::migrate::auto_migrate_at_startup(&root, &store, fs_driver, step_timeout);
     }
     Ok(store)
 }

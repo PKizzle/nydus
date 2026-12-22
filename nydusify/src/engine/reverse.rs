@@ -1297,6 +1297,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support posix_spawn")]
     fn a_cancelled_nydus_image_child_is_killed_at_once() {
         let started = std::time::Instant::now();
         let err =
@@ -1306,6 +1307,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C zlib library")]
     fn a_cancelled_gzip_stops_and_a_failed_child_reports_its_stderr() {
         let dir = tempfile::tempdir().unwrap();
         let tar = dir.path().join("l.tar");
@@ -1465,6 +1467,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C zlib library")]
     fn only_a_whole_tar_stream_counts_as_an_original_layer() {
         let dir = tempfile::tempdir().unwrap();
         let tar = tar_of(&[("etc/hostname", b"box\n")]);
@@ -1513,6 +1516,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C zlib library")]
     fn a_reused_original_gets_the_media_type_of_its_manifest_schema() {
         let dir = tempfile::tempdir().unwrap();
         let tar = tar_of(&[("etc/hostname", b"box\n")]);
@@ -1552,6 +1556,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C zlib library")]
     fn every_original_layer_comes_back_in_manifest_order() {
         let dir = tempfile::tempdir().unwrap();
         // This tool's --oci-ref manifest lists originals and zran metadata alike as nydus blobs.
@@ -1593,6 +1598,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C zlib library")]
     fn gzipping_a_layer_reports_both_digests() {
         let dir = tempfile::tempdir().unwrap();
         let tar = tar_of(&[("a", b"1"), ("b", b"2")]);
@@ -1616,6 +1622,7 @@ mod tests {
     }
 
     #[compio::test]
+    #[cfg_attr(miri, ignore = "Miri does not support timerfd (compio runtime)")]
     async fn a_blob_listed_twice_is_staged_once_and_kept_whole() {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("dup.tar");
@@ -1650,6 +1657,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C zlib library")]
     fn zstd_originals_are_reused_whiteout_only_ones_too() {
         let dir = tempfile::tempdir().unwrap();
         let stage = |name: &str, media_type: &str, bytes: Vec<u8>| {
@@ -1704,6 +1712,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C zlib library")]
     fn a_data_blob_marked_by_annotation_only_is_no_original() {
         let dir = tempfile::tempdir().unwrap();
         let stage = |name: &str, desc: Descriptor, bytes: &[u8]| {
@@ -1741,6 +1750,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C zlib library")]
     fn a_reused_zstd_original_makes_the_whole_image_oci() {
         let dir = tempfile::tempdir().unwrap();
         let mut data = Vec::new();
@@ -1800,6 +1810,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support posix_spawn")]
     fn a_child_is_killed_when_cancel_turns_between_the_two_checks() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -1822,6 +1833,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C zlib library")]
     fn an_image_without_blobs_in_its_table_has_no_original_layers() {
         let dir = tempfile::tempdir().unwrap();
         let bytes = gzip(&tar_of(&[("a", b"1")]));
@@ -1847,6 +1859,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls the C zlib library")]
     fn a_failed_read_is_an_error_and_a_broken_stream_is_no_layer() {
         let gz = gzip(&tar_of(&[("a", &vec![7u8; 200_000])]));
         let half = gz[..gz.len() / 2].to_vec();
@@ -2157,12 +2170,14 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support statvfs")]
     fn an_unreadable_work_dir_has_no_free_space_to_report() {
         assert!(free_bytes(Path::new("/nonexistent/work")).is_err());
         assert!(free_bytes(Path::new("/")).is_ok());
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support statvfs")]
     fn an_unpack_over_the_cap_names_the_work_dir_and_the_declared_size() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -2185,6 +2200,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support posix_spawn")]
     fn a_child_killed_by_the_terminals_ctrl_c_reports_an_interruption() {
         let err = run_nydus_image(
             Path::new("sh"),
@@ -2477,6 +2493,7 @@ mod tests {
     /// OCI -> nydus -> OCI for each forward mode, comparing the applied trees.
     /// Needs a nydus-image binary (NYDUS_IMAGE).
     #[compio::test]
+    #[cfg_attr(miri, ignore = "Miri does not support timerfd (compio runtime)")]
     async fn an_image_survives_the_round_trip_through_nydus() {
         let Some(nydus_image) = nydus_image_for_e2e() else {
             return;
@@ -2526,6 +2543,7 @@ mod tests {
     /// A layer the source lists twice (BuildKit's empty layer) comes back twice, in
     /// place, with history and diff ids still lined up. Needs NYDUS_IMAGE.
     #[compio::test]
+    #[cfg_attr(miri, ignore = "Miri does not support timerfd (compio runtime)")]
     async fn a_layer_listed_twice_comes_back_twice_in_order() {
         let Some(nydus_image) = nydus_image_for_e2e() else {
             return;
@@ -2568,6 +2586,7 @@ mod tests {
     /// A Docker schema-2 image reversed with `--oci` gets OCI types throughout, the
     /// config's included; without it, it stays Docker. Needs NYDUS_IMAGE.
     #[compio::test]
+    #[cfg_attr(miri, ignore = "Miri does not support timerfd (compio runtime)")]
     async fn a_docker_image_reversed_with_oci_gets_oci_media_types() {
         let Some(nydus_image) = nydus_image_for_e2e() else {
             return;
@@ -2605,6 +2624,7 @@ mod tests {
     /// Go nydusify publishes -- comes back one OCI layer per nydus layer, whiteouts and
     /// all. Needs a nydus-image binary (NYDUS_IMAGE).
     #[compio::test]
+    #[cfg_attr(miri, ignore = "Miri does not support timerfd (compio runtime)")]
     async fn per_layer_bootstraps_come_back_as_separate_layers_with_their_whiteouts() {
         use crate::engine::manifest::{
             bootstrap_descriptor, data_blob_descriptor, rebuild_image_config,

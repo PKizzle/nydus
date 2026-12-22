@@ -20,16 +20,12 @@ on:
       - 'builder/**'
       - 'utils/**'
       - 'api/**'
-      - 'snapshotter/src/daemon/**'
-      - 'snapshotter/src/grpc/**'
-      - 'snapshotter/src/auto_zran.rs'
-      - 'snapshotter/src/source/**'
-      - 'snapshotter/src/recon/**'
-      - 'snapshotter/src/cache.rs'
-      - 'snapshotter/src/retention.rs'
-      - 'snapshotter/src/local_accel.rs'
-      - 'snapshotter/src/auto_accel_sidecar.rs'
+      - 'snapshotter/**'
+      - 'nydusify/**'
+      - 'registry-client/**'
       - 'misc/fanotify/**'
+      - 'misc/snapshotter-e2e.sh'
+      - 'misc/performance/containerd_config.toml'
       - 'misc/erofs-folio/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -53,14 +49,16 @@ jobs:
   fanotify-vm:
     name: fanotify-vm (${{ matrix.kernel }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # The 7.3.y leg also builds and runs the containerd end-to-end test.
+    timeout-minutes: ${{ (startsWith(matrix.kernel, '7.3.') && matrix.erofs_folio == 'unaffected') && 90 || 45 }}
     # Per leg, so the two kernels never cancel each other.
     concurrency:
       group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}-${{ matrix.kernel }}
       cancel-in-progress: true
     strategy:
       fail-fast: false
-      # Ubuntu mainline builds: 6.18.y is the supported floor, 7.3.y the LTS, 7.4-rc the newest.
+      # Ubuntu mainline builds: 6.18.y is the supported floor, 7.3.y the stable line nodes run
+      # (7.3.0–7.3.4 carry the partial-folio bug), 7.4-rc the newest.
       # 6.18.66 and 7.3.7 are the first with the fanotify range-record and concurrent-mark fixes.
       # The EROFS partial-folio fix (52dceb88082b) reached 7.3.y in 7.3.5; 7.3.1 stays as the
       # affected kernel, so the page padding is tested against the real bug. `erofs_folio` is the
@@ -198,6 +196,53 @@ jobs:
         EOF
         cat "$RUNNER_TEMP/guest.sh"
         vng --run "$VMLINUZ" --user root --cpus 4 --memory 6G --rwdir "$RUNNER_TEMP" --exec "bash $RUNNER_TEMP/guest.sh"
+    # The production path through containerd: Prepare -> in-process fanotify daemon -> container
+    # reads, and the auto-accel lifecycle (misc/fanotify/containerd-e2e.sh), on the 7.3.y LTS
+    # kernel. The guest has neither docker nor network, so docker stages the registry storage and
+    # the registry binary on the runner. containerd is the fleet's 2.3.x release; nerdctl matches
+    # misc/prepare.sh.
+    - name: Build and stage the containerd end-to-end test
+      id: e2e-build
+      if: ${{ !cancelled() && startsWith(matrix.kernel, '7.3.') && matrix.erofs_folio == 'unaffected' }}
+      env:
+        CONTAINERD_VERSION: 2.3.8
+        NERDCTL_VERSION: 1.7.6
+      run: |
+        cargo build --release -p nydus-snapshotter --bin containerd-nydus
+        cargo build --release -p nydusify
+        E="$RUNNER_TEMP/e2e"; mkdir -p "$E/bin" "$E/registry"
+        cp target/release/containerd-nydus target/release/nydus-image target/release/nydusify "$E/bin/"
+        curl -fsSL --retry 5 --retry-all-errors \
+          "https://github.com/containerd/containerd/releases/download/v$CONTAINERD_VERSION/containerd-static-$CONTAINERD_VERSION-linux-amd64.tar.gz" \
+          | tar -xz -C "$E" bin/containerd bin/containerd-shim-runc-v2 bin/ctr
+        curl -fsSL --retry 5 --retry-all-errors \
+          "https://github.com/containerd/nerdctl/releases/download/v$NERDCTL_VERSION/nerdctl-$NERDCTL_VERSION-linux-amd64.tar.gz" \
+          | tar -xz -C "$E/bin" nerdctl
+        command -v runc
+        # Docker Hub times out on runners often enough to retry.
+        pull() { for i in 1 2 3 4 5; do docker pull -q "$1" && return; sleep $((i * 5)); done; return 1; }
+        pull registry:2
+        docker run -d --name e2e-registry -p 5077:5000 -v "$E/registry:/var/lib/registry" registry:2
+        docker cp e2e-registry:/bin/registry "$E/bin/registry"
+        timeout 60 sh -c 'until curl -sf http://localhost:5077/v2/; do sleep 1; done'
+        for img in alpine:3.20 busybox:1.36; do
+          pull "$img"; docker tag "$img" "localhost:5077/$img"; docker push -q "localhost:5077/$img"
+        done
+        docker rm -f e2e-registry
+        # The guest writes through virtiofsd, which runs as the runner user.
+        sudo chown -R "$(id -u):$(id -g)" "$E/registry"
+    - name: Run the containerd end-to-end test in the VM
+      if: ${{ !cancelled() && steps.fetch.outcome == 'success' && steps.e2e-build.outcome == 'success' }}
+      run: |
+        E="$RUNNER_TEMP/e2e"
+        cat > "$E/guest.sh" <<EOF
+        modprobe erofs
+        cd '$GITHUB_WORKSPACE'
+        BIN_DIR='$E/bin' REGISTRY_DIR='$E/registry' IMG='$E/containerd.img' bash misc/fanotify/containerd-e2e.sh
+        EOF
+        vng --run "$VMLINUZ" --user root --cpus 4 --memory 6G --rwdir "$RUNNER_TEMP" --exec "bash $E/guest.sh" \
+          | tee "$E/vm.log"
+        grep -qx '==== CONTAINERD E2E: PASS ====' "$E/vm.log"
     # The sanitizer jobs have no >= 6.14 kernel, so the nydus-service tests that need one (the
     # NYDUS_FANOTIFY_TEST_DIR fixtures, the root-only EROFS mounts) print SKIP or return early
     # there; here they run as root under ASan, the way `make asan-ut-nextest` builds them. A glibc
@@ -254,8 +299,12 @@ jobs:
   # included). Hosted runners have no 16K/64K-page kernel and no KVM, so
   # misc/erofs-folio/qemu-test.sh boots Ubuntu's arm64 64K-page builds under QEMU TCG with a
   # busybox initrd and runs the probes and misc/fanotify scripts in it with static binaries.
+  # Ubuntu ships no 16K-page arm64 kernel, so the 16K legs boot a Raspberry Pi 5 kernel build
+  # (rpi-7.4.y + bcm2712_defconfig + a fragment adding fanotify pre-content events, EROFS page
+  # cache sharing, THP, PREEMPT_LAZY and PSI) from a release of this repository, on the Pi 5's
+  # Cortex-A76 (QEMU's cortex-a53/a57/a72 lack the 16K granule).
   erofs-folio-arm64:
-    name: erofs-folio (arm64 64K pages, ${{ matrix.kernel }}, ${{ matrix.block_size }}-byte blocks)
+    name: erofs-folio (arm64 ${{ matrix.page_size || 64 }}K pages, ${{ matrix.kernel }}, ${{ matrix.block_size }}-byte blocks)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     concurrency:
@@ -307,8 +356,33 @@ jobs:
           sha256: |
             f15fe6a55032e00f61f7537c2dadfcdace36b3c7a070acd63f0a562819808058  linux-image-unsigned-7.4.0-070400rc7-generic-64k_7.4.0-070400rc7.202612132234_arm64.deb
             d6cd34014da2b859e793ff70f7c48e96e59344b6da96af51d55e49b2e23e68c0  linux-modules-7.4.0-070400rc7-generic-64k_7.4.0-070400rc7.202612132234_arm64.deb
+        # `rpi_release`: the release of this repository holding the Pi 5 kernel's Image.gz (the
+        # firmware's kernel_2712.img), its config and modules.tar (erofs.ko, signed by the build).
+        - kernel: rpi-7.4.0-rc7
+          page_size: 16
+          qemu_cpu: cortex-a76
+          cpu_part: "0xd0b"
+          erofs_folio: unaffected
+          block_size: 4096
+          tests: &rpi_tests dead-chunk-test runtime-test zran-multilayer-test reuse-test borrow-test precontent-cases many-devices-test export-block-test
+          rpi_release: &rpi_release ci-kernel-rpi-7.4.0-rc7-v8-16k
+          sha256: &rpi_sha256 |
+            21be3cff513b7c9140192845e5a71bdfdfcb30ac79d70ac26334807aca4635bd  Image.gz
+            a9e91065a9b5512fc88860646b85230b0c01a21f4826b42e7371e75caa17e69a  modules.tar
+            4fd4e7a31cd13177c434402e39d451a17a5f562bec5be879cc7a52475c275683  config
+        - kernel: rpi-7.4.0-rc7
+          page_size: 16
+          qemu_cpu: cortex-a76
+          cpu_part: "0xd0b"
+          erofs_folio: unaffected
+          block_size: 16384
+          tests: *rpi_tests
+          rpi_release: *rpi_release
+          sha256: *rpi_sha256
     env:
       KERNEL_URL: https://kernel.ubuntu.com/mainline/v${{ matrix.kernel }}/arm64
+      RPI_RELEASE: ${{ matrix.rpi_release }}
+      PAGE_SIZE_K: ${{ matrix.page_size || 64 }}
       KERNEL_IMAGE_DEB: ${{ matrix.image_deb }}
       KERNEL_MODULES_DEB: ${{ matrix.modules_deb }}
       KERNEL_SHA256: ${{ matrix.sha256 }}
@@ -349,22 +423,31 @@ jobs:
     - name: Fetch kernel
       run: |
         K="$RUNNER_TEMP/kernel"; mkdir -p "$K"; cd "$K"
+        if [ -n "$RPI_RELEASE" ]; then
+          for f in Image.gz modules.tar config; do
+            curl -fsSLO --retry 5 --retry-all-errors "https://github.com/PKizzle/nydus/releases/download/$RPI_RELEASE/$f"
+          done
+          echo "$KERNEL_SHA256" | sha256sum -c
+          grep -E "^CONFIG_ARM64_${PAGE_SIZE_K}K_PAGES=y" config
+          echo "VMLINUZ=$K/Image.gz" >> "$GITHUB_ENV"
+          exit 0
+        fi
         curl -fsSLO --retry 5 --retry-all-errors "$KERNEL_URL/$KERNEL_IMAGE_DEB"
         curl -fsSLO --retry 5 --retry-all-errors "$KERNEL_URL/$KERNEL_MODULES_DEB"
         echo "$KERNEL_SHA256" | sha256sum -c
         dpkg-deb -x "$KERNEL_IMAGE_DEB" root
         dpkg-deb --fsys-tarfile "$KERNEL_MODULES_DEB" > modules.tar
         # The config ships in the modules package.
-        tar xOf modules.tar --wildcards '*/boot/config-*' | grep -E '^CONFIG_ARM64_64K_PAGES=y'
+        tar xOf modules.tar --wildcards '*/boot/config-*' | grep -E "^CONFIG_ARM64_${PAGE_SIZE_K}K_PAGES=y"
         echo "VMLINUZ=$(ls "$K"/root/boot/vmlinuz-*)" >> "$GITHUB_ENV"
     - name: EROFS partial-folio self-test and fanotify suites under QEMU
       run: |
         # 4K blocks, the nydus default.
-        bash misc/erofs-folio/demo-image.sh "$RUNNER_TEMP/demo.erofs" 4096 65536
+        bash misc/erofs-folio/demo-image.sh "$RUNNER_TEMP/demo.erofs" 4096 $((PAGE_SIZE_K * 1024))
         R=target/aarch64-unknown-linux-musl/release
         KERNEL="$VMLINUZ" PROBE=$R/examples/erofs_folio_probe \
         MODULES_TAR="$RUNNER_TEMP/kernel/modules.tar" DEMO_IMAGE="$RUNNER_TEMP/demo.erofs" EXPECT="$EROFS_FOLIO" \
-        EXPECT_PAGE_SIZE=64 QEMU_TIMEOUT=2400 \
+        EXPECT_PAGE_SIZE="$PAGE_SIZE_K" QEMU_CPU="${{ matrix.qemu_cpu }}" EXPECT_CPU_PART="${{ matrix.cpu_part }}" QEMU_TIMEOUT=2400 \
         FANOTIFY_TESTS="${{ matrix.tests }}" BLOCK_SIZE=${{ matrix.block_size }} \
         NYDUSD=$R/nydusd NYDUS_IMAGE=$R/nydus-image BASH_STATIC=/bin/bash-static MMAP_CAT="$RUNNER_TEMP/mmap-cat" \
         HOST_TOOLS="strace mkfs.ext4 dd timeout" \
