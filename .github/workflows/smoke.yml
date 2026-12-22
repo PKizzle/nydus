@@ -12,9 +12,11 @@ on:
   push:
     branches: [master, production, "stable/**"]
     paths-ignore: [ '**.md', '**.png', '**.jpg', '**.svg', '**/docs/**' ]
+  # No path filter on pull requests: production requires checks from this workflow
+  # (nydus-build (amd64), nydus-unit-test, cargo-deny), and a workflow its filter
+  # skips reports nothing, which leaves a docs-only pull request blocked for good.
   pull_request:
     branches: ["**", "stable/**"]
-    paths-ignore: [ '**.md', '**.png', '**.jpg', '**.svg', '**/docs/**' ]
   schedule:
     # Run daily sanity check at 03:00 clock UTC
     - cron: "0 03 * * *"

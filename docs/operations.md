@@ -1,4 +1,4 @@
-# Operations: memory stats and CPU profiling for the Rust snapshotter
+# Operations: memory stats, profiling and releases for the Rust snapshotter
 
 The Go snapshotter (`containerd/nydus-snapshotter`) exposes `net/http/pprof` for live
 heap/goroutine/CPU profiling. The Rust snapshotter (`snapshotter/`) does **not** port that
@@ -344,6 +344,65 @@ How the defaults are derived:
   was rebooting; the other ten lasted at most 68 s. Five minutes covers that burst
   with over 50% headroom for a slower reboot. The wait runs on the one conversion worker, so jobs
   queued behind a waiting job wait as well; once a burst ends, their own lookups succeed at once.
+
+## Rolling out and rolling back a release
+
+The chart deploys the release image (`image.tag`, which defaults to the chart's `appVersion`), so
+a rollout is a `helm upgrade` and a rollback is a `helm rollback`. Both run the same path on each
+node: in `hostSystemd` mode the pod installs the image's binaries and restarts the unit only where
+a file changed, which is the fd-store takeover, so running containers keep their mounts. In `pod`
+mode the snapshotter restarts with its pod, and FUSE mounts of running containers fail with
+`ENOTCONN` until those containers restart: drain the nydus workloads from a node first.
+
+**Before a rollout or a rollback**, read the release notes of every release in between for state
+the other version reads differently. A change of the auto-accel sidecar manifest version
+(`AUTO_ACCEL_MANIFEST_VERSION` in `snapshotter/src/auto_zran.rs`) makes every sidecar of the
+other version stale, in both directions: it is never served, and each accelerated image is
+converted again on every node, which costs CPU, disk and time while images run on overlay.
+
+**Canary first.** Upgrade one node of each page size the cluster runs (4K, and 16K or 64K if
+present) before the rest: some faults show only on large-page kernels. A DaemonSet rollout
+cannot be paused, so upgrade with `--set daemonset.updateStrategy.type=OnDelete` and delete the
+pods of the canary nodes by hand (`kubectl delete pod -n <namespace> --field-selector
+spec.nodeName=<node> -l app.kubernetes.io/instance=<release>`); the other nodes keep the old
+pod until their pods are deleted too. Do not narrow `daemonset.nodeSelector` for a canary: it
+deletes the pods of the nodes left out, which in `pod` mode stops their snapshotter.
+
+**Check that data is served, not only that containers start.** An accelerated mount can start
+cleanly and fail every file read with `EIO`. On each canary node, read every file of every
+running container's root file system from the host:
+
+```bash
+for pid in $(pgrep -f containerd-shim); do
+  for c in $(pgrep -P "$pid"); do
+    find "/proc/$c/root/" -xdev -type f -exec cat {} + > /dev/null 2> "/tmp/read-$c.err" ||
+      echo "read errors in pid $c: /tmp/read-$c.err"
+  done
+done
+```
+
+Run it right after the rollout and again at the end of the soak: errors that need page-cache
+eviction to show can take hours. It reads every byte, so it fully materialises lazily served
+images (network, disk and time for each); its stderr is left in `/tmp/read-<pid>.err`, so
+remove those files afterwards.
+
+**Soak for at least 24 hours**, then roll out to the rest: either delete the remaining nodes'
+pods the same way, one node at a time, or switch back with `helm upgrade ... --reuse-values
+--set daemonset.updateStrategy.type=RollingUpdate`, which rolls them. `--reuse-values` keeps
+`OnDelete` until it is set back, so later upgrades would otherwise reach no node. Roll back if any of these appears on
+a canary:
+
+- `nydus_snapshotter_dead_mounts` or `snapshotter_auto_accel_live_blobs_missing` above 0;
+- `panic` or `event queue overflow` in the journal (`journalctl -u nydus-snapshotter`);
+- a restart of the unit (`systemctl show -p NRestarts nydus-snapshotter`);
+- a file read error from the check above.
+
+**Rolling back.** `helm history <release>` lists the revisions; `helm rollback <release>
+<revision>` returns to one. To pin a version instead, `helm upgrade <release> <chart> --version
+<previous chart version>` (or `--set image.tag=v<previous>`). Then confirm on each node that the
+previous binary runs: in `hostSystemd` mode `/usr/local/bin/containerd-nydus --version`, and
+`containerd-nydus healthcheck --ready --socket <sysctl socket>` for readiness. Run the file read check again: a rollback
+across a format change (above) is itself a rollout.
 
 ## CPU profiling: `perf` and `samply`
 
