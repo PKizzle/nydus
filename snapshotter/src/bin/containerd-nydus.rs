@@ -204,7 +204,12 @@ async fn run(nofile: std::io::Result<(u64, u64)>) -> Result<()> {
     // Load configuration.
     let config = if let Some(path) = &args.config {
         let content = std::fs::read_to_string(path)?;
-        toml::from_str::<SnapshotterConfig>(&content)?
+        let (config, unknown) = SnapshotterConfig::from_toml(&content)?;
+        // A misspelled key would otherwise take its default without a trace.
+        for key in unknown {
+            warn!(config = %path, key, "unknown config key ignored");
+        }
+        config
     } else {
         // Use defaults.
         SnapshotterConfig::default()
