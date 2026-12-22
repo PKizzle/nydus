@@ -3,9 +3,6 @@
 : ${INSTALL_TARGET_TYPE:="release"}
 
 SNAPSHOTTER_CONFIG="misc/performance/snapshotter_config.toml"
-if [ "$1" == "takeover_test" ]; then
-    sed -i 's/recover_policy = "restart"/recover_policy = "failover"/' "$SNAPSHOTTER_CONFIG"
-fi
 
 # Pin nerdctl to the 1.7.x line. nerdctl v2 pulls via containerd's Transfer service, which does not
 # propagate the remote-snapshot image-ref annotation a proxy snapshotter needs (containerd issues

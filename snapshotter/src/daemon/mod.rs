@@ -1806,6 +1806,41 @@ impl DaemonSupervisor {
         )
     }
 
+    /// Start time `rebuild_from_records` asks systemd for before rebuilding the record of
+    /// `bootstrap`: the sum of the bounded waits of one start, which are the node-view build, a
+    /// fanotify start reopening its cache files (`reopen_timeout_secs`) and the wait for the
+    /// daemon to run (`startup_timeout`). Hashing, staging and mount syscalls have no timeout of
+    /// their own; they block only on the local disk.
+    ///
+    /// The build is bounded by CPU time, so its wall time is the CPU limit for the bootstrap's
+    /// size while it has a core to itself, plus at most one [`view_stall`] without CPU before it
+    /// is killed. It has one: records are rebuilt one at a time, and a background rebuild runs
+    /// at the converter's lower priority.
+    fn rebuild_budget(&self, bootstrap: &Path) -> Duration {
+        let size = fs::metadata(bootstrap).map_or(0, |m| m.len());
+        Duration::from_secs(self.config.snapshotter.cache.node_view_cpu_limit(size))
+            + view_stall()
+            + self.takeover_budget()
+    }
+
+    /// Start time `restore_from_store` asks systemd for before taking over one preserved fd: the
+    /// bounded waits of a takeover, which are a fanotify takeover reopening its cache files
+    /// (`reopen_timeout_secs`) and the wait for the adopted daemon to run (`startup_timeout`).
+    fn takeover_budget(&self) -> Duration {
+        self.reopen_budget() + self.startup_timeout
+    }
+
+    /// The cache-file reopen wait of a fanotify start; zero where fanotify does not exist.
+    fn reopen_budget(&self) -> Duration {
+        if !cfg!(target_os = "linux") {
+            return Duration::ZERO;
+        }
+        // `validate` refuses an invalid value; an unvalidated one falls back to the default.
+        config_builder::file_cache_options(&self.config)
+            .reopen_timeout()
+            .unwrap_or(Duration::from_secs(nydus_api::DEFAULT_REOPEN_TIMEOUT_SECS))
+    }
+
     /// How this node runs `nydus-image node-view`: the auto-zran converter's binary and
     /// confinement, at normal priority since the image's first mount waits for it, and at the
     /// converter's priority when nothing waits. `build_view` sets the writable dir.
@@ -2929,7 +2964,7 @@ impl DaemonSupervisor {
         let slugs: Vec<String> = stored.keys().cloned().collect();
         for slug in &slugs {
             // Every takeover runs before READY, like the rebuilds after it.
-            crate::fdstore::extend_start_timeout(takeover_budget(self.startup_timeout));
+            crate::fdstore::extend_start_timeout(self.takeover_budget());
             let Some(record) = by_slug.get(slug.as_str()) else {
                 if reclaim.contains(slug) {
                     warn!(
@@ -2974,7 +3009,7 @@ impl DaemonSupervisor {
                             // instead of closing it.
                             warn!(slug, image_ref = %record.image_ref, error = format!("{e:#}"), "fanotify takeover failed; denying its reads until the record rebuild");
                             if let Some(group) = stored.remove(slug).and_then(|mut fds| fds.pop()) {
-                                self.deny_group(slug, group);
+                                self.deny_group(slug, &record.mountpoint, group);
                             }
                         }
                     }
@@ -3010,11 +3045,11 @@ impl DaemonSupervisor {
 
     /// Deny every event of `group`, the parked group of `slug` whose takeover failed, until
     /// [`Self::release_denying_group`] closes it.
-    fn deny_group(&self, slug: &str, group: std::os::fd::OwnedFd) {
+    fn deny_group(&self, slug: &str, mountpoint: &Path, group: std::os::fd::OwnedFd) {
         #[cfg(target_os = "linux")]
         {
             let cache_files = file_identities(&self.daemons_root().join(slug).join("stage"));
-            match nydus_service::fanotify::DenyingGroup::spawn(group) {
+            match nydus_service::fanotify::DenyingGroup::spawn(group, mountpoint) {
                 Ok(denying) => {
                     let denied = DeniedGroup {
                         _denying: denying,
@@ -3033,7 +3068,7 @@ impl DaemonSupervisor {
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = (slug, group);
+        let _ = (slug, mountpoint, group);
     }
 
     /// Close the group of `slug` that `restore_from_store` kept denying, now that a daemon of
@@ -3113,11 +3148,7 @@ impl DaemonSupervisor {
             }
             // Every record runs before READY; without this, enough of them
             // outlast systemd's start timeout and the unit restarts forever.
-            crate::fdstore::extend_start_timeout(rebuild_budget(
-                &record.bootstrap,
-                &self.config.snapshotter.cache,
-                self.startup_timeout,
-            ));
+            crate::fdstore::extend_start_timeout(self.rebuild_budget(&record.bootstrap));
             // Auto-accel sidecars are served from the node-local content
             // store, not a registry: their bootstrap lives in
             // `auto-accel/<id>/stage/` with the localfs backend dir beside it.
@@ -4133,46 +4164,11 @@ struct NodeViewer {
     cache: crate::config::CacheConfig,
 }
 
-/// Start time `rebuild_from_records` asks systemd for before rebuilding the record of
-/// `bootstrap`: the sum of the bounded waits of one start, which are the node-view build, a
-/// fanotify start reopening its cache files (`OPEN_WITHOUT_EVENTS_TIMEOUT`) and the wait for the
-/// daemon to run (`startup_timeout`). Hashing, staging and mount syscalls have no timeout of
-/// their own; they block only on the local disk.
-///
-/// The build is bounded by CPU time, so its wall time is the CPU limit for the bootstrap's size
-/// while it has a core to itself, plus at most one [`view_stall`] without CPU before it is
-/// killed. It has one: records are rebuilt one at a time, and a background rebuild runs at the
-/// converter's lower priority.
-fn rebuild_budget(
-    bootstrap: &Path,
-    cache: &crate::config::CacheConfig,
-    startup_timeout: Duration,
-) -> Duration {
-    let size = fs::metadata(bootstrap).map_or(0, |m| m.len());
-    Duration::from_secs(cache.node_view_cpu_limit(size))
-        + view_stall()
-        + takeover_budget(startup_timeout)
-}
-
 /// How long a node-view build may use no CPU; see [`crate::local_accel::stall_window`].
 fn view_stall() -> Duration {
     static STALL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *STALL.get_or_init(crate::local_accel::stall_window)
 }
-
-/// Start time `restore_from_store` asks systemd for before taking over one preserved fd: the
-/// bounded waits of a takeover, which are a fanotify takeover reopening its cache files
-/// (`OPEN_WITHOUT_EVENTS_TIMEOUT`) and the wait for the adopted daemon to run
-/// (`startup_timeout`).
-fn takeover_budget(startup_timeout: Duration) -> Duration {
-    REOPEN_BUDGET + startup_timeout
-}
-
-/// The cache-file reopen wait of a fanotify start; zero where fanotify does not exist.
-#[cfg(target_os = "linux")]
-const REOPEN_BUDGET: Duration = Duration::from_secs(nydus_api::DEFAULT_REOPEN_TIMEOUT_SECS);
-#[cfg(not(target_os = "linux"))]
-const REOPEN_BUDGET: Duration = Duration::ZERO;
 
 /// A node view checked in this process, in a file of the stage dir only this process wrote.
 /// Dropping it removes it.
@@ -6207,44 +6203,43 @@ mod tests {
     pub(super) static TAKEOVER_GAP_HOOK: StdMutex<Option<Box<dyn FnOnce() + Send>>> =
         StdMutex::new(None);
 
-    fn supervisor_with_startup_timeout(secs: Option<u64>) -> DaemonSupervisor {
+    fn supervisor_with_timeouts(startup: Option<u64>, reopen: Option<u64>) -> DaemonSupervisor {
         let mut config = SnapshotterConfig::default();
-        config.snapshotter.daemon.startup_timeout_secs = secs;
+        config.snapshotter.daemon.startup_timeout_secs = startup;
+        config.snapshotter.cache.reopen_timeout_secs = reopen;
+        // The deprecated aliases of the CPU-limit keys, which they feed.
+        config.snapshotter.cache.node_view_timeout_secs = Some(45);
+        config.snapshotter.cache.node_view_timeout_secs_per_mib = Some(2);
         DaemonSupervisor::new(config)
     }
 
-    /// The daemon wait follows the configuration, and so does every budget derived from it.
+    /// The start budgets follow the configured daemon wait, reopen wait and node-view timeout.
     #[test]
-    fn startup_budgets_follow_the_configured_startup_timeout() {
-        let reopen = super::REOPEN_BUDGET;
+    fn startup_budgets_follow_the_configured_timeouts() {
         let dir = tempfile::tempdir().unwrap();
         let bootstrap = dir.path().join("bootstrap");
         let size = 200 << 20;
         fs::File::create(&bootstrap).unwrap().set_len(size).unwrap();
-        for secs in [None, Some(7), Some(600)] {
-            let supervisor = supervisor_with_startup_timeout(secs);
+        for (startup, reopen) in [(None, None), (Some(7), Some(60)), (Some(600), Some(1))] {
+            let supervisor = supervisor_with_timeouts(startup, reopen);
             let configured = Duration::from_secs(
-                secs.unwrap_or(crate::config::DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS),
+                startup.unwrap_or(crate::config::DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS),
             );
+            let reopen = if cfg!(target_os = "linux") {
+                Duration::from_secs(reopen.unwrap_or(nydus_api::DEFAULT_REOPEN_TIMEOUT_SECS))
+            } else {
+                Duration::ZERO
+            };
             assert_eq!(supervisor.startup_timeout, configured);
+            assert_eq!(supervisor.takeover_budget(), reopen + configured);
             assert_eq!(
-                takeover_budget(supervisor.startup_timeout),
-                reopen + configured
-            );
-            let cache = &supervisor.config.snapshotter.cache;
-            let cpu = |size| Duration::from_secs(cache.node_view_cpu_limit(size));
-            assert_eq!(
-                rebuild_budget(&bootstrap, cache, supervisor.startup_timeout),
-                cpu(size) + view_stall() + reopen + configured
+                supervisor.rebuild_budget(&bootstrap),
+                Duration::from_secs(45 + 200 * 2) + view_stall() + reopen + configured
             );
             // A record whose bootstrap is gone has no view to build; its start fails fast.
             assert_eq!(
-                rebuild_budget(
-                    &dir.path().join("missing"),
-                    cache,
-                    supervisor.startup_timeout
-                ),
-                cpu(0) + view_stall() + reopen + configured
+                supervisor.rebuild_budget(&dir.path().join("missing")),
+                Duration::from_secs(45) + view_stall() + reopen + configured
             );
         }
     }

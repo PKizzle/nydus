@@ -276,8 +276,8 @@ no remount, no unanswered event (`DaemonSupervisor::heal_daemons_missing_auth`).
 with credentials is never touched, so refreshing them churns nothing. FUSE daemons have no
 equivalent: their registry credentials are part of the RAFS mount command, which the snapshotter
 does not replace under a live FUSE mount, so a FUSE daemon started without credentials keeps failing until it
-is restarted. These images get no page cache sharing domain: only bootstraps this node built
-qualify.
+is restarted. When sharing is enabled they are mounted through a node view of their bootstrap
+and share pages like any other fanotify image (see [Page cache sharing](#page-cache-sharing)).
 
 A process that dies between reading a permission event and answering it (`kill -9`, an abort,
 the OOM killer) leaves the event on the group, which systemd's fd store keeps alive, and its reader
@@ -395,10 +395,12 @@ and run only in the 4K-page virtme-ng job.
 
 ### File-backed EROFS partial-folio metadata bug
 
-Linux 7.3 (from e587a984d332) reads the metadata of a file-backed EROFS mount one page-cache folio
+Linux 7.3.0 to 7.3.4 (from e587a984d332) read the metadata of a file-backed EROFS mount one page-cache folio
 at a time and fails the read with `EIO` ("failed to read inode meta block") when that folio runs
 past the end of the image file. Fixed upstream by `52dceb88082b` ("erofs: fix metadata reads at the
-end of file-backed images", 7.4-rc1, marked for stable); 7.3.1 does not carry it. The metadata
+end of file-backed images", 7.4-rc1), backported to 7.3.5 as `b4fa91e396c6`; 6.18.y never had the
+bug. Nodes on the 7.3.y line may run 7.3.0–7.3.4, so the padding below stays until no supported
+kernel lacks the fix. The metadata
 folio is always one page, so the trigger is any image whose length is not a multiple of the host
 page size:
 
@@ -616,7 +618,8 @@ one page cache across all mounts of the domain, so a library used by many images
 The handler asks for it only when the bootstrap declares fingerprints and every byte its caches
 serve is verified (see below); otherwise, and when a kernel rejects the options (`EINVAL`, before
 7.0), it mounts without them and logs why at `info`. Shared mmaps need the fix "erofs: hold real
-inodes for shared files" (mainline `7259fb011c14`, 7.4; or a backport): without it, a page fault
+inodes for shared files" (mainline `7259fb011c14`, 7.4-rc1; in 7.3.4 as `6d5225432209`, or a
+distro backport): without it, a page fault
 on a mapping whose file was closed and whose real inode was evicted dereferences a NULL inode, a
 kernel oops. `misc/fanotify/inode-share-test.sh` checks the sharing in the kernel.
 

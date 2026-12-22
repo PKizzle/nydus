@@ -1125,6 +1125,8 @@ async fn metrics_response(controller: &SystemController) -> HttpResponse {
         push_metric(&mut body, name, value);
     }
 
+    render_zstd_cursor_metrics(&mut body);
+
     body.push_str("# HELP nydusd_counts The counts of nydus daemon.\n");
     body.push_str("# TYPE nydusd_counts gauge\n");
     push_labeled_metric(
@@ -1355,6 +1357,26 @@ fn render_node_view_seconds(body: &mut String) {
     ));
     for (result, histogram) in crate::daemon::node_view_seconds() {
         histogram.render(body, name, &[("result", result)]);
+    }
+}
+
+/// Decoding of zstd contexts too large to decode at once, process-wide.
+fn render_zstd_cursor_metrics(body: &mut String) {
+    let (restarts, skipped) = nydus_utils::compress::zstd_frames::stream_cursor_counters();
+    for (name, help, value) in [
+        (
+            "nydus_snapshotter_zstd_cursor_restarts_total",
+            "Reads behind the decoding position in a large zstd context, which decode it again from its start; moving on to the next context is not one.",
+            restarts,
+        ),
+        (
+            "nydus_snapshotter_zstd_cursor_skipped_bytes_total",
+            "Decompressed bytes of large zstd contexts decoded only to reach a read's offset.",
+            skipped,
+        ),
+    ] {
+        body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
+        push_metric(body, name, value);
     }
 }
 
@@ -1944,6 +1966,21 @@ mod tests {
             )));
         }
         assert!(body.contains("# TYPE nydus_snapshotter_fanotify_fill_bytes_total counter\n"));
+    }
+
+    #[test]
+    fn zstd_cursor_counters_are_exported() {
+        let mut body = String::new();
+        render_zstd_cursor_metrics(&mut body);
+        for name in [
+            "nydus_snapshotter_zstd_cursor_restarts_total",
+            "nydus_snapshotter_zstd_cursor_skipped_bytes_total",
+        ] {
+            assert!(
+                body.contains(&format!("# TYPE {name} counter\n{name} ")),
+                "{name}"
+            );
+        }
     }
 
     fn test_controller(root: PathBuf) -> SystemController {
