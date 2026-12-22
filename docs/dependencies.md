@@ -104,10 +104,9 @@ cuts a release that lets us switch to a version requirement.
   window to match (`third_party/cyper-core/src/stream.rs`).
 - **Upstream PR/issue status**: **NOT YET FILED.**
 - **Drop trigger**: upstream fixes the zero-fill window and cyper-core
-  publishes a release at/after the fix commit; delete
-  `third_party/cyper-core/` + the `[patch."https://github.com/compio-rs/cyper"]`
-  entry (this also removes the need to git-pin cyper-core in
-  `storage/Cargo.toml`, see below).
+  publishes a release at/after the fix commit; bump the `cyper-core`
+  requirement to it and delete `third_party/cyper-core/` + its
+  `[patch.crates-io]` entry.
 
 ### fuse-backend-rs (patches 0.14.0)
 

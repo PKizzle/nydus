@@ -54,6 +54,7 @@ pub struct FileCacheMgr {
     metadata_source: MetadataSource,
     borrow_from: Vec<String>,
     fill_wait: Duration,
+    reopen_wait: Duration,
 }
 
 impl FileCacheMgr {
@@ -75,6 +76,9 @@ impl FileCacheMgr {
             .pending_fill_timeout()
             .map_err(|e| StorageError::InvalidArgument(e.to_string()))?
             .unwrap_or(Duration::from_millis(SINGLE_INFLIGHT_WAIT_TIMEOUT));
+        let reopen_wait = blob_cfg
+            .reopen_timeout()
+            .map_err(|e| StorageError::InvalidArgument(e.to_string()))?;
         let metrics = BlobcacheMetrics::new(id, work_dir);
         let prefetch_config: Arc<AsyncPrefetchConfig> = Arc::new((&config.prefetch).into());
         let worker_mgr = AsyncWorkerMgr::new(metrics.clone(), prefetch_config.clone())
@@ -99,6 +103,7 @@ impl FileCacheMgr {
             metadata_source,
             borrow_from: blob_cfg.borrow_from.clone(),
             fill_wait,
+            reopen_wait,
         })
     }
 
@@ -453,6 +458,7 @@ impl FileCacheEntry {
                 std::path::Path::new(&mgr.work_dir),
                 &format!("{blob_id}{BLOB_DATA_FILE_SUFFIX}"),
                 &file,
+                mgr.reopen_wait,
             )
         };
 
@@ -1276,6 +1282,42 @@ mod tests {
             "waited {waited:?}"
         );
         map.clear_pending(&chunk, filler);
+    }
+
+    /// `reopen_timeout_secs` is the wait the manager hands its lenders' quiet opens; unset is
+    /// ten seconds, and an out-of-range value fails the manager.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
+    fn configured_reopen_timeout_is_honoured() {
+        use crate::test::MockBackend;
+        use nydus_api::CacheConfigV2;
+        use nydus_utils::metrics::BackendMetrics;
+
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let mgr = |secs| {
+            let config = CacheConfigV2 {
+                cache_type: "filecache".to_string(),
+                file_cache: Some(nydus_api::FileCacheConfig {
+                    work_dir: tmp_dir.path().to_str().unwrap().to_owned(),
+                    reopen_timeout_secs: secs,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let backend = Arc::new(MockBackend {
+                metrics: BackendMetrics::new("reopen-timeout-test", "mock"),
+            });
+            FileCacheMgr::new(
+                &config,
+                backend,
+                "reopen-timeout-test",
+                0,
+                MetadataSource::default(),
+            )
+        };
+        assert_eq!(mgr(None).unwrap().reopen_wait, Duration::from_secs(10));
+        assert_eq!(mgr(Some(60)).unwrap().reopen_wait, Duration::from_secs(60));
+        assert!(mgr(Some(0)).is_err());
     }
 
     #[test]

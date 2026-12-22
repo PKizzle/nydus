@@ -14,6 +14,8 @@ release:
   draft: false
   replace_existing_draft: true
   mode: keep-existing
+  prerelease: auto
+  make_latest: "{{ .Env.MAKE_LATEST }}"
   name_template: "Nydus Image Service {{ .Tag }}"
 
 before:
