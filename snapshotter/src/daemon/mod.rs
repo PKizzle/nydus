@@ -2873,13 +2873,13 @@ impl DaemonSupervisor {
                 &fs::read_to_string("/proc/self/mounts").unwrap_or_default(),
                 &daemons,
             );
-            (padded, remove_view_scratch_dirs(&daemons))
+            (padded, remove_view_leftovers(&daemons))
         })
         .await;
         if scratch > 0 {
             info!(
                 scratch,
-                "removed node view scratch dirs and files left by a stopped build"
+                "removed node view scratch dirs left by a stopped build"
             );
         }
         if padded > 0 {
@@ -4069,12 +4069,12 @@ fn pad_live_erofs_sources(mounts: &str, daemons: &Path) -> usize {
     padded
 }
 
-/// Removes the scratch dirs [`build_view`] makes in `daemons/<slug>/stage/`, and the temporary
-/// files a [`BuiltView`] lives in, and returns how many. One is left only by a process that died
-/// mid-build, since its `TempDir` or `NamedTempFile` never dropped; call it at startup, before
-/// anything builds a view. The cache GC counts stage files as pinned, so a leftover would
+/// Removes what [`build_view`] leaves in `daemons/<slug>/stage/` when the process dies mid-build,
+/// and returns how many entries: its `view.*` scratch dirs, whose `TempDir` never dropped, and its
+/// `bootstrap.view.*` copies of a view not yet persisted as `bootstrap`. Call it at startup,
+/// before anything builds a view. The cache GC counts stage files as pinned, so a leftover would
 /// otherwise stay forever.
-fn remove_view_scratch_dirs(daemons: &Path) -> usize {
+fn remove_view_leftovers(daemons: &Path) -> usize {
     let mut removed = 0;
     let Ok(slugs) = fs::read_dir(daemons) else {
         return 0;
@@ -4089,17 +4089,17 @@ fn remove_view_scratch_dirs(daemons: &Path) -> usize {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
-            let removed_one = if name.starts_with("view.") && kind.is_dir() {
+            let removal = if kind.is_dir() && name.starts_with("view.") {
                 fs::remove_dir_all(entry.path())
-            } else if name.starts_with("bootstrap.view.") && kind.is_file() {
+            } else if kind.is_file() && name.starts_with("bootstrap.view.") {
                 fs::remove_file(entry.path())
             } else {
                 continue;
             };
-            match removed_one {
+            match removal {
                 Ok(()) => removed += 1,
                 Err(e) => {
-                    warn!(dir = %entry.path().display(), error = %e, "failed to remove a node view scratch dir or file")
+                    warn!(path = %entry.path().display(), error = %e, "failed to remove a node view leftover")
                 }
             }
         }
@@ -6320,10 +6320,10 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), staged);
     }
 
-    /// Only `view.*` dirs directly in a stage dir go: the staged view, its records, the caches
-    /// and anything outside a stage dir stay.
+    /// Only `view.*` dirs and `bootstrap.view.*` files directly in a stage dir go: the staged
+    /// view, its records, the caches and anything outside a stage dir stay.
     #[test]
-    fn remove_view_scratch_dirs_removes_only_scratch_dirs_and_files() {
+    fn remove_view_leftovers_removes_only_build_leftovers() {
         let dir = tempfile::tempdir().unwrap();
         let daemons = dir.path().join("daemons");
         let stage = daemons.join("a").join("stage");
@@ -6331,8 +6331,9 @@ mod tests {
         fs::create_dir_all(&scratch).unwrap();
         fs::write(scratch.join("bootstrap"), "partial view").unwrap();
         fs::write(scratch.join("node-view.stderr"), "").unwrap();
-        let temp_view = stage.join("bootstrap.view.Xy34Zw");
-        fs::write(&temp_view, "partial copy").unwrap();
+        let unpersisted = stage.join("bootstrap.view.Xy34Zw");
+        fs::write(&unpersisted, "checked view").unwrap();
+        fs::create_dir(stage.join("bootstrap.view.dir")).unwrap();
         let keep = [
             stage.join("bootstrap"),
             stage.join(VIEW_SOURCE_RECORD),
@@ -6340,17 +6341,18 @@ mod tests {
             rebuilt_view_path(&stage, &"0".repeat(64)),
             stage.join("view.file"),
             stage.join("0123.blob.data"),
+            stage.join("bootstrap.view.dir"),
         ];
-        for f in &keep {
+        for f in keep.iter().filter(|f| !f.exists()) {
             fs::write(f, "x").unwrap();
         }
         let elsewhere = daemons.join("b").join("mnt").join("view.x");
         fs::create_dir_all(&elsewhere).unwrap();
         fs::create_dir_all(daemons.join("c")).unwrap();
 
-        assert_eq!(remove_view_scratch_dirs(&daemons), 2);
+        assert_eq!(remove_view_leftovers(&daemons), 2);
         assert!(!scratch.exists());
-        assert!(!temp_view.exists());
+        assert!(!unpersisted.exists());
         assert!(keep.iter().all(|f| f.exists()));
         assert!(elsewhere.exists());
         // So the cache GC finds nothing of it to count as pinned.
@@ -6359,7 +6361,7 @@ mod tests {
             left.push(e.unwrap().file_name());
         }
         assert_eq!(left.len(), keep.len());
-        assert_eq!(remove_view_scratch_dirs(&dir.path().join("missing")), 0);
+        assert_eq!(remove_view_leftovers(&dir.path().join("missing")), 0);
     }
 
     #[test]
