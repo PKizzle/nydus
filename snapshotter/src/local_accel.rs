@@ -450,23 +450,62 @@ pub enum NodeViewError {
     /// The image has no view (exit status 2): a verdict on the image.
     #[error("the image has no node view: {0}")]
     Refused(String),
-    /// The node could not build one: spawn, sandbox, I/O failure or timeout. Says nothing
-    /// about the image.
+    /// The build used up its CPU time limit (`RLIMIT_CPU`), in seconds. CPU time does not grow
+    /// with load, so a build of the same bootstrap under the same limit stops there again.
+    #[error(
+        "nydus-image node-view used up its CPU time limit of {0} s; raise [snapshotter.cache] \
+         node_view_cpu_secs or node_view_cpu_secs_per_mib"
+    )]
+    CpuLimit(u64),
+    /// The node could not build one: spawn, sandbox, I/O failure, or a child that stopped using
+    /// CPU (see [`stall_window`]). Says nothing about the image.
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
+}
+
+/// How long a node-view child may go without using any CPU before it is killed: the kernel's
+/// own hung-task threshold (`kernel.hung_task_timeout_secs`), so a child is given up exactly
+/// when the kernel would report a task blocked that long as hung. Where the detector is off
+/// (`0`) or not built, the kernel's default of 120 s. The child reads and writes local files
+/// only, so it stops using CPU only when its disk stalls or it deadlocks; a child that merely
+/// waits for a CPU still gets some within this window, however loaded the node.
+pub fn stall_window() -> std::time::Duration {
+    let secs = std::fs::read_to_string("/proc/sys/kernel/hung_task_timeout_secs")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(120);
+    std::time::Duration::from_secs(secs)
+}
+
+/// CPU time `pid` has used so far, in clock ticks (`utime + stime` of `/proc/<pid>/stat`).
+fn cpu_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the parenthesized command name, which may itself hold spaces: state is the
+    // first, utime the 12th and stime the 13th.
+    let mut fields = stat.rsplit_once(") ")?.1.split(' ').skip(11);
+    let utime: u64 = fields.next()?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some(utime + stime)
 }
 
 /// Write the node view of the RAFS v6 bootstrap `source` to `target`, which must lie under
 /// `config.work_dir`, the only place the subprocess may write: `nydus-image node-view`, a
 /// metadata-only rebuild at 4 KiB blocks with page cache sharing fingerprints (see
 /// `nydus_builder::build_node_view`). The source is untrusted, so the subprocess runs confined
-/// like a conversion, and is killed after `timeout`. Its output is untrusted too: the caller
-/// checks it (`nydus_rafs::metadata::kernel_layout::check_node_view`).
+/// like a conversion. Its output is untrusted too: the caller checks it
+/// (`nydus_rafs::metadata::kernel_layout::check_node_view`).
+///
+/// The build is single-threaded and CPU-bound, so it is bounded by CPU time, not by the clock:
+/// wall time also counts the time it waits for a CPU, which other builds of a restart take. It
+/// gets `RLIMIT_CPU` of `cpu_secs` (`SIGXCPU`, then `SIGKILL` a second later), and is killed
+/// once it has used no CPU for `stall`.
 pub fn node_view(
     config: &LocalAccelConfig,
     source: &Path,
     target: &Path,
-    timeout: std::time::Duration,
+    cpu_secs: u64,
+    stall: std::time::Duration,
 ) -> std::result::Result<(), NodeViewError> {
     let args: Vec<OsString> = vec![
         "node-view".into(),
@@ -490,6 +529,12 @@ pub fn node_view(
         .with_context(|| format!("failed to create {}", stderr_path.display()))?;
     // Its own process group, so that whatever it leaves running is killed with it.
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    // The soft limit sends SIGXCPU, whose default action ends the process; the hard one a second
+    // later kills a child that handles it.
+    let cpu = libc::rlimit {
+        rlim_cur: cpu_secs as libc::rlim_t,
+        rlim_max: cpu_secs.saturating_add(1) as libc::rlim_t,
+    };
     // And it dies with this process: a unit with `KillMode=process` stops only the snapshotter,
     // so a child it left would finish a build nobody takes and leave its scratch dir behind. The
     // signal fires when the spawning thread exits, and that thread waits for the child below.
@@ -497,7 +542,8 @@ pub fn node_view(
     {
         // SAFETY: getpid takes nothing and returns an integer.
         let parent = unsafe { libc::getpid() };
-        // SAFETY: prctl and getppid are syscalls on integers; nothing here allocates.
+        // SAFETY: prctl, getppid and setrlimit are syscalls on integers and a stack struct;
+        // nothing here allocates.
         unsafe {
             std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
@@ -511,6 +557,15 @@ pub fn node_view(
             });
         }
     }
+    // SAFETY: setrlimit is a syscall on a stack struct; nothing here allocates.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+            if libc::setrlimit(libc::RLIMIT_CPU, &cpu) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -522,25 +577,43 @@ pub fn node_view(
         // own, so nothing else is signalled. ESRCH (all gone) is fine.
         unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
     };
-    // A timeout past the clock's range never runs out.
-    let deadline = std::time::Instant::now().checked_add(timeout);
+    // When the child last used CPU, and how much it had used then.
+    let mut progress = (cpu_ticks(child.id()), std::time::Instant::now());
     let status = loop {
         if let Some(status) = child.try_wait().context("failed to wait for nydus-image")? {
             // Nothing it started may outlive it and write its output after the caller's check.
             kill_group(child.id());
             break status;
         }
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        // An unreadable count is no progress: the child is then bounded by `stall` of wall time.
+        let ticks = cpu_ticks(child.id());
+        if ticks.is_some() && ticks != progress.0 {
+            progress = (ticks, std::time::Instant::now());
+        } else if progress.1.elapsed() >= stall {
             kill_group(child.id());
             let _ = child.wait();
-            return Err(
-                anyhow::anyhow!("nydus-image node-view timed out after {timeout:?}").into(),
-            );
+            return Err(anyhow::anyhow!(
+                "nydus-image node-view used no CPU for {stall:?}; killed it"
+            )
+            .into());
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     if status.success() {
         return Ok(());
+    }
+    use std::os::unix::process::ExitStatusExt;
+    // A SIGKILL is the hard limit only after the child had used up the soft one; otherwise it
+    // came from elsewhere, such as the OOM killer.
+    // SAFETY: sysconf takes and returns integers.
+    let ticks_per_sec = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap_or(100);
+    let spent = progress
+        .0
+        .is_some_and(|t| t >= cpu_secs.saturating_mul(ticks_per_sec));
+    match status.signal() {
+        Some(libc::SIGXCPU) => return Err(NodeViewError::CpuLimit(cpu_secs)),
+        Some(libc::SIGKILL) if spent => return Err(NodeViewError::CpuLimit(cpu_secs)),
+        _ => {}
     }
     let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
     let tail = stderr.lines().rev().take(5).collect::<Vec<_>>();
@@ -976,6 +1049,75 @@ mod tests {
         assert!(stderr.contains("Permission denied"), "stderr: {stderr}");
     }
 
+    /// A fake `nydus-image` running `body`, and a config that runs it unconfined.
+    #[cfg(target_os = "linux")]
+    fn fake_node_view_tool(dir: &Path, body: &str) -> LocalAccelConfig {
+        let tool = dir.join("nydus-image");
+        std::fs::write(&tool, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        LocalAccelConfig {
+            nydus_image: tool,
+            work_dir: dir.to_path_buf(),
+            sched: SchedClass::Normal,
+            nice: 0,
+            sandbox: false,
+        }
+    }
+
+    /// A build that keeps using CPU is stopped by its CPU time limit, however long the stall
+    /// window, and says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn node_view_is_stopped_by_its_cpu_limit() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let config = fake_node_view_tool(dir.path(), "while :; do :; done");
+        let started = Instant::now();
+        let err = node_view(
+            &config,
+            &dir.path().join("source"),
+            &dir.path().join("bootstrap"),
+            1,
+            Duration::from_secs(600),
+        )
+        .unwrap_err();
+        assert!(matches!(err, NodeViewError::CpuLimit(1)), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A build that uses no CPU is stopped by the stall window alone, never reported as having
+    /// used up its CPU limit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn node_view_without_cpu_use_is_stopped_by_the_stall_window() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let config = fake_node_view_tool(dir.path(), "exec sleep 600");
+        let started = Instant::now();
+        let err = node_view(
+            &config,
+            &dir.path().join("source"),
+            &dir.path().join("bootstrap"),
+            1,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        match err {
+            NodeViewError::Failed(e) => assert!(format!("{e:#}").contains("used no CPU"), "{e:#}"),
+            other => panic!("{other:?}"),
+        }
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(2) && took < Duration::from_secs(60),
+            "{took:?}"
+        );
+    }
+
     /// A node-view child dies with the process that runs it: this test runs itself again as that
     /// process, kills it, and the fake tool it started must be gone too.
     #[cfg(target_os = "linux")]
@@ -997,6 +1139,7 @@ mod tests {
                 &config,
                 &dir.join("source"),
                 &dir.join("bootstrap"),
+                600,
                 Duration::from_secs(600),
             );
             return;

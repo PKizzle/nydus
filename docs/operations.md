@@ -242,7 +242,8 @@ The sysctl `/metrics` endpoint reports:
 |---|---|---|
 | `nydus_snapshotter_fanotify_starts_total{stage="warm\|cold"}` | counter | fanotify starts after a release (or of a new image) that found a staged mount source, and those that did not |
 | `nydus_snapshotter_node_views_total{result="reused\|built"}` | counter | node views mounted again as staged, and built |
-| `nydus_snapshotter_node_view_seconds{result="built\|refused\|failed"}` | histogram | node view builds: `refused` when the image has no view or the view fails its checks, `failed` when the node could not build one (a timeout included). Buckets 50 ms to 120 s |
+| `nydus_snapshotter_node_view_seconds{result="built\|refused\|failed"}` | histogram | node view builds: `refused` when the image has no view or the view fails its checks, `failed` when the node could not build one (its CPU time limit or a stall included). Buckets 50 ms to 120 s |
+| `nydus_snapshotter_node_view_rebuilds_total{result="built\|failed"}` | counter | node views rebuilt in the background after a failed build, for the image's next start |
 | `nydus_snapshotter_retention_evictions_total{reason}` | counter | evicted stages: `idle`, `max_bytes`, `min_free`, `gc_max_bytes` |
 | `nydus_snapshotter_retained_stages`, `nydus_snapshotter_retained_bytes` | gauge | retained stages and their allocated bytes after the last pass |
 | `nydus_snapshotter_retention_max_bytes`, `nydus_snapshotter_retention_min_free_bytes` | gauge | the effective limits |
@@ -316,13 +317,13 @@ as `pending_fill_timeout_secs` in its file cache config when the daemon starts.
 
 ## Timeouts of the fanotify path
 
-Two more waits of the fanotify path are bounded, both in `[snapshotter.cache]`:
+Two more steps of the fanotify path are bounded, both in `[snapshotter.cache]`:
 
 ```toml
 [snapshotter.cache]
 reopen_timeout_secs = 10              # at least 1; unset is 10
-node_view_timeout_secs = 30           # at least 1
-node_view_timeout_secs_per_mib = 1    # 0 makes the node-view timeout flat
+node_view_cpu_secs = 1                # CPU seconds; at least 1, unset is 1
+node_view_cpu_secs_per_mib = 6        # CPU seconds per started MiB of bootstrap; unset is 6
 ```
 
 `reopen_timeout_secs` bounds the reopen of a daemon's cache files through a private fanotify
@@ -334,15 +335,56 @@ Raise it when opens on the cache filesystem are slow, such as a network block de
 saturated by other I/O. The value reaches every daemon as `reopen_timeout_secs` in its file cache
 config.
 
-`node_view_timeout_secs` plus `node_view_timeout_secs_per_mib` for each MiB of source bootstrap
-bounds `nydus-image node-view`, which builds the node view an image is mounted through when page
-cache sharing is on or its own bootstrap does not fit the host page size. The build blocks the
-image's first mount. A build that runs out of time is killed: the image then mounts its own
-bootstrap without page cache sharing, or fails to start when it needs the view to mount. It reads
-metadata only and normally takes well under a second per MiB, so raise the base on slow storage or
-a heavily loaded node, and the per-MiB part when images with large bootstraps time out.
-The Helm chart sets them with `config.reopenTimeoutSecs`, `config.nodeViewTimeoutSecs` and
-`config.nodeViewTimeoutSecsPerMib`.
+`node_view_cpu_secs` plus `node_view_cpu_secs_per_mib` for each started MiB of source bootstrap
+bounds the CPU time of `nydus-image node-view`, which builds the node view an image is mounted
+through when page cache sharing is on or its own bootstrap does not fit the host page size. The
+build blocks the image's first mount. It is single-threaded and CPU-bound, so it is bounded by CPU
+time (`RLIMIT_CPU`: `SIGXCPU` at the limit, `SIGKILL` a second later) rather than by the clock:
+wall time also counts the time a build waits for a core, and during a restart several builds
+compete for the cores. A build that uses up its limit is killed, and the image then mounts its own
+bootstrap without page cache sharing, or fails to start when it needs the view to mount. The log
+names the limit; raise the per-MiB part when images with large bootstraps reach it.
+
+The defaults come from the slowest supported device, a Raspberry Pi 4, measured with the build
+tool alone (three runs per bootstrap, `nice -n 19`, on a node serving its normal workloads):
+
+| Bootstrap | CPU time (user + sys) | Wall time | Peak RSS |
+|---|---|---|---|
+| 20 KiB | 0.02–0.03 s | 0.02–0.03 s | 9–13 MiB |
+| 264 KiB | 0.17–0.18 s | 0.18–0.20 s | 12–26 MiB |
+| 1.5 MiB | 0.99–1.15 s | 1.02–1.18 s | 30–36 MiB |
+| 12.8 MiB | 10.4–10.6 s | 10.8–11.8 s | 228–229 MiB |
+| 17.6 MiB | 16.4–17.1 s | 17.1–18.7 s | 310–312 MiB |
+
+That is at most 0.97 CPU seconds per MiB at the Pi 4's 2.1 GHz top clock. CPU time grows as the
+clock drops, and the Pi 4 can be clocked down to 400 MHz by thermal or under-voltage throttling, so
+a build may need 0.97 × 2100 / 400 = 5.1 s per MiB: the default is 6. The base covers the fixed cost
+(0.03 s at the top clock, 0.14 s at the floor), and 1 s is the smallest limit `RLIMIT_CPU` can
+express. A Raspberry Pi 5 used at most 0.43 s per MiB at 2.6 GHz, 3.7 s at its 300 MHz floor. On
+slower devices, measure the build on the device and set both keys.
+
+A build that uses no CPU at all, because its disk stalls or it deadlocks, is killed once it has
+used none for as long as the kernel's hung-task threshold, `kernel.hung_task_timeout_secs` (120 s
+where the detector is off or not built): the point at which the kernel itself reports a task
+blocked that long as hung. A build that only waits for a core always gets some CPU within it. Set
+the sysctl to change it.
+
+A build that fails for a reason a later run may not meet again (a stall, an I/O error, a spawn
+failure) is run again in the background, one at a time, at the priority of the auto-zran
+converter (`[snapshotter.auto_zran]` `sched_class`), so that the image's next start finds a view.
+It never replaces the staged bootstrap a live mount reads: the view waits in the stage dir, and the
+next start of the image checks it again and stages it. A refusal, or a build that used up its CPU
+limit (CPU time does not depend on load, so it would use it up again), is not run again. A
+restart sweeps whatever a stopped build left behind. See
+`nydus_snapshotter_node_view_rebuilds_total`.
+
+The earlier wall-clock keys `node_view_timeout_secs` and `node_view_timeout_secs_per_mib` are
+deprecated and read as `node_view_cpu_secs` and `node_view_cpu_secs_per_mib` when those are unset,
+with a warning: a single-threaded build never uses more CPU time than wall time, so a value that let
+builds finish in time still does.
+
+The Helm chart sets them with `config.reopenTimeoutSecs`, `config.nodeViewCpuSecs` and
+`config.nodeViewCpuSecsPerMib`.
 
 ## Waiting for a peer's sidecar
 
