@@ -455,6 +455,8 @@ pub enum ConfigError {
         value: String,
         reason: String,
     },
+    #[error("[snapshotter.daemon].startup_timeout_secs must be positive")]
+    InvalidDaemonStartupTimeout,
     #[error("invalid [snapshotter.cache].pending_fill_timeout_secs")]
     InvalidPendingFillTimeout(#[source] nydus_api::ConfigError),
     #[error("invalid [snapshotter.cache].reopen_timeout_secs")]
@@ -503,6 +505,28 @@ pub struct DaemonConfig {
     /// the documented `FileDescriptorStoreMax=128`). 0 disables the warning.
     #[serde(default = "default_fdstore_warn_threshold")]
     pub fdstore_warn_threshold: usize,
+    /// Seconds a started daemon may take to reach RUNNING (default
+    /// [`DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS`]). Before READY it is also the bound systemd is
+    /// asked to allow for each unit of startup progress: one mount swept, the snapshot store
+    /// opened, one legacy snapshot migrated (see docs/operations.md). Must be positive.
+    #[serde(default)]
+    pub startup_timeout_secs: Option<u64>,
+}
+
+/// The wait for a daemon to reach RUNNING when `startup_timeout_secs` is unset: the value the
+/// supervisor used before it was configurable, so an unset field changes nothing.
+pub const DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS: u64 = 30;
+
+impl DaemonConfig {
+    /// `startup_timeout_secs`, or its default.
+    pub fn startup_timeout(&self) -> Result<std::time::Duration, ConfigError> {
+        match self.startup_timeout_secs {
+            Some(0) => Err(ConfigError::InvalidDaemonStartupTimeout),
+            secs => Ok(std::time::Duration::from_secs(
+                secs.unwrap_or(DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS),
+            )),
+        }
+    }
 }
 
 impl DaemonConfig {
@@ -1626,6 +1650,7 @@ impl SnapshotterConfig {
     /// new cross-section invariants appear.
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.backends.validate()?;
+        self.snapshotter.daemon.startup_timeout()?;
         self.snapshotter.cgroup.memory_controls()?;
         crate::retention::Policy::from_config(&self.snapshotter.cache)?;
         self.snapshotter.auto_zran.peer_sidecar_wait()?;
@@ -2883,6 +2908,35 @@ mirrors = ["https://mirror.example.test"]
         assert!(matches!(
             parse("node_view_timeout_secs = 0").validate(),
             Err(ConfigError::InvalidCacheTimeout { .. })
+        ));
+    }
+
+    #[test]
+    fn config_daemon_startup_timeout_is_parsed_and_validated() {
+        let parse = |daemon: &str| -> SnapshotterConfig {
+            toml::from_str(&format!(
+                "[snapshotter]\n\n[snapshotter.daemon]\n{daemon}\n"
+            ))
+            .expect("parse")
+        };
+        let config = parse("");
+        assert_eq!(
+            config.snapshotter.daemon.startup_timeout().unwrap(),
+            std::time::Duration::from_secs(DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS)
+        );
+        config.validate().unwrap();
+
+        let config = parse("startup_timeout_secs = 120");
+        assert_eq!(
+            config.snapshotter.daemon.startup_timeout().unwrap(),
+            std::time::Duration::from_secs(120)
+        );
+        config.validate().unwrap();
+
+        let config = parse("startup_timeout_secs = 0");
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::InvalidDaemonStartupTimeout)
         ));
     }
 

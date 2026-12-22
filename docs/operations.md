@@ -81,6 +81,36 @@ curl -s --unix-socket /run/containerd-nydus/containerd-nydus-api.sock \
   http://localhost/debug/allocator | jq .
 ```
 
+## Startup and systemd's start timeout
+
+Before it sends `READY=1`, the snapshotter takes over the daemons whose fds systemd preserved,
+rebuilds the remaining live daemon records, sweeps orphaned mounts and opens the snapshot store,
+importing a legacy bbolt `metadata.db` into an empty one. How long that takes grows with the
+number of records, mounts and snapshots, so no fixed `TimeoutStartSec` suits every node. Before
+each unit of that work the snapshotter sends `EXTEND_TIMEOUT_USEC` (`sd_notify(3)`), asking for
+the time that unit may take. systemd then stops a start only when a single unit overruns its own
+budget, however many units there are, and never shortens the unit's own `TimeoutStartSec`.
+
+| Unit of work | Time asked for |
+|---|---|
+| one fd takeover | `reopen_timeout_secs` (a fanotify takeover reopening its cache files) + `startup_timeout_secs` |
+| one record rebuild | the node-view build timeout for its bootstrap (`node_view_timeout_secs` + `node_view_timeout_secs_per_mib` per MiB) + the takeover budget |
+| one mount layer swept | `startup_timeout_secs` |
+| opening the snapshot store | `startup_timeout_secs` |
+| one legacy snapshot imported | `startup_timeout_secs` |
+
+```toml
+[snapshotter.daemon]
+# How long a started daemon may take to reach RUNNING, and the time asked for each
+# unit of startup progress above. Unset: 30, the daemon wait used before it was
+# configurable.
+startup_timeout_secs = 30
+```
+
+Hashing, staging, mount syscalls, the journal replay and the bbolt import have no timeout of
+their own; they block only on the local disk. On a node whose disk can stall longer than
+`startup_timeout_secs` for one such step, raise it.
+
 ## cgroup v2 memory controls
 
 The snapshotter and its in-process Nydus daemons share the snapshotter
