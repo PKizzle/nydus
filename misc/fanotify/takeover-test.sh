@@ -58,8 +58,12 @@ cp "$BOOTSTRAP" "$ROOT/artifact/stage/bootstrap"
 # stops the predecessor gracefully: its events-answered token spares the group the sweep. A
 # fifth removes the zran index blob before the successor starts, as containerd's garbage
 # collector removes an auto-accel sidecar's blobs: the successor serves from the cached blob meta.
+# A sixth corrupts the saved state, so the takeover fails: reads fail instead of returning zeros
+# until the record rebuild serves the mount.
+# A seventh also makes the rebuild fail: a reader still holding the detached mount gets EIO.
 for run in "" "taskset -c 0" "env NYDUS_TAKEOVER_STATE_WITHOUT_BLOB_LIST=1" "env NYDUS_TAKEOVER_GRACEFUL=1" \
-  "env NYDUS_TAKEOVER_REMOVE_BLOB=$META"; do
+  "env NYDUS_TAKEOVER_REMOVE_BLOB=$META" "env NYDUS_TAKEOVER_CORRUPT_STATE=1" \
+  "env NYDUS_TAKEOVER_CORRUPT_STATE=1 NYDUS_TAKEOVER_REBUILD_FAILS=1"; do
   rm -rf "$ROOT/snapshotter"
   [ -f "$ROOT/artifact/backend/$META" ] || cp "$ROOT/out/$META" "$ROOT/artifact/backend/$META"
   # A subshell, so the mounts are cleaned up before a failure ends the script.
