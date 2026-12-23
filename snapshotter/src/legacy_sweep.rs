@@ -112,8 +112,8 @@ pub fn plan(
     let mut texts = Vec::new();
     for record in &records {
         keep.insert(snapshot_dir_name(&record.key), "fjall record directory");
-        texts.push(record.key.as_str());
-        texts.extend(record.parent.as_deref());
+        texts.extend(key_texts(&record.key));
+        texts.extend(record.parent.iter().flat_map(|parent| key_texts(parent)));
         texts.extend(record.image_ref.as_deref());
         texts.extend(record.labels.values().map(String::as_str));
     }
@@ -167,14 +167,7 @@ pub fn plan(
     }
 
     for line in mountinfo.lines() {
-        let (fields, super_fields) = line
-            .split_once(" - ")
-            .with_context(|| format!("malformed mountinfo line {line:?}"))?;
-        let mount_point = fields
-            .split_whitespace()
-            .nth(4)
-            .with_context(|| format!("malformed mountinfo line {line:?}"))?;
-        let mount_point = unescape_mount_field(mount_point);
+        let (mount_point, super_fields) = parse_mount(line)?;
         for base in [&snapshots_dir, &canonical_dir] {
             if let Some(name) = first_name_under(Path::new(&mount_point), base) {
                 keep.insert(name, "mount on or beneath it");
@@ -272,6 +265,27 @@ pub fn plan(
     Ok(report)
 }
 
+/// Fail while anything is mounted beneath `<root>/daemons`, where the snapshotter mounts nydus
+/// images. A deleting sweep needs the snapshotter stopped, and stopping it drops the parked
+/// fanotify and FUSE descriptors of these mounts: containers then read zeros or errors.
+pub fn ensure_no_daemon_mounts(root: &Path, mountinfo: &str) -> Result<()> {
+    let canonical_root =
+        fs::canonicalize(root).with_context(|| format!("resolve {}", root.display()))?;
+    for line in mountinfo.lines() {
+        let (mount_point, _) = parse_mount(line)?;
+        for base in [root, &canonical_root] {
+            if Path::new(&mount_point).starts_with(base.join("daemons")) {
+                bail!(
+                    "nydus mount {mount_point} is live; refusing to delete. Drain the node of \
+                     containers on nydus images before the snapshotter is stopped; if it is \
+                     stopped already, start it again first"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Remove the leftover trash and the candidates of `report`. Each candidate is
 /// renamed to a trash name in the same directory first.
 pub fn execute(report: &mut LegacySweepReport) -> Result<()> {
@@ -332,6 +346,32 @@ fn measure(
         inode.links_seen += 1;
     }
     Ok(())
+}
+
+/// The unescaped mount point and the fields after the separator of a mountinfo line.
+fn parse_mount(line: &str) -> Result<(String, &str)> {
+    let (fields, super_fields) = line
+        .split_once(" - ")
+        .with_context(|| format!("malformed mountinfo line {line:?}"))?;
+    let mount_point = fields
+        .split_whitespace()
+        .nth(4)
+        .with_context(|| format!("malformed mountinfo line {line:?}"))?;
+    Ok((unescape_mount_field(mount_point), super_fields))
+}
+
+/// The parts of a snapshot key that may name a directory. containerd passes a proxy snapshotter
+/// `<namespace>/<sequence>/<name>`, where the sequence counts in containerd's own metadata and is
+/// unrelated to the legacy snapshotter's ids. A key of any other shape is returned whole.
+fn key_texts(key: &str) -> Vec<&str> {
+    match key.split('/').collect::<Vec<_>>()[..] {
+        [namespace, sequence, name]
+            if !namespace.is_empty() && is_legacy_id(sequence) && !name.is_empty() =>
+        {
+            vec![namespace, name]
+        }
+        _ => vec![key],
+    }
 }
 
 /// The normal components of `path`.
@@ -480,6 +520,71 @@ mod tests {
         assert_eq!(names(&report), ["9"]);
         assert_eq!(kept(&report, "7"), Some("named in a fjall record"));
         assert_eq!(kept(&report, "8"), Some("named in a fjall record"));
+    }
+
+    #[test]
+    fn the_sequence_number_of_a_containerd_key_names_no_directory() {
+        let fx = Fixture::new();
+        fx.store
+            .import_snapshot(SnapshotInfo {
+                key: "k8s.io/70/sha256:child".to_string(),
+                parent: Some("k8s.io/71/sha256:parent".to_string()),
+                kind: "kind_committed".to_string(),
+                fs_driver: "fusedev".to_string(),
+                image_ref: Some("registry.example/72/app".to_string()),
+                created_at: 0,
+                updated_at: 0,
+                labels: HashMap::from([("ref".to_string(), "k8s.io/73/x".to_string())]),
+                usage: None,
+            })
+            .unwrap();
+        for key in [
+            "k8s.io/1/74",
+            "75/1/x",
+            "k8s.io/76",
+            "k8s.io/77/a/b",
+            "/78/x",
+            "k8s.io/79/",
+        ] {
+            fx.record(key, HashMap::new());
+        }
+        for id in 70..80 {
+            fx.legacy_dir(&id.to_string());
+        }
+        let report = fx.plan(ROOT_MOUNT).unwrap();
+        assert_eq!(names(&report), ["70", "71"]);
+        for id in 72..80 {
+            assert_eq!(
+                kept(&report, &id.to_string()),
+                Some("named in a fjall record"),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_live_daemon_mount_forbids_deleting() {
+        let real = tempdir().unwrap();
+        let root = real.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let alias = real.path().join("alias");
+        symlink(&root, &alias).unwrap();
+        let mounted_at = |path: &Path| {
+            format!(
+                "{ROOT_MOUNT}30 1 0:40 / {} ro - erofs erofs ro\n",
+                path.display()
+            )
+        };
+
+        let live = mounted_at(&fs::canonicalize(&root).unwrap().join("daemons/slug/mnt"));
+        for base in [&root, &alias] {
+            let err = ensure_no_daemon_mounts(base, &live).unwrap_err();
+            assert!(err.to_string().contains("daemons/slug/mnt"), "{err}");
+        }
+        for other in ["snapshots/1/fs", "daemons-old/mnt"] {
+            ensure_no_daemon_mounts(&root, &mounted_at(&root.join(other))).unwrap();
+        }
+        assert!(ensure_no_daemon_mounts(&root, "garbage line\n").is_err());
     }
 
     #[test]

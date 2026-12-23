@@ -66,8 +66,10 @@ struct SweepLegacyDirsArgs {
     root: PathBuf,
 
     /// Actually remove the candidates (and trash left by an interrupted
-    /// run). Requires the snapshotter to be stopped, because fjall opens
-    /// single-writer.
+    /// run). First drain the node of containers on nydus images, then stop
+    /// the snapshotter: stopping it under live nydus mounts makes their
+    /// containers read zeros or errors. Refused while anything is mounted
+    /// beneath `<root>/daemons`.
     #[arg(long)]
     delete: bool,
 }
@@ -780,14 +782,20 @@ fn sweep_legacy_dirs(args: SweepLegacyDirsArgs) -> Result<()> {
             store_path.display()
         );
     }
+    let read_mountinfo =
+        || std::fs::read_to_string("/proc/self/mountinfo").context("read /proc/self/mountinfo");
+    // Before the store: its lock error would invite stopping the snapshotter under live mounts.
+    if args.delete {
+        legacy_sweep::ensure_no_daemon_mounts(&args.root, &read_mountinfo()?)?;
+    }
     let store = SnapshotStore::open(&store_path).with_context(|| {
         format!(
-            "failed to open snapshotter fjall store at {} (is the snapshotter still running?)",
+            "failed to open snapshotter fjall store at {} (is the snapshotter still running? \
+             Drain the node of containers on nydus images before stopping it)",
             store_path.display()
         )
     })?;
-    let mountinfo =
-        std::fs::read_to_string("/proc/self/mountinfo").context("read /proc/self/mountinfo")?;
+    let mountinfo = read_mountinfo()?;
     let mut report = legacy_sweep::plan(
         &args.root,
         &store,

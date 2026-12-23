@@ -429,7 +429,8 @@ How the defaults are derived:
 The startup migration from the Go snapshotter's bbolt `metadata.db` copies (hardlinks where it
 can) each `snapshots/<numeric-id>/` directory to its stable-key name and never deletes the source.
 `nydus-migrate sweep-legacy-dirs` finds the sources nothing uses any more. It never runs on its
-own, and without `--delete` it only reports:
+own, and without `--delete` it only reports. Every run opens the fjall store, which a running
+snapshotter holds locked, so read "Stopping the snapshotter" below first, also for a report:
 
 ```bash
 nydus-migrate sweep-legacy-dirs --root /var/lib/rancher/k3s/agent/containerd/nydus/snapshotter
@@ -444,7 +445,8 @@ a legacy name that stay, with the reason.
 A directory is a candidate only if all of these hold:
 
 - its name is a legacy id: a decimal number without a leading zero;
-- no fjall record maps to it or names it in its key, parent, image ref or labels;
+- no fjall record maps to it or names it in its key, parent, image ref or labels (the sequence
+  number in a containerd key `<namespace>/<sequence>/<name>` is not a directory name);
 - if `metadata.db` exists, no bbolt record with this id is missing from fjall or lacks its
   migrated copy;
 - no short link under `l/` points into it;
@@ -452,9 +454,25 @@ A directory is a candidate only if all of these hold:
   `lowerdir`, `upperdir` or `workdir` (absolute, relative or through a short link).
 
 The tool refuses to run if the fjall store is missing or empty, or if any of these sources cannot
-be read or parsed. With `--delete` (snapshotter stopped: fjall opens single-writer) each candidate
-is renamed to `.nydus-migrate-trash-<id>` in the same directory and then removed without following
-symlinks, so an interrupted run leaves only trash names, which the next `--delete` removes.
+be read or parsed. With `--delete` each candidate is renamed to `.nydus-migrate-trash-<id>` in the
+same directory and then removed without following symlinks, so an interrupted run leaves only trash
+names, which the next `--delete` removes.
+
+**Stopping the snapshotter** is safe only on a node without live nydus mounts. The unit's
+`FileDescriptorStorePreserve=restart` keeps the parked fanotify and FUSE descriptors across
+`systemctl restart`, but `systemctl stop` drops them while the mounts stay up: containers on a
+fanotify mount then read zeros for data never fetched, and containers on a FUSE mount fail with
+`ENOTCONN`. So, to run the tool:
+
+1. Cordon the node and drain it of every container on a nydus image, DaemonSet pods included.
+   An image's mount goes when its last container exits.
+2. Check that no nydus mount is left; this must print nothing:
+   `grep -F <root>/daemons/ /proc/self/mountinfo`.
+3. `systemctl stop nydus-snapshotter`, run the tool, `systemctl start nydus-snapshotter`, and
+   uncordon the node.
+
+`--delete` refuses to run while anything is mounted beneath `<root>/daemons`, before it touches
+the store.
 
 ## Rolling out and rolling back a release
 
