@@ -14,10 +14,12 @@
 //! paths into an ordered per-image accumulator.
 //!
 //! On settle (no new files for `settle_idle`, or `settle_max` elapsed
-//! whichever first), the accumulator is flushed as a [`PrefetchProfile`] into
-//! the existing controller — same code path the optimizer NRI plugin uses via
-//! the sysctl `/api/v1/prefetch/profile` endpoint — which persists it and
-//! enqueues a conversion job in [`AutoZranManager`].
+//! whichever first), the capture gives up its share of the mount mark, so a
+//! settled image costs no further events, and the accumulator is flushed as a
+//! [`PrefetchProfile`] into the existing controller — same code path the
+//! optimizer NRI plugin uses via the sysctl `/api/v1/prefetch/profile`
+//! endpoint — which persists it and enqueues a conversion job in
+//! [`AutoZranManager`].
 //!
 //! In the two-stage auto-accel model this settle-driven enqueue is STAGE 2
 //! (`AutoZranStage::Optimize`): stage 1 (`Base`, empty prefetch) is enqueued
@@ -75,6 +77,10 @@ struct ImageCapture {
     /// `Inner::mount_marks`) — removing the mark when one image finishes
     /// would silently end event delivery for every other in-flight capture.
     mark_dev: u64,
+    /// True while this capture holds one count of `Inner::mount_marks[mark_dev]`.
+    /// Cleared when the capture settles, so detach and accelerate never
+    /// release the same count twice.
+    marked: bool,
     first_seen: Instant,
     last_event: Instant,
     /// Ordered list of first-seen paths (relative to mount_root, image-root style: `/bin/app`).
@@ -95,6 +101,7 @@ impl ImageCapture {
             image_ref,
             mount_root,
             mark_dev,
+            marked: true,
             first_seen: now,
             last_event: now,
             files: Vec::new(),
@@ -139,9 +146,9 @@ struct Inner {
     warned_auto_zran_unset: std::sync::atomic::AtomicBool,
     /// Keyed by mount_root canonical path.
     mounts: Mutex<HashMap<PathBuf, ImageCapture>>,
-    /// vfsmount (`st_dev`) → number of live `ImageCapture`s on it. The kernel
-    /// `FAN_MARK_MOUNT` mark for a device is added when its count goes 0→1 and
-    /// removed only when it returns to 0 — see `ImageCapture::mark_dev`.
+    /// vfsmount (`st_dev`) → number of unsettled `ImageCapture`s on it. The
+    /// kernel `FAN_MARK_MOUNT` mark for a device is added when its count goes
+    /// 0→1 and removed only when it returns to 0 — see `ImageCapture::mark_dev`.
     mount_marks: Mutex<HashMap<u64, usize>>,
     /// Snapshot key → capture roots it attached. `detach_holder` (called from
     /// the gRPC `remove()` path) uses this to drop the key's references without
@@ -158,6 +165,65 @@ struct Metrics {
     skipped_already_accelerated_total: std::sync::atomic::AtomicU64,
     events_total: std::sync::atomic::AtomicU64,
     dropped_events_total: std::sync::atomic::AtomicU64,
+}
+
+impl Inner {
+    /// Mark `state` settled and give up its share of the mount mark: a settled
+    /// capture ignores every event, so keeping the mark until detach would
+    /// only cost CPU for events nothing records.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn settle(&self, state: &mut ImageCapture) {
+        state.settled = true;
+        self.release_mark(state);
+    }
+
+    /// Drop the count `state` holds on the shared vfsmount mark for its
+    /// device, if it still holds one, removing the kernel mark only when no
+    /// unsettled capture on that device remains.
+    fn release_mark(&self, state: &mut ImageCapture) {
+        if !std::mem::take(&mut state.marked) {
+            return;
+        }
+        let last = {
+            let mut marks = self
+                .mount_marks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match marks.get_mut(&state.mark_dev) {
+                Some(count) => {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        marks.remove(&state.mark_dev);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            }
+        };
+        if last {
+            self.try_remove_mark(&state.mount_root);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_remove_mark(&self, mount_root: &Path) {
+        if let Some(fanotify) = self.fanotify.as_ref() {
+            // SAFETY: as in `AccessTracer::attach`: `AT_FDCWD` is only passed on as the
+            // `fanotify_mark` `dirfd` sentinel.
+            let at_cwd = unsafe { std::os::fd::BorrowedFd::borrow_raw(libc::AT_FDCWD) };
+            let _ = fanotify.mark(
+                MarkFlags::FAN_MARK_REMOVE | MarkFlags::FAN_MARK_MOUNT,
+                MaskFlags::FAN_OPEN | MaskFlags::FAN_ACCESS,
+                at_cwd,
+                Some(mount_root),
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn try_remove_mark(&self, _mount_root: &Path) {}
 }
 
 impl AccessTracer {
@@ -401,9 +467,6 @@ impl AccessTracer {
     /// kernel mark is removed only if no other capture lives on the same
     /// vfsmount.
     pub fn detach(&self, mount_root: &Path) -> Result<()> {
-        if self.inner.fanotify.is_none() {
-            return Ok(());
-        }
         let canonical =
             std::fs::canonicalize(mount_root).unwrap_or_else(|_| mount_root.to_path_buf());
         let mut mounts = self
@@ -418,37 +481,10 @@ impl AccessTracer {
             }
             None => false,
         };
-        if remove && let Some(state) = mounts.remove(&canonical) {
-            self.release_mark(state.mark_dev, &canonical);
+        if remove && let Some(mut state) = mounts.remove(&canonical) {
+            self.inner.release_mark(&mut state);
         }
         Ok(())
-    }
-
-    /// Drop one refcount on the shared vfsmount mark for `mark_dev`, removing
-    /// the kernel mark only when no capture on that device remains.
-    fn release_mark(&self, mark_dev: u64, mount_root: &Path) {
-        let last = {
-            let mut marks = self
-                .inner
-                .mount_marks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match marks.get_mut(&mark_dev) {
-                Some(count) => {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        marks.remove(&mark_dev);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                None => false,
-            }
-        };
-        if last {
-            self.try_remove_mark(mount_root);
-        }
     }
 
     /// Reset the `first_seen`/`last_event` baseline for every active mount of
@@ -492,9 +528,6 @@ impl AccessTracer {
     /// fire. Profiles below `min_files` are dropped (same as the timer path).
     #[cfg(target_os = "linux")]
     pub fn settle_image(&self, image_ref: &str) -> Result<bool> {
-        if self.inner.fanotify.is_none() {
-            return Ok(false);
-        }
         let mut files: Vec<String> = Vec::new();
         let mut had_state = false;
         {
@@ -513,7 +546,7 @@ impl AccessTracer {
                         files.push(f.clone());
                     }
                 }
-                state.settled = true;
+                self.inner.settle(state);
             }
         }
         if !had_state {
@@ -605,11 +638,11 @@ impl AccessTracer {
             .map(|(k, _)| k.clone())
             .collect();
         for path in to_remove {
-            if let Some(state) = mounts.remove(&path) {
+            if let Some(mut state) = mounts.remove(&path) {
                 // Refcounted: other images' captures share the same vfsmount
                 // mark, so removing it outright here would silently end
                 // event delivery for every other in-flight capture.
-                self.release_mark(state.mark_dev, &path);
+                self.inner.release_mark(&mut state);
             }
         }
     }
@@ -654,24 +687,6 @@ impl AccessTracer {
             .map(|s| s.contains(image_ref))
             .unwrap_or(false)
     }
-
-    #[cfg(target_os = "linux")]
-    fn try_remove_mark(&self, mount_root: &Path) {
-        if let Some(fanotify) = self.inner.fanotify.as_ref() {
-            // SAFETY: as in `attach`: `AT_FDCWD` is only passed on as the `fanotify_mark` `dirfd`
-            // sentinel.
-            let at_cwd = unsafe { std::os::fd::BorrowedFd::borrow_raw(libc::AT_FDCWD) };
-            let _ = fanotify.mark(
-                MarkFlags::FAN_MARK_REMOVE | MarkFlags::FAN_MARK_MOUNT,
-                MaskFlags::FAN_OPEN | MaskFlags::FAN_ACCESS,
-                at_cwd,
-                Some(mount_root),
-            );
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn try_remove_mark(&self, _mount_root: &Path) {}
 }
 
 /// `st_dev` of a path, identifying the vfsmount a `FAN_MARK_MOUNT` mark on it
@@ -873,8 +888,8 @@ fn check_settle(inner: &Inner, settle_idle: Duration, settle_max: Duration) {
                     // Nothing captured at all within the window (idle pod, or
                     // every access filtered): mark settled so this capture
                     // stops being rescanned every tick. There is no profile to
-                    // flush; the kernel mark is released on detach.
-                    state.settled = true;
+                    // flush.
+                    inner.settle(state);
                     debug!(
                         image = %state.image_ref,
                         mount = %state.mount_root.display(),
@@ -903,7 +918,7 @@ fn check_settle(inner: &Inner, settle_idle: Duration, settle_max: Duration) {
                     if state.image_ref == image_ref
                         && now.duration_since(state.first_seen) >= settle_max
                     {
-                        state.settled = true;
+                        inner.settle(state);
                         debug!(
                             image = %state.image_ref,
                             captured = files.len(),
@@ -916,7 +931,7 @@ fn check_settle(inner: &Inner, settle_idle: Duration, settle_max: Duration) {
             }
             for state in mounts.values_mut() {
                 if state.image_ref == image_ref {
-                    state.settled = true;
+                    inner.settle(state);
                 }
             }
             flushes.push((image_ref, files));
@@ -1079,5 +1094,122 @@ mod tests {
         // refactor that tries to re-init mid-run.
         // The semantic test for the actual enqueue path lives in the
         // end-to-end smoke script.
+    }
+
+    /// A tracer with two in-flight captures on one vfsmount (`dev` 7), as
+    /// `attach` leaves them. Bookkeeping only: the kernel side needs
+    /// `CAP_SYS_ADMIN`, so the tracer itself is disabled.
+    #[cfg(target_os = "linux")]
+    fn two_captures_on_one_mount() -> (Arc<AccessTracer>, tempfile::TempDir, PathBuf, PathBuf) {
+        let cfg = AccessCaptureConfig {
+            enable: false,
+            settle_idle: "5s".to_string(),
+            settle_max: "60s".to_string(),
+            min_files: 1,
+            max_files: 4096,
+            exclude_globs: vec![],
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PrefetchProfileStore::from_cache_root(&tmp.path().join("profiles"));
+        let tracer = AccessTracer::start(cfg, store, None);
+        let mut roots = Vec::new();
+        for name in ["a", "b"] {
+            let root = tmp.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            let root = std::fs::canonicalize(root).unwrap();
+            let mut capture = ImageCapture::new(format!("img-{name}"), root.clone(), 7);
+            capture.files.push("/bin/app".to_string());
+            tracer
+                .inner
+                .mounts
+                .lock()
+                .unwrap()
+                .insert(root.clone(), capture);
+            roots.push(root);
+        }
+        tracer.inner.mount_marks.lock().unwrap().insert(7, 2);
+        let b = roots.pop().unwrap();
+        let a = roots.pop().unwrap();
+        (tracer, tmp, a, b)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mark_count(tracer: &AccessTracer) -> Option<usize> {
+        tracer.inner.mount_marks.lock().unwrap().get(&7).copied()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settling_releases_the_mark_and_detach_does_not_release_it_again() {
+        let (tracer, _tmp, a, _b) = two_captures_on_one_mount();
+        tracer
+            .inner
+            .mounts
+            .lock()
+            .unwrap()
+            .get_mut(&a)
+            .unwrap()
+            .last_event -= Duration::from_secs(10);
+
+        check_settle(
+            &tracer.inner,
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            mark_count(&tracer),
+            Some(1),
+            "the settled capture keeps its mark"
+        );
+
+        // A restarted timer leaves the settled capture alone and re-arms nothing.
+        assert_eq!(tracer.restart_image_timer("img-a").unwrap(), 0);
+        // A second pod on the settled root only takes a reference.
+        tracer
+            .inner
+            .mounts
+            .lock()
+            .unwrap()
+            .get_mut(&a)
+            .unwrap()
+            .refcount += 1;
+        tracer.detach(&a).unwrap();
+        tracer.detach(&a).unwrap();
+        tracer.detach(&a).unwrap();
+        assert!(!tracer.inner.mounts.lock().unwrap().contains_key(&a));
+        assert_eq!(
+            mark_count(&tracer),
+            Some(1),
+            "detach released a settled mark"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_forced_settle_releases_the_mark_once() {
+        let (tracer, _tmp, a, b) = two_captures_on_one_mount();
+        assert!(tracer.settle_image("img-a").unwrap());
+        assert_eq!(
+            mark_count(&tracer),
+            Some(1),
+            "the settled capture keeps its mark"
+        );
+        tracer.mark_image_accelerated("img-a");
+        assert_eq!(
+            mark_count(&tracer),
+            Some(1),
+            "accelerating released a settled mark"
+        );
+        assert!(!tracer.settle_image("img-a").unwrap());
+
+        assert!(tracer.settle_image("img-b").unwrap());
+        assert_eq!(
+            mark_count(&tracer),
+            None,
+            "the last unsettled capture keeps the mark"
+        );
+        tracer.detach(&b).unwrap();
+        assert_eq!(mark_count(&tracer), None);
+        assert!(!tracer.inner.mounts.lock().unwrap().contains_key(&a));
     }
 }
