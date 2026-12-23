@@ -50,6 +50,8 @@ pub mod fdstore;
 pub(crate) mod go_json;
 pub mod grpc;
 pub mod layout;
+#[cfg(feature = "migrate")]
+pub mod legacy_sweep;
 pub mod local_accel;
 pub mod metrics;
 #[cfg(feature = "migrate")]
