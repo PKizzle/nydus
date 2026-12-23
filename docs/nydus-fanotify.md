@@ -634,9 +634,10 @@ origin, through a **node view** of its bootstrap (`nydus-image node-view`, see
 - **Computed where:** on the node, from the bootstrap alone (no layer data is read), in a
   subprocess confined like the auto-accel converter (`[snapshotter.auto_zran]` `nydus_image`,
   `sandbox`) that may write only a scratch dir, never the cache files beside it. It runs at
-  normal priority, since the image's first mount waits for it, and is killed after
-  `[snapshotter.cache]` `node_view_timeout_secs` (default 30) plus
-  `node_view_timeout_secs_per_mib` (default 1) per MiB of source bootstrap; see
+  normal priority, since the image's first mount waits for it, and is killed once it has used
+  `[snapshotter.cache]` `node_view_cpu_secs` (default 1) plus `node_view_cpu_secs_per_mib`
+  (default 6) CPU seconds per started MiB of source bootstrap, or no CPU for the kernel's hung-task
+  threshold; a failed build runs again in the background for the image's next start; see
   [operations.md](operations.md#timeouts-of-the-fanotify-path). The snapshotter then trusts nothing the subprocess claims: it
   recomputes every fingerprint from the view's chunk table and compares it with the xattr each
   inode stores (`kernel_layout::check_node_view`), and discards the view on any difference. The

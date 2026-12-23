@@ -1807,14 +1807,20 @@ impl DaemonSupervisor {
     }
 
     /// Start time `rebuild_from_records` asks systemd for before rebuilding the record of
-    /// `bootstrap`: the sum of the bounded waits of one start, which are the node-view build
-    /// (`node_view_timeout` of the bootstrap's size), a fanotify start reopening its cache files
-    /// (`reopen_timeout_secs`) and the wait for the daemon to run (`startup_timeout`). Hashing,
-    /// staging and mount syscalls have no timeout of their own; they block only on the local
-    /// disk.
+    /// `bootstrap`: the sum of the bounded waits of one start, which are the node-view build, a
+    /// fanotify start reopening its cache files (`reopen_timeout_secs`) and the wait for the
+    /// daemon to run (`startup_timeout`). Hashing, staging and mount syscalls have no timeout of
+    /// their own; they block only on the local disk.
+    ///
+    /// The build is bounded by CPU time, so its wall time is the CPU limit for the bootstrap's
+    /// size while it has a core to itself, plus at most one [`view_stall`] without CPU before it
+    /// is killed. It has one: records are rebuilt one at a time, and a background rebuild runs
+    /// at the converter's lower priority.
     fn rebuild_budget(&self, bootstrap: &Path) -> Duration {
         let size = fs::metadata(bootstrap).map_or(0, |m| m.len());
-        self.config.snapshotter.cache.node_view_timeout(size) + self.takeover_budget()
+        Duration::from_secs(self.config.snapshotter.cache.node_view_cpu_limit(size))
+            + view_stall()
+            + self.takeover_budget()
     }
 
     /// Start time `restore_from_store` asks systemd for before taking over one preserved fd: the
@@ -1836,16 +1842,16 @@ impl DaemonSupervisor {
     }
 
     /// How this node runs `nydus-image node-view`: the auto-zran converter's binary and
-    /// confinement, at normal priority since the image's first mount waits for it. `build_view`
-    /// sets the writable dir.
+    /// confinement, at normal priority since the image's first mount waits for it, and at the
+    /// converter's priority when nothing waits. `build_view` sets the writable dir.
     fn node_viewer(&self) -> NodeViewer {
+        let tool =
+            crate::auto_zran::local_accel_config(&self.config.snapshotter.auto_zran, Path::new(""));
         NodeViewer {
+            background: tool.sched,
             tool: crate::local_accel::LocalAccelConfig {
                 sched: crate::local_accel::SchedClass::Normal,
-                ..crate::auto_zran::local_accel_config(
-                    &self.config.snapshotter.auto_zran,
-                    Path::new(""),
-                )
+                ..tool
             },
             cache: self.config.snapshotter.cache.clone(),
         }
@@ -2504,6 +2510,10 @@ impl DaemonSupervisor {
                                 return Err(
                                     e.context(format!("{reason}; failed to build its node view"))
                                 );
+                            }
+                            Some(Err(e @ NodeViewError::CpuLimit(_))) => {
+                                return Err(anyhow::Error::new(e)
+                                    .context(format!("{reason}; failed to build its node view")));
                             }
                         }
                     }
@@ -4144,12 +4154,20 @@ fn source_digest(src: &Path) -> io::Result<String> {
     Ok(hex::encode(Sha256::digest(fs::read(src)?)))
 }
 
-/// How this node runs `nydus-image node-view`, and how long a run may take. It blocks the
-/// image's first mount, and does a few passes over metadata only: well under a second per MiB.
+/// How this node runs `nydus-image node-view`, and how much CPU time a run may use.
+#[derive(Clone)]
 struct NodeViewer {
     tool: crate::local_accel::LocalAccelConfig,
-    /// `[snapshotter.cache]`, whose `node_view_timeout` bounds each run.
+    /// The scheduling class of a rebuild nothing waits for ([`rebuild_view_in_background`]).
+    background: crate::local_accel::SchedClass,
+    /// `[snapshotter.cache]`, whose `node_view_cpu_limit` bounds each run.
     cache: crate::config::CacheConfig,
+}
+
+/// How long a node-view build may use no CPU; see [`crate::local_accel::stall_window`].
+fn view_stall() -> Duration {
+    static STALL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *STALL.get_or_init(crate::local_accel::stall_window)
 }
 
 /// A node view checked in this process, in a file of the stage dir only this process wrote.
@@ -4224,7 +4242,7 @@ static NODE_VIEW_SECONDS: [NodeViewHistogram; 3] =
     [const { NodeViewHistogram::new(NODE_VIEW_SECONDS_BOUNDS_US) }; 3];
 
 /// Node view builds by `result`: `built`, `refused` (the image has no view, or it failed its
-/// checks) or `failed` (the node could not build one, a timeout included).
+/// checks) or `failed` (the node could not build one, its CPU time limit or a stall included).
 pub fn node_view_seconds() -> [(&'static str, &'static NodeViewHistogram); 3] {
     [
         ("built", &NODE_VIEW_SECONDS[0]),
@@ -4233,22 +4251,178 @@ pub fn node_view_seconds() -> [(&'static str, &'static NodeViewHistogram); 3] {
     ]
 }
 
-/// [`build_checked_view`], timed into [`node_view_seconds`].
+/// The view a background rebuild left for this source in `stage_dir`, checked again, or else
+/// [`build_checked_view`] timed into [`node_view_seconds`]. A build that failed for a reason
+/// another run may not meet again is queued to run again in the background.
 fn build_view(
     viewer: &NodeViewer,
     src: &Path,
     source_digest: String,
     stage_dir: &Path,
 ) -> std::result::Result<BuiltView, NodeViewError> {
+    if let Some(view) = take_rebuilt_view(stage_dir, &source_digest) {
+        return Ok(view);
+    }
     let started = Instant::now();
-    let view = build_checked_view(viewer, src, source_digest, stage_dir);
+    let view = build_checked_view(viewer, src, source_digest.clone(), stage_dir);
     let result = match &view {
         Ok(_) => 0,
         Err(NodeViewError::Refused(_)) => 1,
-        Err(NodeViewError::Failed(_)) => 2,
+        Err(NodeViewError::CpuLimit(_) | NodeViewError::Failed(_)) => 2,
     };
     NODE_VIEW_SECONDS[result].observe(started.elapsed());
+    // A refusal is a verdict on the image, and a build that used up its CPU limit uses it up
+    // again: CPU time does not depend on load.
+    if matches!(view, Err(NodeViewError::Failed(_))) {
+        rebuild_view_in_background(viewer, src, source_digest, stage_dir);
+    }
     view
+}
+
+/// File in a fanotify stage dir holding a checked node view of the source whose SHA-256 is
+/// `digest`, left by [`rebuild_view_in_background`] for the next start. It is never the live
+/// mount source: a start moves it to `bootstrap` only after checking it again, and only while
+/// nothing is mounted (a heal stages nothing).
+fn rebuilt_view_path(stage_dir: &Path, digest: &str) -> PathBuf {
+    stage_dir.join(format!("bootstrap.view-rebuilt.{digest}"))
+}
+
+/// Take the view [`rebuild_view_in_background`] left for `digest`, if any, under a name only
+/// this call knows, and check it as a fresh build is checked. One that fails is removed, and the
+/// caller builds a view itself.
+fn take_rebuilt_view(stage_dir: &Path, digest: &str) -> Option<BuiltView> {
+    let rebuilt = rebuilt_view_path(stage_dir, digest);
+    if !rebuilt.exists() {
+        return None;
+    }
+    let taken = tempfile::Builder::new()
+        .prefix("bootstrap.view.")
+        .make_in(stage_dir, |path| fs::rename(&rebuilt, path))
+        .and_then(|taken| {
+            let path = taken.into_temp_path();
+            let file = fs::File::open(&path)?;
+            Ok(tempfile::NamedTempFile::from_parts(file, path))
+        });
+    let view = match taken {
+        Ok(file) => BuiltView {
+            file,
+            source_digest: digest.to_string(),
+        },
+        Err(e) => {
+            warn!(view = %rebuilt.display(), error = %e, "cannot take a rebuilt node view");
+            return None;
+        }
+    };
+    match check_view(&view.path()) {
+        Ok(()) => Some(view),
+        Err(e) => {
+            warn!(view = %rebuilt.display(), error = %format!("{e:#}"), "discarding a rebuilt node view");
+            None
+        }
+    }
+}
+
+/// A node view to build again with nothing waiting for it.
+struct ViewRebuild {
+    viewer: NodeViewer,
+    src: PathBuf,
+    source_digest: String,
+    stage_dir: PathBuf,
+}
+
+/// Queue a rebuild of the node view of `src` into `stage_dir` (see [`rebuilt_view_path`]), so
+/// that the image's next start finds a view instead of mounting without one. One thread runs
+/// the queue at the converter's priority, one build at a time: a build is single-threaded and
+/// CPU-bound, so a second one in parallel would only take a core from the node's workloads. A
+/// stage dir is queued at most once at a time.
+fn rebuild_view_in_background(viewer: &NodeViewer, src: &Path, digest: String, stage_dir: &Path) {
+    static QUEUED: StdMutex<Option<HashSet<PathBuf>>> = StdMutex::new(None);
+    static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<ViewRebuild>> =
+        std::sync::OnceLock::new();
+    let first = QUEUED
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashSet::new)
+        .insert(stage_dir.to_path_buf());
+    if !first {
+        return;
+    }
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ViewRebuild>();
+        // It lives as long as the process, as the death signal of the children it spawns needs.
+        let spawned = std::thread::Builder::new()
+            .name("node-view-rebuild".to_string())
+            .spawn(move || {
+                for job in rx {
+                    rebuild_view(&job);
+                    if let Some(queued) = QUEUED.lock().unwrap().as_mut() {
+                        queued.remove(&job.stage_dir);
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            warn!(error = %e, "cannot start the node view rebuild thread");
+        }
+        tx
+    });
+    let job = ViewRebuild {
+        viewer: viewer.clone(),
+        src: src.to_path_buf(),
+        source_digest: digest,
+        stage_dir: stage_dir.to_path_buf(),
+    };
+    if queue.send(job).is_err()
+        && let Some(queued) = QUEUED.lock().unwrap().as_mut()
+    {
+        queued.remove(stage_dir);
+    }
+}
+
+/// Background node view rebuilds by result: built (`[0]`) and failed or refused (`[1]`).
+static VIEW_REBUILDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Background node view rebuilds so far: (built, failed).
+pub fn view_rebuild_counts() -> (u64, u64) {
+    (
+        VIEW_REBUILDS[0].load(Ordering::Relaxed),
+        VIEW_REBUILDS[1].load(Ordering::Relaxed),
+    )
+}
+
+/// Run one [`ViewRebuild`]: build and check the view in a file of its own, then move it under
+/// [`rebuilt_view_path`] in one rename, so a crash leaves either nothing or a whole view (the
+/// startup sweep removes a scratch dir or temporary file it leaves behind).
+fn rebuild_view(job: &ViewRebuild) {
+    let viewer = NodeViewer {
+        tool: crate::local_accel::LocalAccelConfig {
+            sched: job.viewer.background,
+            ..job.viewer.tool.clone()
+        },
+        ..job.viewer.clone()
+    };
+    let rebuilt = (|| -> Result<bool> {
+        // A start that staged a view meanwhile needs none.
+        if staged_view_is_current(&job.source_digest, &job.stage_dir)? {
+            return Ok(false);
+        }
+        let view = build_checked_view(&viewer, &job.src, job.source_digest.clone(), &job.stage_dir)
+            .map_err(anyhow::Error::new)?;
+        view.file
+            .persist(rebuilt_view_path(&job.stage_dir, &job.source_digest))
+            .map_err(|e| e.error)?;
+        Ok(true)
+    })();
+    match rebuilt {
+        Ok(false) => {}
+        Ok(true) => {
+            VIEW_REBUILDS[0].fetch_add(1, Ordering::Relaxed);
+            info!(source = %job.src.display(), "rebuilt a node view for the image's next start");
+        }
+        Err(e) => {
+            VIEW_REBUILDS[1].fetch_add(1, Ordering::Relaxed);
+            warn!(source = %job.src.display(), error = %format!("{e:#}"), "background node view rebuild failed");
+        }
+    }
 }
 
 /// Build the node view of `src`, whose SHA-256 is `source_digest`, with `viewer` in a scratch
@@ -4272,7 +4446,13 @@ fn build_checked_view(
         ..viewer.tool.clone()
     };
     let size = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-    crate::local_accel::node_view(&tool, src, &output, viewer.cache.node_view_timeout(size))?;
+    crate::local_accel::node_view(
+        &tool,
+        src,
+        &output,
+        viewer.cache.node_view_cpu_limit(size),
+        view_stall(),
+    )?;
     // Everything below reads this process's own copy, never the subprocess's scratch dir.
     let file = take_subprocess_output(&output, stage_dir)
         .map_err(|e| view_error(e, "cannot take the node view"))?;
@@ -4370,6 +4550,11 @@ fn stage_mount_source(
                 view_check(&staged)?.as_bytes(),
             )?;
             atomic_write(&record, view.source_digest.as_bytes())?;
+            // A background rebuild that finished after this start built its view is not needed.
+            match fs::remove_file(rebuilt_view_path(stage_dir, &view.source_digest)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
             Ok(true)
         }
         Err(e) => {
@@ -6022,8 +6207,9 @@ mod tests {
         let mut config = SnapshotterConfig::default();
         config.snapshotter.daemon.startup_timeout_secs = startup;
         config.snapshotter.cache.reopen_timeout_secs = reopen;
-        config.snapshotter.cache.node_view_timeout_secs = 45;
-        config.snapshotter.cache.node_view_timeout_secs_per_mib = 2;
+        // The deprecated aliases of the CPU-limit keys, which they feed.
+        config.snapshotter.cache.node_view_timeout_secs = Some(45);
+        config.snapshotter.cache.node_view_timeout_secs_per_mib = Some(2);
         DaemonSupervisor::new(config)
     }
 
@@ -6048,12 +6234,12 @@ mod tests {
             assert_eq!(supervisor.takeover_budget(), reopen + configured);
             assert_eq!(
                 supervisor.rebuild_budget(&bootstrap),
-                Duration::from_secs(45 + 200 * 2) + reopen + configured
+                Duration::from_secs(45 + 200 * 2) + view_stall() + reopen + configured
             );
             // A record whose bootstrap is gone has no view to build; its start fails fast.
             assert_eq!(
                 supervisor.rebuild_budget(&dir.path().join("missing")),
-                Duration::from_secs(45) + reopen + configured
+                Duration::from_secs(45) + view_stall() + reopen + configured
             );
         }
     }
@@ -6147,6 +6333,7 @@ mod tests {
             stage.join("bootstrap"),
             stage.join(VIEW_SOURCE_RECORD),
             stage.join(VIEW_CHECK_RECORD),
+            rebuilt_view_path(&stage, &"0".repeat(64)),
             stage.join("view.file"),
             stage.join("0123.blob.data"),
             stage.join("bootstrap.view.dir"),
@@ -6255,8 +6442,96 @@ mod tests {
                 nice: 0,
                 sandbox: false,
             },
+            background: crate::local_accel::SchedClass::Normal,
             cache: Default::default(),
         }
+    }
+
+    /// A build that fails for a reason a later run may not meet is run again in the background
+    /// into a file of its own, never into the staged bootstrap a live mount reads, and the next
+    /// start stages that view without building one.
+    #[test]
+    fn a_failed_view_build_is_rebuilt_in_the_background_for_the_next_start() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let texture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/texture/bootstrap");
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        fs::copy(texture.join("rafs-v6-2.2.boot"), &src).unwrap();
+        let stage = dir.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        // Fails on its first run; then writes the fixture's view, and counts its runs.
+        let runs = dir.path().join("runs");
+        let tool = dir.path().join("nydus-image");
+        fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\necho >> '{runs}'\n[ $(wc -l < '{runs}') -eq 1 ] && exit 1\ncp '{view}' \"$3\"\n",
+                runs = runs.display(),
+                view = texture.join("rafs-v6-2.2.view").display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let viewer = viewer(&tool);
+        let run_count = || fs::read_to_string(&runs).map_or(0, |r| r.lines().count());
+
+        let (built, _) = view_rebuild_counts();
+        assert!(!stage_mount_source(&viewer, &src, &stage, true, None).unwrap());
+        let staged = stage.join("bootstrap");
+        let mounted = (
+            fs::read(&staged).unwrap(),
+            fs::metadata(&staged).unwrap().ino(),
+        );
+        let digest = source_digest(&src).unwrap();
+        let rebuilt = rebuilt_view_path(&stage, &digest);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !rebuilt.exists() {
+            assert!(Instant::now() < deadline, "no background rebuild");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(view_rebuild_counts().0 > built);
+        assert_eq!(run_count(), 2);
+        // The staged copy a live mount would read is untouched.
+        assert_eq!(fs::read(&staged).unwrap(), mounted.0);
+        assert_eq!(fs::metadata(&staged).unwrap().ino(), mounted.1);
+        assert!(!stage.join(VIEW_SOURCE_RECORD).exists());
+
+        // The next start stages the rebuilt view and runs no build of its own.
+        assert!(stage_mount_source(&viewer, &src, &stage, true, None).unwrap());
+        assert_eq!(run_count(), 2);
+        assert!(is_staged_from(&src, &stage).unwrap());
+        assert!(!rebuilt.exists());
+        let mut left: Vec<_> = fs::read_dir(&stage)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["bootstrap", VIEW_CHECK_RECORD, VIEW_SOURCE_RECORD]);
+    }
+
+    /// A refusal is a verdict on the image and is not built again in the background.
+    #[test]
+    fn a_refused_view_is_not_rebuilt_in_the_background() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        fs::write(&src, b"bootstrap").unwrap();
+        let runs = dir.path().join("runs");
+        let tool = dir.path().join("nydus-image");
+        fs::write(
+            &tool,
+            format!("#!/bin/sh\necho >> '{}'\nexit 2\n", runs.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = build_view(&viewer(&tool), &src, "0".repeat(64), dir.path())
+            .err()
+            .unwrap();
+        assert!(matches!(err, NodeViewError::Refused(_)), "{err:?}");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 1);
     }
 
     /// The subprocess does not check what it writes, so this process must: a view whose inodes
@@ -6282,7 +6557,7 @@ mod tests {
             Err(NodeViewError::Refused(why)) => {
                 assert!(why.contains("stores other fingerprints"), "{why}")
             }
-            Err(NodeViewError::Failed(e)) => panic!("refused as an I/O error: {e:#}"),
+            Err(e) => panic!("refused as an I/O error: {e:#}"),
             Ok(_) => panic!("an unfingerprinted view was accepted"),
         }
         assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
@@ -6296,6 +6571,11 @@ mod tests {
         let count = |i: usize| node_view_seconds()[i].1.count();
         let (refused, failed) = (count(1), count(2));
         let src = dir.path().join("bootstrap");
+        // Written before anything here spawns: a fork that inherits its write descriptor would
+        // fail its exec with ETXTBSY.
+        let refuse = dir.path().join("refuse");
+        fs::write(&refuse, "#!/bin/sh\nexit 2\n").unwrap();
+        fs::set_permissions(&refuse, fs::Permissions::from_mode(0o755)).unwrap();
         // A viewer that cannot run says nothing about the image.
         let digest = || "0".repeat(64);
         let err = build_view(
@@ -6310,9 +6590,6 @@ mod tests {
         assert!(count(2) > failed);
         // Exit status 2 is the viewer's verdict that the image has no view.
         fs::write(&src, b"bootstrap").unwrap();
-        let refuse = dir.path().join("refuse");
-        fs::write(&refuse, "#!/bin/sh\nexit 2\n").unwrap();
-        fs::set_permissions(&refuse, fs::Permissions::from_mode(0o755)).unwrap();
         let err = build_view(&viewer(&refuse), &src, digest(), dir.path())
             .err()
             .unwrap();

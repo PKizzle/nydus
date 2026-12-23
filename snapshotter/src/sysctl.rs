@@ -1402,6 +1402,23 @@ fn render_retention_metrics(body: &mut String, supervisor: &crate::daemon::Daemo
         cold,
     );
     render_node_view_seconds(body);
+    let (rebuilt, rebuild_failed) = crate::daemon::view_rebuild_counts();
+    body.push_str(
+        "# HELP nydus_snapshotter_node_view_rebuilds_total Node views rebuilt in the background after a failed build, for the image's next start.\n",
+    );
+    body.push_str("# TYPE nydus_snapshotter_node_view_rebuilds_total counter\n");
+    push_labeled_metric(
+        body,
+        "nydus_snapshotter_node_view_rebuilds_total",
+        &[("result", "built")],
+        rebuilt,
+    );
+    push_labeled_metric(
+        body,
+        "nydus_snapshotter_node_view_rebuilds_total",
+        &[("result", "failed")],
+        rebuild_failed,
+    );
     let (reused, built) = crate::daemon::view_staging_counts();
     body.push_str(
         "# HELP nydus_snapshotter_node_views_total Node views staged for fanotify starts: reused as staged or built.\n",

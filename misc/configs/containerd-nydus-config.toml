@@ -63,11 +63,13 @@ borrow = false
 # opens on the cache filesystem are slow (docs/operations.md, "Timeouts of the
 # fanotify path").
 # reopen_timeout_secs = 10
-# Time limit of a node-view build, which blocks an image's first fanotify
-# mount: the base (at least 1 s, default 30) plus seconds per MiB of source
-# bootstrap (0 or more, default 1). Raise them on slow storage or for large views.
-# node_view_timeout_secs = 30
-# node_view_timeout_secs_per_mib = 1
+# CPU time limit of a node-view build, which blocks an image's first fanotify
+# mount: the base (at least 1 s, default 1) plus CPU seconds per started MiB of
+# source bootstrap (0 or more, default 6, measured on a Raspberry Pi 4 at its
+# lowest clock; docs/operations.md, "Timeouts of the fanotify path"). Raise the
+# per-MiB part when large views reach it.
+# node_view_cpu_secs = 1
+# node_view_cpu_secs_per_mib = 6
 
 # Optional cgroup v2 memory controls for the snapshotter and its in-process
 # daemons. The process remains in its systemd service cgroup. memory_high is

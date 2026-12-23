@@ -33,6 +33,12 @@ data:
     {{- if not (kindIs "invalid" .Values.config.reopenTimeoutSecs) }}
     reopen_timeout_secs = {{ int .Values.config.reopenTimeoutSecs }}
     {{- end }}
+    {{- if not (kindIs "invalid" .Values.config.nodeViewCpuSecs) }}
+    node_view_cpu_secs = {{ int .Values.config.nodeViewCpuSecs }}
+    {{- end }}
+    {{- if not (kindIs "invalid" .Values.config.nodeViewCpuSecsPerMib) }}
+    node_view_cpu_secs_per_mib = {{ int .Values.config.nodeViewCpuSecsPerMib }}
+    {{- end }}
     {{- if not (kindIs "invalid" .Values.config.nodeViewTimeoutSecs) }}
     node_view_timeout_secs = {{ int .Values.config.nodeViewTimeoutSecs }}
     {{- end }}
