@@ -16,6 +16,7 @@ data:
     root = {{ .Values.config.root | quote }}
     address = {{ .Values.config.address | quote }}
     fs_driver_policy = "auto"
+    remap_ids = {{ .Values.userNamespaces.remapIds }}
 
     [snapshotter.daemon]
     log_level = {{ .Values.config.logLevel | quote }}

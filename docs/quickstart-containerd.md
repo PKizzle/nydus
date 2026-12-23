@@ -95,6 +95,47 @@ A ready-to-copy version is in
 
 Restart containerd after editing: `sudo systemctl restart containerd`.
 
+### User-namespace pods (`hostUsers: false`)
+
+Without extra configuration, containerd prepares a user-namespaced container by copying the image
+into a new snapshot and chowning every file in it. That happens for every pod, because each gets
+its own ID range, and on a nydus image the copy also reads the whole image through the daemon. To
+have containerd idmap the snapshot's mounts instead, turn on both halves together:
+
+```toml
+# containerd config.toml
+[proxy_plugins.nydus]
+  type = "snapshot"
+  address = "/run/containerd-nydus/containerd-nydus-grpc.sock"
+  capabilities = ["remap-ids"]
+```
+
+```toml
+# snapshotter config.toml
+[snapshotter]
+remap_ids = true
+```
+
+containerd reads the capability from its own config, and the snapshotter cannot announce it. Both
+settings apply to the whole node, so every user-namespaced pod there that uses the nydus
+snapshotter changes at once, plain images included. If they disagree, things break:
+
+- **`remap_ids` without the capability:** containerd still chowns a copy, and the snapshotter
+  then maps the copy a second time. The snapshotter logs an `ERROR` once and counts each such copy
+  in `snapshotter_remap_fallback_total`.
+- **The capability without `remap_ids`:** the container sees the image's own owners through
+  its user namespace. Host root then shows up as the overflow ID, and the container's root
+  cannot write to its rootfs.
+
+Limits:
+
+- Nydus and accelerated images need the fanotify, blockdev or tarfs driver. A FUSE mount cannot
+  be idmapped, so `Prepare` fails with `FailedPrecondition` on fusedev.
+- Plain-overlay images are limited to about 52 layers. containerd idmaps a clone of the
+  directory that holds all the layers, so the lowers must be the full `snapshots/<name>/fs`
+  paths rather than the short `l/` links. Longer chains fail at `Prepare`.
+- The kernel needs idmapped overlay lowers (5.19); the fanotify driver's 6.14 floor covers this.
+
 ## 4. Run the snapshotter
 
 Start the snapshotter **before** containerd needs it. The reference systemd unit is

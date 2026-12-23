@@ -72,6 +72,8 @@ data:
       echo "[proxy_plugins.nydus]"
       echo "  type = \"snapshot\""
       echo "  address = \"$SNAPSHOTTER_ADDRESS\""
+      # Must match the snapshotter's remap_ids, or user-namespaced pods get their IDs mapped twice.
+      if [ "${REMAP_IDS:-false}" = true ]; then echo '  capabilities = ["remap-ids"]'; fi
     }
     emit_runtime() { # $1 cfgver — per-runtime handler (selected by RuntimeClass)
       h="$(cri_runtime_table "$1")"

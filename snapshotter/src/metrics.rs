@@ -60,6 +60,7 @@ pub struct SnapshotterMetrics {
     /// Prepare/View calls refused because their parent chain stacks on a
     /// nydus data layer with no bootstrap vouching for it.
     unapplied_chain_refused_total: AtomicU64,
+    remap_fallback_total: AtomicU64,
     /// The conversion worker, once it exists (auto_zran enabled); its status is rendered as
     /// the `snapshotter_auto_zran_*` families.
     auto_zran: OnceLock<Arc<AutoZranManager>>,
@@ -119,6 +120,7 @@ impl SnapshotterMetrics {
             daemon_release_missing_total: AtomicU64::new(0),
             ambiguous_chain_total: AtomicU64::new(0),
             unapplied_chain_refused_total: AtomicU64::new(0),
+            remap_fallback_total: AtomicU64::new(0),
             auto_zran: OnceLock::new(),
         }
     }
@@ -148,6 +150,13 @@ impl SnapshotterMetrics {
     pub fn record_unapplied_chain_refused(&self) {
         self.unapplied_chain_refused_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count a `<id>-remap` Prepare under `remap_ids`: containerd chowning a
+    /// copy because its proxy-plugin config lacks the `remap-ids`
+    /// capability. Feeds the `snapshotter_remap_fallback_total` counter.
+    pub fn record_remap_fallback(&self) {
+        self.remap_fallback_total.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record the outcome of the latest peer-mirror local self-check. `true`
@@ -342,6 +351,13 @@ impl SnapshotterMetrics {
             out,
             "snapshotter_unapplied_chain_refused_total",
             self.unapplied_chain_refused_total.load(Ordering::Relaxed),
+        );
+        out.push_str("# HELP snapshotter_remap_fallback_total Prepares of a containerd <id>-remap copy while remap_ids is on: containerd's proxy-plugin config lacks capabilities = [\"remap-ids\"].\n");
+        out.push_str("# TYPE snapshotter_remap_fallback_total counter\n");
+        push_metric(
+            out,
+            "snapshotter_remap_fallback_total",
+            self.remap_fallback_total.load(Ordering::Relaxed),
         );
     }
 

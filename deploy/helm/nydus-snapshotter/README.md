@@ -382,6 +382,7 @@ underlying config lives at
 | `containerd.install.enable` | `false` | Opt-in containerd integration installer. |
 | `containerd.install.runtime` | `auto` | `auto`, `k3s`, `rke2`, or `containerd`. |
 | `containerd.install.autoRestart` | `false` | Restart the runtime after writing config (never in `global-default`). |
+| `userNamespaces.remapIds` | `false` | Idmap the mounts of `hostUsers: false` pods instead of letting containerd chown a copy of the image. The installer adds `capabilities = ["remap-ids"]` to the proxy plugin; without it, add that line yourself. See [User-namespace pods](../../../docs/quickstart-containerd.md#user-namespace-pods-hostusers-false). |
 
 ## Limitations
 

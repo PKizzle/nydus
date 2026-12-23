@@ -201,6 +201,13 @@ runtimeClass:
   name: nydus
   handler: nydus     # must match the containerd runtime handler name in your node-prep config
 
+# User-namespace pods (`hostUsers: false`). remapIds turns on the snapshotter's `remap_ids`, and
+# the containerd installer (containerd.install.enable) also writes `capabilities = ["remap-ids"]`
+# into the proxy plugin. The two must agree, so without the installer add that line to the node's
+# containerd config yourself. Nydus images then need the fanotify, blockdev or tarfs driver.
+userNamespaces:
+  remapIds: false
+
 # How the nydus snapshotter is selected for workloads:
 #   runtime-handler -> a containerd `nydus` runtime handler with snapshotter=nydus, picked per-pod
 #                      via `runtimeClassName: nydus` (isolated; default snapshotter untouched).
