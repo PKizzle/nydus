@@ -1,64 +1,79 @@
 #!/usr/bin/env bash
 # Boots fresh VMs in a loop for BUDGET seconds, each running one of the steps that hung in CI, and
 # keeps the log of every run that did not pass. Prints one RESULT line per VM.
-#   KIND=e2e|unmount|folio|control  E=<dir with bin/, registry/, tests/>  VMLINUZ  RUNNER_TEMP
-#   LEG=<name>  VM_ARGS=<more vng args>  STORAGE=virtiofs|local  OLD_STUB=1  CPUS=4
+#   KIND=e2e|copy  E=<dir with bin/, bin-<version>/, registry/>  LEG=<name>  VMLINUZ  RUNNER_TEMP
+#   VARIANTS="base v3.6.4 ...": takes turns between them, so that they share hosts and time:
+#     base     this branch's build, image and binaries on 9p, 4 vCPUs, as in CI
+#     v<x>     the binaries of that release in E/bin-v<x>
+#     no9p     image on a guest tmpfs, binaries read through the root virtiofs
+#     cpu1, idlepoll, force9p   one vCPU; idle=poll; the root file system on 9p as well
+# KIND=copy uses no nydus: it makes and mounts the loop image and copies the binaries, five times.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT="$RUNNER_TEMP/out"; W="$RUNNER_TEMP/w"; mkdir -p "$OUT" "$W/d"
-HT="$HERE/hang-timeout.sh"
 case $KIND in
-  e2e) guest=300 host=420 mem=6G cpus=4 pass='==== CONTAINERD E2E: PASS ====' ;;
-  unmount) guest=45 host=130 mem=6G cpus=4 pass='==== RELEASE-UNMOUNT: PASS ====' ;;
-  folio) guest=30 host=110 mem=1G cpus=2 pass='live source padded in place' ;;
-  control) guest=45 host=130 mem=6G cpus=4 pass='==== CONTROL: PASS ====' ;;
+  e2e) guest=180 host=310 pass='==== CONTAINERD E2E: PASS ====' ;;
+  copy) guest=60 host=170 pass='==== COPY: PASS ====' ;;
   *) echo "unknown KIND $KIND"; exit 1 ;;
 esac
-cpus=${CPUS:-$cpus}
-# $1 is the registry storage of this VM.
-cat > "$W/guest.sh" <<EOF
+# $1 is the variant, $2 the registry storage of this VM, $3 the binaries. Kept off the 9p share.
+cat > "$HERE/hang-guest.sh" <<EOF
 echo "guest up, \$(uname -r), clocksource \$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource), cpus \$(nproc)"
-grep -H . /proc/sys/fs/fanotify/*watchdog* /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null
 modprobe erofs
-D='$W/d'
-if [ '$STORAGE' = local ]; then D=/run/hang-local; mkdir -p \$D; mount -t tmpfs -o size=5G none \$D; fi
-export HANG_MAX=45 RECON_PASS_SECONDS=1 OLD_STUB='${OLD_STUB:-}' IMG=\$D/ext4.img
+D='$W/d' BIN=\$3
+if [ "\$1" = no9p ]; then
+  D=/run/hang-local; mkdir -p \$D /run/root; mount -t tmpfs -o size=5G none \$D
+  mount --bind / /run/root; BIN=/run/root\$3
+fi
+echo "image on \$(stat -f -c %T \$D), binaries on \$(stat -f -c %T \$BIN)"
+export HANG_MAX=45 IMG=\$D/ext4.img
 cd '$HERE/../..'
 if [ '$KIND' = e2e ]; then
-  BIN_DIR='$E/bin' REGISTRY_DIR="\$1" LOGS=\$D/logs bash misc/fanotify/containerd-e2e.sh
+  BIN_DIR="\$BIN" REGISTRY_DIR="\$2" LOGS=\$D/logs bash misc/fanotify/containerd-e2e.sh
 else
-  truncate -s 0 \$IMG; truncate -s 4G \$IMG; mkfs.ext4 -q -F \$IMG
-  mkdir -p /var/tmp/m; mount -o loop \$IMG /var/tmp/m
-  case '$KIND' in
-    folio) '$E/tests/erofs_folio_probe' /var/tmp/m '$E/tests/demo.erofs' ;;
-    unmount)
-      printf '%s\n' '#!/bin/sh' 'while [ "\$1" != "--lib" ]; do shift; done; test=\$2; shift 3' \
-        'exec $E/tests/snapshotter-tests "\$test" "\$@"' > /var/tmp/m/cargo
-      chmod +x /var/tmp/m/cargo
-      CARGO=/var/tmp/m/cargo NYDUS_IMAGE='$E/bin/nydus-image' ROOT=/var/tmp/m/r \
-        bash misc/fanotify/release-unmount-test.sh ;;
-    control) python3 misc/fanotify/hang-control.py /var/tmp/m ;;
-  esac
+  mkdir -p /run/m /run/bin
+  for round in 1 2 3 4 5; do
+    truncate -s 0 \$IMG; truncate -s 4G \$IMG; mkfs.ext4 -q -F \$IMG; mount -o loop \$IMG /run/m
+    echo "round \$round mounted at \$(cut -d' ' -f1 /proc/uptime)"
+    for b in containerd-nydus nydus-image nydusify containerd containerd-shim-runc-v2 ctr nerdctl registry; do
+      install -m 755 "\$BIN/\$b" /run/bin/ && install -m 755 "\$BIN/\$b" /run/m/ || exit 1
+    done
+    sync -f /run/m; umount /run/m
+    echo "round \$round done at \$(cut -d' ' -f1 /proc/uptime)"
+  done && echo '==== COPY: PASS ===='
 fi
 echo "== kernel warnings"
-dmesg | grep -iE 'stall|blocked for more|hung|watchdog|clocksource|unstable|lost|respond|WARNING|BUG' |
-  grep -viE 'NMI watchdog|Command line' | head -40
+dmesg | grep -iE 'detected stall|blocked for more|failed to respond|read timed out|unstable' | head -40
 EOF
-steal() { awk '/^cpu /{print $9}' /proc/stat; }
-s0=$(steal); i=0; end=$((SECONDS + BUDGET))
+i=0; read -ra variants <<<"$VARIANTS"; end=$((SECONDS + BUDGET))
 while [ $SECONDS -lt $end ]; do
-  i=$((i + 1)); t=$SECONDS; log="$W/current.log"; registry="$W/registry-$i"
+  i=$((i + 1)); t=$SECONDS; log="$W/current.log"; registry="$W/registry-$i"; : > "$log"
+  v=${variants[$(((i - 1) % ${#variants[@]}))]}; bin="$E/bin"; cpus=4 args=()
+  case $v in
+    v*) bin="$E/bin-$v" ;;
+    cpu1) cpus=1 ;;
+    idlepoll) args=(--append idle=poll) ;;
+    force9p) args=(--force-9p) ;;
+  esac
   [ "$KIND" != e2e ] || cp -R "$E/registry" "$registry"
-  # shellcheck disable=SC2086
-  "$HERE/vm-run.sh" $host --cpus "$cpus" --memory $mem ${VM_ARGS:-} \
+  mkdir -p "$W/tmp-$i"
+  "$HERE/hang-queues.sh" "$log" "$W/tmp-$i" > "$W/tmp-$i.queues" 2>&1 & watcher=$!
+  # A pipe, because QEMU opens stdout and stderr by path and the two would overwrite each other.
+  TMPDIR="$W/tmp-$i" "$HERE/vm-run.sh" $host --cpus $cpus --memory 6G "${args[@]}" \
     --append log_buf_len=4M --append sysctl.kernel.hung_task_timeout_secs=20 \
     --append rcupdate.rcu_cpu_stall_timeout=15 --append sysctl.fs.fanotify.watchdog_timeout=10 \
-    --exec "bash $HT $guest bash $W/guest.sh $registry" < /dev/null > "$log" 2>&1
-  rc=$?; r=FAIL
-  if grep -q '^==== HANG: no end' "$log"; then r=HANG; elif grep -qF "$pass" "$log"; then r=pass; fi
-  warn=$(sed -n '/^== kernel warnings/,$p' "$log" | grep -ciE 'stall|blocked for more|respond')
-  echo "RESULT leg=$LEG kind=$KIND i=$i $r rc=$rc secs=$((SECONDS - t)) warnings=$warn"
-  # The first log is kept as a sample of a passing run.
-  if [ $r != pass ] || [ "$warn" != 0 ] || [ $i = 1 ]; then cp "$log" "$OUT/$LEG-$i-$r.log"; fi
+    --exec "env HANG_STRESS=1 bash $HERE/hang-timeout.sh $guest bash $HERE/hang-guest.sh $v $registry $bin" \
+    < /dev/null 2>&1 | cat >> "$log"
+  rc=${PIPESTATUS[0]}; r=FAIL
+  hung=$(grep -a -m1 '^==== HANG: no end' "$log" | cut -c1-150)
+  if [ -n "$hung" ]; then r=HANG; wait $watcher; else kill $watcher; grep -aqF "$pass" "$log" && r=pass; fi
+  warn=$(sed -n '/^== kernel warnings/,$p' "$log" | grep -acE 'stall|blocked|respond')
+  clock=$(sed -n '/^== kernel warnings/,$p' "$log" | grep -ac 'read timed out')
+  echo "RESULT leg=$LEG kind=$KIND v=$v i=$i $r rc=$rc secs=$((SECONDS - t)) warnings=$warn clock=$clock $hung"
+  # The first log of each variant is kept as a sample of a passing run.
+  if [ $r != pass ] || [ "$warn" != 0 ] || [ $i -le ${#variants[@]} ]; then
+    cp "$log" "$OUT/$LEG-$i-$v-$r.log"
+    [ $r != HANG ] || cp "$W/tmp-$i.queues" "$OUT/$LEG-$i-$v-$r.queues"
+  fi
 done
-echo "SUMMARY leg=$LEG vms=$i steal_ticks=$(($(steal) - s0))"
+echo "SUMMARY leg=$LEG vms=$i"

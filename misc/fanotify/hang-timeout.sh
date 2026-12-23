@@ -41,11 +41,14 @@ dump() {
     for _ in {1..30}; do kill -0 "$cmd" 2>/dev/null || break; sleep 1; done
     tail -n 1500 "$HANG_VM/console"
   else
+    # hang-queues.sh reads QEMU's queues on the host meanwhile; the dump's own I/O may end the stall.
+    [ -z "${HANG_STRESS:-}" ] || { cat /proc/interrupts; sleep 10; }
     dump_tasks
     echo "== end of dmesg, with sysrq-w (blocked tasks) and sysrq-l (CPU backtraces)"
     echo w > /proc/sysrq-trigger; echo l > /proc/sysrq-trigger; sleep 1
     dmesg | tail -n 500
   fi
+  if [ -n "${HANG_STRESS:-}" ]; then echo "== again, after the dump"; cat /proc/interrupts; dump_tasks; fi
   echo "==== HANG: end of dump ===="
 }
 

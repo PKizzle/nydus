@@ -63,6 +63,19 @@ jobs:
         done
         docker rm -f e2e-registry
         sudo chown -R "$(id -u):$(id -g)" "$E/registry"
+        while read -r v sha; do
+          mkdir -p "$RUNNER_TEMP/rel-$v" "$E/bin-$v"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/rel-$v.tgz" \
+            "https://github.com/PKizzle/nydus/releases/download/$v/nydus-static-$v-linux-amd64.tgz"
+          echo "$sha  $RUNNER_TEMP/rel-$v.tgz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/rel-$v.tgz" -C "$RUNNER_TEMP/rel-$v"
+          cp "$E"/bin/* "$E/bin-$v/"
+          for b in containerd-nydus nydus-image nydusify; do cp "$RUNNER_TEMP/rel-$v/nydus-static/$b" "$E/bin-$v/"; done
+        done <<'END'
+        v3.6.5 4d05515329fbda95cceaaf00fb81f1a2866a2e2692b34d1d4506740462cae057
+        v3.6.4 e598cb35413bcd6584838229a035b233f1e34172c51802789850a5d11720f286
+        v3.6.2 b86de0fb3add21b6dba0785250062fe0a850853cb818243cf18c8df4eb30a030
+        END
         tar -C "$RUNNER_TEMP" --zstd -cf "$RUNNER_TEMP/e2e.tar.zst" e2e
     - uses: actions/upload-artifact@v6
       with:
@@ -81,18 +94,18 @@ jobs:
       max-parallel: 12
       matrix:
         include:
-        - {leg: e2e-base, n: 1, kind: e2e}
-        - {leg: e2e-base, n: 2, kind: e2e}
-        - {leg: e2e-base, n: 3, kind: e2e}
-        - {leg: e2e-base, n: 4, kind: e2e}
-        - {leg: e2e-oldstub, n: 1, kind: e2e, old_stub: 1}
-        - {leg: e2e-oldstub, n: 2, kind: e2e, old_stub: 1}
-        - {leg: e2e-localdisk, n: 1, kind: e2e, storage: local}
-        - {leg: e2e-localdisk, n: 2, kind: e2e, storage: local}
-        - {leg: unmount, n: 1, kind: unmount}
-        - {leg: folio, n: 1, kind: folio}
-        - {leg: folio-nokvmclock, n: 1, kind: folio, vm_args: "--append no-kvmclock --append lapic=notscdeadline"}
-        - {leg: control, n: 1, kind: control}
+        - {leg: copy, n: 1, kind: copy, variants: "base no9p cpu1 idlepoll force9p"}
+        - {leg: copy, n: 2, kind: copy, variants: "base no9p cpu1 idlepoll force9p"}
+        - {leg: copy, n: 3, kind: copy, variants: "base no9p cpu1 idlepoll force9p"}
+        - {leg: copy, n: 4, kind: copy, variants: "base no9p cpu1 idlepoll force9p"}
+        - {leg: versions, n: 1, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
+        - {leg: versions, n: 2, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
+        - {leg: versions, n: 3, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
+        - {leg: versions, n: 4, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
+        - {leg: versions, n: 5, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
+        - {leg: versions, n: 6, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
+        - {leg: versions, n: 7, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
+        - {leg: versions, n: 8, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
     env:
       KERNEL_URL: https://kernel.ubuntu.com/mainline/v7.3.10/amd64
       KERNEL_IMAGE_DEB: linux-image-unsigned-7.3.10-070310-generic_7.3.10-070310.202612191443_amd64.deb
@@ -133,10 +146,8 @@ jobs:
       env:
         KIND: ${{ matrix.kind }}
         LEG: ${{ matrix.leg }}
-        VM_ARGS: ${{ matrix.vm_args }}
-        STORAGE: ${{ matrix.storage || 'virtiofs' }}
-        OLD_STUB: ${{ matrix.old_stub }}
-        BUDGET: 2400
+        VARIANTS: ${{ matrix.variants }}
+        BUDGET: 3000
       run: |
         tar -C "$RUNNER_TEMP" --zstd -xf "$RUNNER_TEMP/e2e.tar.zst"
         E="$RUNNER_TEMP/e2e" bash misc/fanotify/hang-stress.sh
