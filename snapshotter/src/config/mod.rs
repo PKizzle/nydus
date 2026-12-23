@@ -47,6 +47,13 @@ pub struct SnapshotterSection {
     /// Clean up state on graceful shutdown.
     #[serde(default)]
     pub cleanup_on_close: bool,
+    /// Idmap the mounts of user-namespaced containers (`hostUsers: false`)
+    /// from the `containerd.io/snapshot/{uid,gid}mapping` labels instead of
+    /// letting containerd chown a copy of the image. Turn it on together with
+    /// `capabilities = ["remap-ids"]` in containerd's
+    /// `[proxy_plugins.nydus]` entry, never alone.
+    #[serde(default)]
+    pub remap_ids: bool,
 
     #[serde(default)]
     pub daemon: DaemonConfig,
@@ -125,6 +132,7 @@ impl Default for SnapshotterSection {
             root: default_root(),
             address: default_address(),
             cleanup_on_close: false,
+            remap_ids: false,
             daemon: DaemonConfig::default(),
             fs_driver_policy: FsDriverSelectionPolicy::default(),
             fs_drivers: default_fs_drivers(),
