@@ -234,9 +234,13 @@ tag, no pushed artifact, `original:tag` is served faster than the original. Mech
    index blobs. `targz-ref` sniffs each layer: gzip gets zran contexts, uncompressed tar is
    referenced directly, and zstd gets zran-layout contexts with empty dictionaries that start at
    zstd frame boundaries (the blob records `compressor = zstd`). zstd cannot resume inside a frame,
-   so a context larger than `RAFS_MAX_CHUNK_SIZE` (single-frame layers) is served by a per-blob
-   forward decoding cursor (`ZstdStreamCursor`) instead of being read into memory; a read behind
-   the cursor restarts at the frame start.
+   so a context larger than `RAFS_MAX_CHUNK_SIZE` (single-frame layers) is served by forward
+   decoding cursors (`ZstdStreamCursor`) instead of being read into memory: a per-blob
+   `ZstdCursorPool` continues the idle cursor nearest below a read and starts more, up to
+   `[snapshotter.daemon] threads` per blob, only while memory pressure is low (PSI through
+   systemd's `MEMORY_PRESSURE_WATCH` or the cgroup's `memory.pressure`,
+   `snapshotter/src/memory_pressure.rs`); a pressure event releases idle extras. A read behind
+   every cursor restarts one at the frame start.
    Each `create` gets the layer's config diff ID (`--diff-id`) and fails unless the stream it
    indexes decompresses to exactly that tar, so the artifact holds the chain's content.
 3. The artifact is served on demand through the fanotify path (compressed ranges decoded lazily into

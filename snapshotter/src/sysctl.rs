@@ -1378,6 +1378,31 @@ fn render_zstd_cursor_metrics(body: &mut String) {
         body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
         push_metric(body, name, value);
     }
+    let name = "nydus_snapshotter_zstd_cursor_bytes";
+    body.push_str(&format!(
+        "# HELP {name} Memory held by the decoders of large zstd contexts.\n# TYPE {name} gauge\n"
+    ));
+    push_metric(
+        body,
+        name,
+        nydus_utils::compress::zstd_frames::cursor_memory(),
+    );
+    let (released, refused) = nydus_utils::compress::zstd_frames::pressure_counters();
+    for (name, help, value) in [
+        (
+            "nydus_snapshotter_zstd_cursors_released_on_pressure_total",
+            "Idle decoders beyond a blob's first released when memory pressure was signalled.",
+            released,
+        ),
+        (
+            "nydus_snapshotter_zstd_cursors_refused_under_pressure_total",
+            "Decoders beyond a blob's first not started because memory pressure was high.",
+            refused,
+        ),
+    ] {
+        body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
+        push_metric(body, name, value);
+    }
 }
 
 /// Stage retention: starts, view staging and evictions always; the gauges once a retention pass
@@ -1958,12 +1983,16 @@ mod tests {
         for name in [
             "nydus_snapshotter_zstd_cursor_restarts_total",
             "nydus_snapshotter_zstd_cursor_skipped_bytes_total",
+            "nydus_snapshotter_zstd_cursors_released_on_pressure_total",
+            "nydus_snapshotter_zstd_cursors_refused_under_pressure_total",
         ] {
             assert!(
                 body.contains(&format!("# TYPE {name} counter\n{name} ")),
                 "{name}"
             );
         }
+        let name = "nydus_snapshotter_zstd_cursor_bytes";
+        assert!(body.contains(&format!("# TYPE {name} gauge\n{name} ")));
     }
 
     fn test_controller(root: PathBuf) -> SystemController {

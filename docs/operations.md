@@ -316,8 +316,8 @@ Buckets are 1 s to 30 min.
 ## zstd decoding restarts
 
 A zstd layer with frames larger than a chunk batch (typically a single-frame layer) is decoded
-by a forward-only cursor per blob; a read behind the cursor starts again at the frame start. The
-sysctl `/metrics` endpoint reports, process-wide:
+by forward-only cursors; a read behind every cursor of its blob starts one again at the frame
+start. The sysctl `/metrics` endpoint reports, process-wide:
 
 | Metric | Type | Meaning |
 |---|---|---|
@@ -326,6 +326,30 @@ sysctl `/metrics` endpoint reports, process-wide:
 
 Restarts mean such a layer is read out of order, and the skipped bytes are what that costs in
 decoding.
+
+Each blob keeps a pool of such cursors. A read continues the idle cursor nearest below its
+offset. Without one it starts another cursor, up to `[snapshotter.daemon] threads` per blob
+(default 4, the reads of one image that can be in flight at once), while the snapshotter's memory
+pressure is low; otherwise it restarts its own least recently used cursor. Each blob gets its
+first cursor regardless. A cursor holds about its frame's window (2 MiB at zstd level 3, 8 MiB at
+level 19, up to 128 MiB) plus a 1 MiB input buffer; `nydus_snapshotter_zstd_cursor_bytes` is
+what they hold together.
+
+Memory pressure comes from the kernel's PSI. Under systemd (254 or later) the snapshotter follows
+systemd's memory pressure protocol (`MEMORY_PRESSURE_WATCH`, see
+[systemd.io/PRESSURE](https://systemd.io/PRESSURE)), which the shipped units enable with
+`MemoryPressureWatch=yes`; `MemoryPressureThresholdSec=` sets the threshold (systemd's default is
+200 ms of stall per 2 s window). Without systemd it registers that same default trigger on its own
+cgroup's `memory.pressure`. Each pressure event releases every idle cursor beyond each blob's
+first (`nydus_snapshotter_zstd_cursors_released_on_pressure_total`), and until a whole window
+passes without an event no blob starts another
+(`nydus_snapshotter_zstd_cursors_refused_under_pressure_total`). Without PSI (cgroup v1, a kernel
+without it, or `MEMORY_PRESSURE_WATCH=/dev/null`), the snapshotter logs `memory pressure is
+unavailable` once and starts cursors beyond a blob's first only within `[snapshotter.cache]
+zstd_cursor_memory`, an optional cap on the bytes all cursors hold (`"64Mi"`, or `"max"`; unset:
+none, so no cursors beyond the first). The cap also applies when pressure is followed; when it is
+reached, a blob first frees the least recently used idle cursor of another blob that has more than
+one.
 
 ## Waiting on another reader's fill
 

@@ -51,6 +51,8 @@ pub(crate) mod go_json;
 pub mod grpc;
 pub mod layout;
 pub mod local_accel;
+#[cfg(target_os = "linux")]
+pub mod memory_pressure;
 pub mod metrics;
 #[cfg(feature = "migrate")]
 pub mod migrate;

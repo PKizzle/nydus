@@ -13,11 +13,13 @@
 //! where the current frame started, and [`ZstdFrameGenerator`] turns chunk boundaries into
 //! [`ZranContext`] records whose dictionary is empty. Multi-frame layers (zstd:chunked, the
 //! seekable format) get small contexts; a single-frame layer gets one context spanning the
-//! layer, which [`ZstdStreamCursor`] serves by decoding forward.
+//! layer, which [`ZstdStreamCursor`] serves by decoding forward, and a [`ZstdCursorPool`] keeps
+//! several such cursors per blob so readers at different offsets do not restart each other.
 
 use std::io::{self, Read};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use zstd::zstd_safe::{DCtx, DParameter, InBuffer, OutBuffer, get_error_name};
@@ -28,6 +30,206 @@ const INPUT_BUF_SIZE: usize = 64 * 1024;
 
 /// Largest window accepted, as `log2`: libzstd's default limit for streaming decoders.
 const WINDOW_LOG_MAX: u32 = 27;
+
+static CURSOR_RESTARTS: AtomicU64 = AtomicU64::new(0);
+static CURSOR_SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// [`ZstdStreamCursor`] totals of this process: reads behind the cursor's position in its own
+/// context, which decode that context again from its start, and decompressed bytes decoded only
+/// to reach a read's offset.
+pub fn stream_cursor_counters() -> (u64, u64) {
+    (
+        CURSOR_RESTARTS.load(Ordering::Relaxed),
+        CURSOR_SKIPPED_BYTES.load(Ordering::Relaxed),
+    )
+}
+
+/// Bytes held by the cursors of this process.
+static CURSOR_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// How many cursors one blob may have, and the optional cap on all cursors' memory.
+static CURSOR_LIMITS: OnceLock<CursorLimits> = OnceLock::new();
+/// Every live pool, so a pool short of budget can free another pool's least recently used one,
+/// and memory pressure can release idle cursors.
+static POOLS: Mutex<Vec<Weak<PoolInner>>> = Mutex::new(Vec::new());
+/// The memory pressure the process's pools follow.
+static PRESSURE: MemoryPressure = MemoryPressure::new();
+static PRESSURE_RELEASES: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// Limits on the [`ZstdCursorPool`]s of a process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorLimits {
+    /// Most bytes the cursors of all blobs may hold before a pool stops adding cursors beyond its
+    /// first; `None` for no byte cap. Without a [`MemoryPressure`] monitor, a pool adds cursors
+    /// beyond its first only within this cap.
+    pub budget: Option<u64>,
+    /// Most cursors one blob may have: the reads of one image that can be in flight at once,
+    /// which is its daemon's worker threads. More could not all be in use together.
+    pub per_blob: usize,
+}
+
+impl CursorLimits {
+    /// `per_blob` cursors per blob (at least one) and no byte cap.
+    pub fn new(per_blob: usize) -> Self {
+        Self {
+            budget: None,
+            per_blob: per_blob.max(1),
+        }
+    }
+
+    /// Without configuration: one cursor per CPU per blob, since no more reads than that decode
+    /// at once.
+    fn unconfigured() -> Self {
+        Self::new(std::thread::available_parallelism().map_or(1, |n| n.get()))
+    }
+}
+
+/// Set the process's cursor limits; only the first call has an effect, and it must come before
+/// the first read. Returns whether it took effect.
+pub fn set_cursor_limits(limits: CursorLimits) -> bool {
+    CURSOR_LIMITS.set(limits).is_ok()
+}
+
+fn cursor_limits() -> CursorLimits {
+    *CURSOR_LIMITS.get_or_init(CursorLimits::unconfigured)
+}
+
+/// The bytes the process's cursors hold.
+pub fn cursor_memory() -> u64 {
+    CURSOR_BYTES.load(Ordering::Relaxed) as u64
+}
+
+/// Process totals of the pools' response to memory pressure: cursors released when it was
+/// signalled, and cursors beyond a blob's first refused while it lasted.
+pub fn pressure_counters() -> (u64, u64) {
+    (
+        PRESSURE_RELEASES.load(Ordering::Relaxed),
+        PRESSURE_REFUSALS.load(Ordering::Relaxed),
+    )
+}
+
+/// Memory pressure as a monitor reports it, for example systemd's memory pressure protocol or a
+/// PSI trigger on the process's cgroup. A pool adds cursors beyond a blob's first only while no
+/// event has arrived within the last trigger window, and an event releases every idle cursor
+/// beyond a blob's first.
+pub struct MemoryPressure {
+    /// The monitor's trigger window in milliseconds; 0 while no monitor runs.
+    window_ms: AtomicU64,
+    /// When the last event arrived, in milliseconds after [`Self::epoch`] plus one; 0 for none.
+    last_event: AtomicU64,
+}
+
+impl MemoryPressure {
+    const fn new() -> Self {
+        Self {
+            window_ms: AtomicU64::new(0),
+            last_event: AtomicU64::new(0),
+        }
+    }
+
+    fn epoch() -> Instant {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        *EPOCH.get_or_init(Instant::now)
+    }
+
+    fn now_ms() -> u64 {
+        Self::epoch().elapsed().as_millis() as u64 + 1
+    }
+
+    /// Whether pressure is low: `None` without a monitor, otherwise whether no event arrived
+    /// within the last window. The kernel signals a PSI trigger at most once per window while the
+    /// stall stays above its threshold, so an event that recent means the pressure lasts.
+    fn is_low(&self) -> Option<bool> {
+        let window = self.window_ms.load(Ordering::Relaxed);
+        if window == 0 {
+            return None;
+        }
+        let last = self.last_event.load(Ordering::Relaxed);
+        Some(last == 0 || Self::now_ms().saturating_sub(last) > window)
+    }
+
+    /// Record that a monitor runs with trigger `window`.
+    fn start(&self, window: std::time::Duration) {
+        self.window_ms
+            .store((window.as_millis() as u64).max(1), Ordering::Relaxed);
+    }
+
+    /// Record an event and release the idle cursors beyond each blob's first; returns how many.
+    fn signal(&'static self) -> usize {
+        self.last_event.store(Self::now_ms(), Ordering::Relaxed);
+        let pools: Vec<Arc<PoolInner>> = POOLS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|p| std::ptr::eq(p.pressure, self))
+            .collect();
+        let mut released = 0;
+        for pool in &pools {
+            let mut state = pool.state.lock().unwrap();
+            // A blob keeps one cursor: one in use, or else its most recently used free one.
+            let keep = usize::from(state.checked_out == 0);
+            state.free.sort_by_key(|f| std::cmp::Reverse(f.1));
+            let keep = keep.min(state.free.len());
+            let idle = state.free.split_off(keep);
+            drop(state);
+            released += idle.len();
+        }
+        PRESSURE_RELEASES.fetch_add(released as u64, Ordering::Relaxed);
+        released
+    }
+}
+
+/// Start following memory pressure from a monitor whose trigger window is `window`. Call
+/// [`memory_pressure_event`] for each of its events.
+pub fn start_memory_pressure(window: std::time::Duration) {
+    PRESSURE.start(window);
+}
+
+/// Stop following memory pressure, when its monitor can no longer report it: pools then add
+/// cursors beyond a blob's first only within the byte cap.
+pub fn stop_memory_pressure() {
+    PRESSURE.window_ms.store(0, Ordering::Relaxed);
+}
+
+/// A memory pressure event: idle cursors beyond each blob's first are released, and no more are
+/// added until the pressure has been low for a trigger window. Returns how many were released.
+pub fn memory_pressure_event() -> usize {
+    PRESSURE.signal()
+}
+
+/// A cursor's share of [`CURSOR_BYTES`], returned when dropped.
+struct Charge(usize);
+
+impl Charge {
+    /// Charge `bytes` whatever the budget.
+    fn force(bytes: usize) -> Self {
+        CURSOR_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        Charge(bytes)
+    }
+
+    /// Charge `bytes` if `budget` has room for them.
+    fn within_budget(bytes: usize, budget: usize) -> Option<Self> {
+        CURSOR_BYTES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&total| total <= budget)
+            })
+            .ok()
+            .map(|_| Charge(bytes))
+    }
+
+    fn set(&mut self, bytes: usize) {
+        CURSOR_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        CURSOR_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+        self.0 = bytes;
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        CURSOR_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
 
 /// Whether `buf` starts with a zstd frame or a zstd skippable frame.
 pub fn is_zstd_magic(buf: &[u8]) -> bool {
@@ -344,18 +546,6 @@ pub fn decompress_context(input: &[u8], output: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-static CURSOR_RESTARTS: AtomicU64 = AtomicU64::new(0);
-static CURSOR_SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
-
-/// [`ZstdStreamCursor`] totals of this process: reads behind the cursor's position in its own
-/// context, which decode that context again from its start, and decompressed bytes decoded only to reach a read's offset.
-pub fn stream_cursor_counters() -> (u64, u64) {
-    (
-        CURSOR_RESTARTS.load(Ordering::Relaxed),
-        CURSOR_SKIPPED_BYTES.load(Ordering::Relaxed),
-    )
-}
-
 /// A forward-only decoding position inside one zstd context, for contexts too large to decode
 /// in memory at once. Reads at or after the position continue from it; earlier reads restart
 /// at the context start.
@@ -370,13 +560,18 @@ pub struct ZstdStreamCursor {
     input: Vec<u8>,
     in_start: usize,
     in_end: usize,
-    scratch: Vec<u8>,
+    /// This cursor's share of the process's cursor memory, measured after its first decode step,
+    /// when libzstd has allocated the window the frame header asks for.
+    charge: Charge,
+    measured: bool,
+    /// Where the measured size is published, for the pool's budget checks.
+    size: Arc<AtomicUsize>,
 }
 
 impl ZstdStreamCursor {
     const READ_SIZE: usize = 1024 * 1024;
 
-    fn new(ctx: &ZranContext) -> io::Result<Self> {
+    fn new(ctx: &ZranContext, charge: Charge, size: Arc<AtomicUsize>) -> io::Result<Self> {
         // The context comes from blob metadata, which is not validated before it gets here.
         let ctx_in_end = ctx
             .in_offset
@@ -396,7 +591,9 @@ impl ZstdStreamCursor {
             input: vec![0u8; Self::READ_SIZE],
             in_start: 0,
             in_end: 0,
-            scratch: vec![0u8; Self::READ_SIZE],
+            charge,
+            measured: false,
+            size,
         })
     }
 
@@ -416,7 +613,7 @@ impl ZstdStreamCursor {
             if Self::is_restart(cursor.as_ref(), ctx, offset) {
                 CURSOR_RESTARTS.fetch_add(1, Ordering::Relaxed);
             }
-            *cursor = Some(Self::new(ctx)?);
+            *cursor = Some(Self::new(ctx, Charge::force(0), Arc::default())?);
         }
         let this = cursor.as_mut().unwrap();
         let result = this.read_forward(offset, output, &mut read_at);
@@ -439,17 +636,15 @@ impl ZstdStreamCursor {
         output: &mut [u8],
         read_at: &mut impl FnMut(&mut [u8], u64) -> io::Result<usize>,
     ) -> io::Result<()> {
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let mut skipped = Ok(());
-        while skipped.is_ok() && self.out_pos < offset {
-            let want = ((offset - self.out_pos) as usize).min(scratch.len());
-            skipped = self.decode_into(&mut scratch[..want], read_at);
-            if skipped.is_ok() {
+        if self.out_pos < offset {
+            // Allocated per skip rather than held, so an idle cursor does not keep it.
+            let mut scratch = vec![0u8; ((offset - self.out_pos) as usize).min(Self::READ_SIZE)];
+            while self.out_pos < offset {
+                let want = ((offset - self.out_pos) as usize).min(scratch.len());
+                self.decode_into(&mut scratch[..want], read_at)?;
                 CURSOR_SKIPPED_BYTES.fetch_add(want as u64, Ordering::Relaxed);
             }
         }
-        self.scratch = scratch;
-        skipped?;
         self.decode_into(output, read_at)
     }
 
@@ -488,9 +683,248 @@ impl ZstdStreamCursor {
             self.in_start += consumed;
             filled += produced;
             self.out_pos += produced as u64;
+            if !self.measured {
+                self.measured = true;
+                let bytes = self.dctx.sizeof() + self.input.capacity();
+                self.charge.set(bytes);
+                self.size.store(bytes, Ordering::Relaxed);
+            }
         }
         Ok(())
     }
+}
+
+/// The [`ZstdStreamCursor`]s of one blob. A read continues the free cursor nearest below its
+/// offset; without one it starts a new cursor while the blob has fewer than
+/// [`CursorLimits::per_blob`], memory pressure is low (see [`MemoryPressure`]) and the optional
+/// byte cap allows, and otherwise restarts the pool's least recently used one. A blob's first cursor is created
+/// whatever the budget, so a pool never holds less than the single cursor it replaces. Each
+/// cursor has one reader at a time; readers of different offsets decode in parallel.
+pub struct ZstdCursorPool(Arc<PoolInner>);
+
+struct PoolInner {
+    state: Mutex<PoolState>,
+    returned: Condvar,
+    /// Memory of one cursor of this blob, once one has been measured; 0 before.
+    cursor_size: Arc<AtomicUsize>,
+    /// Limits of its own instead of the process's, for tests.
+    limits: Option<CursorLimits>,
+    /// The memory pressure it follows: the process's, or a test's own.
+    pressure: &'static MemoryPressure,
+    /// Listed in [`POOLS`]: frees other listed pools' cursors and may lose its own to them.
+    registered: bool,
+}
+
+#[derive(Default)]
+struct PoolState {
+    free: Vec<(ZstdStreamCursor, Instant)>,
+    checked_out: usize,
+}
+
+impl PoolState {
+    fn len(&self) -> usize {
+        self.free.len() + self.checked_out
+    }
+
+    fn least_recently_used(&self) -> Option<usize> {
+        (0..self.free.len()).min_by_key(|&i| self.free[i].1)
+    }
+}
+
+impl Default for ZstdCursorPool {
+    fn default() -> Self {
+        Self::new(None, true)
+    }
+}
+
+/// A checked-out cursor, returned to its pool when dropped; dropped instead if `keep` is unset.
+struct Lease<'a> {
+    pool: &'a PoolInner,
+    cursor: Option<ZstdStreamCursor>,
+    keep: bool,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let mut state = self.pool.state.lock().unwrap();
+        state.checked_out -= 1;
+        if let Some(cursor) = self.cursor.take().filter(|_| self.keep) {
+            state.free.push((cursor, Instant::now()));
+        }
+        drop(state);
+        self.pool.returned.notify_all();
+    }
+}
+
+impl ZstdCursorPool {
+    /// Fill `output` with the decompressed bytes of `ctx` at `offset` (relative to the context
+    /// start), reading compressed bytes with `read_at(buf, blob_offset)`.
+    pub fn read(
+        &self,
+        ctx: &ZranContext,
+        offset: u64,
+        output: &mut [u8],
+        mut read_at: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
+    ) -> io::Result<()> {
+        let mut lease = self.checkout(ctx, offset)?;
+        let cursor = lease.cursor.as_mut().unwrap();
+        let result = cursor.read_forward(offset, output, &mut read_at);
+        // The decoder state is unknown after a failure.
+        lease.keep = result.is_ok();
+        result
+    }
+
+    /// A pool; `registered` lets pools short of budget free its cursors.
+    fn new(limits: Option<CursorLimits>, registered: bool) -> Self {
+        Self::following(limits, registered, &PRESSURE)
+    }
+
+    fn following(
+        limits: Option<CursorLimits>,
+        registered: bool,
+        pressure: &'static MemoryPressure,
+    ) -> Self {
+        let inner = Arc::new(PoolInner {
+            state: Default::default(),
+            returned: Condvar::new(),
+            cursor_size: Default::default(),
+            limits,
+            pressure,
+            registered,
+        });
+        if registered {
+            let mut pools = POOLS.lock().unwrap();
+            pools.retain(|p| p.strong_count() > 0);
+            pools.push(Arc::downgrade(&inner));
+        }
+        Self(inner)
+    }
+
+    fn checkout(&self, ctx: &ZranContext, offset: u64) -> io::Result<Lease<'_>> {
+        let inner = &*self.0;
+        let mut freed_elsewhere = false;
+        let mut state = inner.state.lock().unwrap();
+        loop {
+            let nearest = (0..state.free.len())
+                .filter(|&i| {
+                    let c = &state.free[i].0;
+                    c.ctx_in_offset == ctx.in_offset && c.out_pos <= offset
+                })
+                .max_by_key(|&i| state.free[i].0.out_pos);
+            if let Some(i) = nearest {
+                let (cursor, _) = state.free.swap_remove(i);
+                return Ok(self.lease(state, Some(cursor)));
+            }
+            let size = inner.cursor_size.load(Ordering::Relaxed);
+            let limits = inner.limits.unwrap_or_else(cursor_limits);
+            let room = state.len() < limits.per_blob;
+            let mut capped = false;
+            let charge = if state.len() == 0 {
+                Some(Charge::force(0))
+            } else if room && size > 0 {
+                // Unmeasured (0): the first cursor has not decoded yet, so wait for it.
+                match (inner.pressure.is_low(), limits.budget) {
+                    (Some(false), _) => {
+                        PRESSURE_REFUSALS.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                    (Some(true), None) => Some(Charge::force(size)),
+                    (_, Some(budget)) => {
+                        capped = true;
+                        Charge::within_budget(size, usize::try_from(budget).unwrap_or(usize::MAX))
+                    }
+                    // Neither pressure nor a cap tells whether the memory can be spared.
+                    (None, None) => None,
+                }
+            } else {
+                None
+            };
+            if let Some(charge) = charge {
+                return self.start(state, ctx, charge);
+            }
+            if capped && !freed_elsewhere && inner.registered {
+                freed_elsewhere = true;
+                drop(state);
+                let freed = free_one_elsewhere(inner);
+                state = inner.state.lock().unwrap();
+                if freed {
+                    continue;
+                }
+            }
+            if let Some(i) = state.least_recently_used() {
+                let (old, _) = state.free.swap_remove(i);
+                if ZstdStreamCursor::is_restart(Some(&old), ctx, offset) {
+                    CURSOR_RESTARTS.fetch_add(1, Ordering::Relaxed);
+                }
+                drop(old);
+                return self.start(state, ctx, Charge::force(size));
+            }
+            state = inner.returned.wait(state).unwrap();
+            freed_elsewhere = false;
+        }
+    }
+
+    fn lease<'a>(
+        &'a self,
+        mut state: std::sync::MutexGuard<'_, PoolState>,
+        cursor: Option<ZstdStreamCursor>,
+    ) -> Lease<'a> {
+        state.checked_out += 1;
+        Lease {
+            pool: &self.0,
+            cursor,
+            keep: false,
+        }
+    }
+
+    /// Check out a new cursor at the context start, built outside the pool's lock.
+    fn start(
+        &self,
+        state: std::sync::MutexGuard<'_, PoolState>,
+        ctx: &ZranContext,
+        charge: Charge,
+    ) -> io::Result<Lease<'_>> {
+        let mut lease = self.lease(state, None);
+        lease.cursor = Some(ZstdStreamCursor::new(
+            ctx,
+            charge,
+            self.0.cursor_size.clone(),
+        )?);
+        Ok(lease)
+    }
+}
+
+/// Drop the least recently used free cursor of another pool holding more than one cursor.
+fn free_one_elsewhere(own: &PoolInner) -> bool {
+    let pools: Vec<Arc<PoolInner>> = POOLS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|p| !std::ptr::eq(&**p, own) && std::ptr::eq(p.pressure, own.pressure))
+        .collect();
+    let mut oldest: Option<(Instant, &Arc<PoolInner>)> = None;
+    for pool in &pools {
+        let state = pool.state.lock().unwrap();
+        if state.len() > 1
+            && let Some(i) = state.least_recently_used()
+            && oldest.is_none_or(|(t, _)| state.free[i].1 < t)
+        {
+            oldest = Some((state.free[i].1, pool));
+        }
+    }
+    let Some((_, pool)) = oldest else {
+        return false;
+    };
+    let mut state = pool.state.lock().unwrap();
+    // The pool may have changed since it was looked at.
+    let victim = match state.least_recently_used() {
+        Some(i) if state.len() > 1 => state.free.swap_remove(i),
+        _ => return false,
+    };
+    drop(state);
+    drop(victim);
+    true
 }
 
 #[cfg(test)]
@@ -661,6 +1095,366 @@ mod tests {
         let end = plain.len() as u64 - 100;
         assert!(ZstdStreamCursor::read(&mut cursor, &ctx, end, &mut past_end, read_at).is_err());
         assert!(cursor.is_none(), "a failed read drops the decoder state");
+    }
+
+    /// A single-frame stream of `len` bytes and its context. The frame compresses to well under
+    /// one cursor read, so each decoder start reads the backend exactly once.
+    fn single_frame(len: usize) -> (Vec<u8>, Vec<u8>, ZranContext) {
+        let plain = pattern(len, 11);
+        let stream = frame(&plain);
+        let ctx = ZranContext {
+            in_offset: 0,
+            out_offset: 0,
+            in_len: stream.len() as u32,
+            out_len: plain.len() as u32,
+            ctx_byte: 0,
+            ctx_bits: 0,
+            dict: Vec::new(),
+        };
+        assert!(stream.len() < ZstdStreamCursor::READ_SIZE);
+        (plain, stream, ctx)
+    }
+
+    struct Source {
+        stream: Vec<u8>,
+        ctx: ZranContext,
+        reads: AtomicUsize,
+    }
+
+    impl Source {
+        fn new(stream: Vec<u8>, ctx: ZranContext) -> Self {
+            Self {
+                stream,
+                ctx,
+                reads: AtomicUsize::new(0),
+            }
+        }
+
+        fn read(&self, pool: &ZstdCursorPool, offset: usize, len: usize) -> io::Result<Vec<u8>> {
+            let mut out = vec![0u8; len];
+            pool.read(&self.ctx, offset as u64, &mut out, |buf, off| {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                let off = off as usize;
+                let n = buf.len().min(self.stream.len() - off);
+                buf[..n].copy_from_slice(&self.stream[off..off + n]);
+                Ok(n)
+            })?;
+            Ok(out)
+        }
+
+        fn starts(&self) -> usize {
+            self.reads.load(Ordering::Relaxed)
+        }
+    }
+
+    fn positions(pool: &ZstdCursorPool) -> Vec<u64> {
+        let mut out: Vec<u64> = pool
+            .0
+            .state
+            .lock()
+            .unwrap()
+            .free
+            .iter()
+            .map(|c| c.0.out_pos)
+            .collect();
+        out.sort();
+        out
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    /// Limits with `bytes` of budget and no cap on cursors per blob.
+    fn budget(bytes: u64) -> Option<CursorLimits> {
+        Some(CursorLimits {
+            budget: Some(bytes),
+            per_blob: usize::MAX,
+        })
+    }
+
+    /// Memory pressure of a test's own, with a monitor whose window is `window_ms` (0: none).
+    fn pressure(window_ms: u64) -> &'static MemoryPressure {
+        let pressure = Box::leak(Box::new(MemoryPressure::new()));
+        if window_ms > 0 {
+            pressure.start(std::time::Duration::from_millis(window_ms));
+        }
+        pressure
+    }
+
+    /// Two interleaved readers at 0 and 1 MiB, `rounds` reads each.
+    fn interleave(src: &Source, pool: &ZstdCursorPool, plain: &[u8], rounds: usize) {
+        for i in 0..rounds {
+            for offset in [i * 4096, MIB + i * 4096] {
+                assert_eq!(
+                    src.read(pool, offset, 4096).unwrap(),
+                    plain[offset..offset + 4096]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pool_keeps_interleaved_readers_apart() {
+        for (budget, starts, cursors) in [(u64::MAX, 2, 2), (0, 8, 1)] {
+            let (plain, stream, ctx) = single_frame(3 * MIB);
+            let src = Source::new(stream, ctx);
+            let pool = ZstdCursorPool::new(self::budget(budget), false);
+            let (restarts, _) = stream_cursor_counters();
+            for i in 0..8 {
+                for offset in [i * 4096, MIB + i * 4096] {
+                    let got = src.read(&pool, offset, 4096).unwrap();
+                    assert_eq!(got, plain[offset..offset + 4096]);
+                }
+            }
+            // With no budget the pool keeps one cursor, and every read of the lower reader
+            // after the first restarts it.
+            assert_eq!(src.starts(), starts, "budget {budget}");
+            assert_eq!(pool.0.state.lock().unwrap().len(), cursors);
+            // Every start after the first is a restart; other tests add to the total.
+            assert!(stream_cursor_counters().0 - restarts >= (starts - cursors) as u64);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pool_continues_the_nearest_cursor_below() {
+        let (plain, stream, ctx) = single_frame(3 * MIB);
+        let src = Source::new(stream, ctx);
+        let pool = ZstdCursorPool::new(budget(u64::MAX), false);
+        src.read(&pool, 2 * MIB, 4096).unwrap();
+        src.read(&pool, 0, 4096).unwrap();
+        assert_eq!(positions(&pool), [4096, 2 * MIB as u64 + 4096]);
+        // Both cursors are below; the nearer one continues, and the other stays where it was.
+        let got = src.read(&pool, 2 * MIB + 8192, 4096).unwrap();
+        assert_eq!(got, plain[2 * MIB + 8192..2 * MIB + 12288]);
+        assert_eq!(positions(&pool), [4096, 2 * MIB as u64 + 12288]);
+        src.read(&pool, MIB, 4096).unwrap();
+        assert_eq!(
+            positions(&pool),
+            [MIB as u64 + 4096, 2 * MIB as u64 + 12288]
+        );
+        assert_eq!(src.starts(), 2);
+        // The measured size covers the input buffer and the decoder's window.
+        assert!(pool.0.cursor_size.load(Ordering::Relaxed) > ZstdStreamCursor::READ_SIZE + MIB);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pool_drops_a_cursor_whose_read_failed() {
+        let (plain, stream, ctx) = single_frame(MIB);
+        let src = Source::new(stream, ctx);
+        let pool = ZstdCursorPool::new(budget(u64::MAX), false);
+        src.read(&pool, 0, 4096).unwrap();
+        assert!(src.read(&pool, MIB - 100, 4096).is_err());
+        assert!(positions(&pool).is_empty(), "the failed cursor is gone");
+        assert_eq!(src.read(&pool, 8192, 100).unwrap(), plain[8192..8292]);
+        assert_eq!(pool.0.state.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pool_serves_concurrent_readers() {
+        let (plain, stream, ctx) = single_frame(3 * MIB);
+        let src = Source::new(stream, ctx);
+        let pool = ZstdCursorPool::new(budget(u64::MAX), false);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            for base in [0, 2 * MIB] {
+                let (src, pool, barrier, plain) = (&src, &pool, &barrier, &plain);
+                s.spawn(move || {
+                    for i in 0..16 {
+                        barrier.wait();
+                        let offset = base + i * 8192;
+                        let got = src.read(pool, offset, 8192).unwrap();
+                        assert_eq!(got, plain[offset..offset + 8192]);
+                    }
+                });
+            }
+        });
+        assert!(pool.0.state.lock().unwrap().len() <= 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pool_reads_match_the_plain_data_in_any_order() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % bound
+        };
+        for budget in [u64::MAX, 0] {
+            let (plain, stream, ctx) = single_frame(2 * MIB);
+            let src = Source::new(stream, ctx);
+            let pool = ZstdCursorPool::new(self::budget(budget), false);
+            for _ in 0..64 {
+                let offset = next(plain.len());
+                let len = 1 + next((plain.len() - offset).min(64 * 1024));
+                let got = src.read(&pool, offset, len).unwrap();
+                assert_eq!(got, plain[offset..offset + len], "{offset}+{len}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pool_short_of_budget_frees_another_pools_idle_cursor() {
+        let (_, stream, ctx) = single_frame(3 * MIB);
+        let src = Source::new(stream, ctx);
+        let rich = ZstdCursorPool::new(budget(u64::MAX), true);
+        src.read(&rich, 2 * MIB, 4096).unwrap();
+        src.read(&rich, 0, 4096).unwrap();
+        assert_eq!(rich.0.state.lock().unwrap().len(), 2);
+
+        let poor = ZstdCursorPool::new(budget(0), true);
+        src.read(&poor, 2 * MIB, 4096).unwrap();
+        src.read(&poor, 0, 4096).unwrap();
+        // The other pool's least recently used cursor goes; it keeps its last one.
+        assert_eq!(positions(&rich), [4096]);
+        assert_eq!(positions(&poor), [4096]);
+        src.read(&poor, 2 * MIB, 4096).unwrap();
+        assert_eq!(positions(&rich), [4096]);
+    }
+
+    /// Low pressure admits a cursor per interleaved reader; once pressure is signalled the idle
+    /// extra goes, and no other is added while it lasts.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pressure_decides_whether_a_blob_gets_more_cursors() {
+        let (plain, stream, ctx) = single_frame(3 * MIB);
+        let src = Source::new(stream, ctx);
+        // A window no test outlasts: a signalled pressure stays high for the whole test.
+        let pressure = pressure(3_600_000);
+        let pool = ZstdCursorPool::following(Some(CursorLimits::new(4)), true, pressure);
+        interleave(&src, &pool, &plain, 4);
+        assert_eq!(pool.0.state.lock().unwrap().len(), 2);
+        assert_eq!(src.starts(), 2);
+
+        let (_, refused) = pressure_counters();
+        assert_eq!(pressure.signal(), 1, "the idle extra is released");
+        assert_eq!(pool.0.state.lock().unwrap().len(), 1);
+        interleave(&src, &pool, &plain, 4);
+        assert_eq!(
+            pool.0.state.lock().unwrap().len(),
+            1,
+            "no extra under pressure"
+        );
+        assert!(pressure_counters().1 > refused);
+    }
+
+    /// Pressure ends a trigger window after its last event.
+    #[test]
+    fn pressure_is_low_again_a_window_after_the_last_event() {
+        assert_eq!(pressure(0).is_low(), None, "no monitor");
+        let pressure = pressure(1);
+        assert_eq!(pressure.is_low(), Some(true));
+        pressure.signal();
+        assert_eq!(pressure.is_low(), Some(false));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(pressure.is_low(), Some(true));
+    }
+
+    /// A pressure event releases idle cursors beyond a blob's first, never the one in use.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pressure_releases_only_idle_extra_cursors() {
+        let (_, stream, ctx) = single_frame(3 * MIB);
+        let src = Source::new(stream, ctx);
+        let pressure = pressure(3_600_000);
+        let busy = ZstdCursorPool::following(Some(CursorLimits::new(4)), true, pressure);
+        let idle = ZstdCursorPool::following(Some(CursorLimits::new(4)), true, pressure);
+        for pool in [&busy, &idle] {
+            src.read(pool, 2 * MIB, 4096).unwrap();
+            src.read(pool, MIB, 4096).unwrap();
+            src.read(pool, 0, 4096).unwrap();
+            assert_eq!(pool.0.state.lock().unwrap().len(), 3);
+        }
+        let mut lease = busy.checkout(&src.ctx, 4096).unwrap();
+        // `busy` keeps the cursor in use and loses both free ones; `idle` keeps its most recent.
+        assert_eq!(pressure.signal(), 4);
+        assert_eq!(positions(&busy), Vec::<u64>::new());
+        assert_eq!(positions(&idle), [4096]);
+        lease.keep = true;
+        drop(lease);
+        assert_eq!(positions(&busy), [4096]);
+    }
+
+    /// Without a pressure monitor, a blob gets more cursors only within an explicit byte cap.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn without_pressure_a_blob_gets_more_cursors_only_within_a_cap() {
+        for (budget, cursors) in [(None, 1), (Some(u64::MAX), 2)] {
+            let (plain, stream, ctx) = single_frame(3 * MIB);
+            let src = Source::new(stream, ctx);
+            let limits = CursorLimits {
+                budget,
+                per_blob: 4,
+            };
+            let pool = ZstdCursorPool::following(Some(limits), false, pressure(0));
+            interleave(&src, &pool, &plain, 4);
+            assert_eq!(pool.0.state.lock().unwrap().len(), cursors, "{budget:?}");
+        }
+    }
+
+    /// With the default 4 daemon threads, no byte cap and low pressure, a blob whose frame has an
+    /// 8 MiB window (zstd -19) gets a cursor per interleaved reader.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn default_limits_admit_more_cursors_for_an_8_mib_window() {
+        use zstd::zstd_safe::CParameter;
+        let plain = pattern(24 * MIB, 3);
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 3).unwrap();
+        encoder.set_parameter(CParameter::WindowLog(23)).unwrap();
+        std::io::Write::write_all(&mut encoder, &plain).unwrap();
+        let stream = encoder.finish().unwrap();
+        let ctx = ZranContext {
+            in_offset: 0,
+            out_offset: 0,
+            in_len: stream.len() as u32,
+            out_len: plain.len() as u32,
+            ctx_byte: 0,
+            ctx_bits: 0,
+            dict: Vec::new(),
+        };
+        let src = Source::new(stream, ctx);
+        let pool =
+            ZstdCursorPool::following(Some(CursorLimits::new(4)), false, pressure(3_600_000));
+        for i in 0..4 {
+            for offset in [i * 4096, 16 * MIB + i * 4096] {
+                assert_eq!(
+                    src.read(&pool, offset, 4096).unwrap(),
+                    plain[offset..offset + 4096]
+                );
+            }
+        }
+        let size = pool.0.cursor_size.load(Ordering::Relaxed);
+        assert!(size > 8 * MIB, "the window is allocated: {size}");
+        assert_eq!(pool.0.state.lock().unwrap().len(), 2);
+        assert_eq!(src.starts(), 2);
+    }
+
+    /// A blob gets no more cursors than reads of its image can be in flight; past that the least
+    /// recently used one restarts.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn pool_holds_at_most_per_blob_cursors() {
+        let (plain, stream, ctx) = single_frame(3 * MIB);
+        let src = Source::new(stream, ctx);
+        let limits = CursorLimits {
+            budget: Some(u64::MAX),
+            per_blob: 2,
+        };
+        let pool = ZstdCursorPool::new(Some(limits), false);
+        for offset in [2 * MIB, MIB, 0] {
+            assert_eq!(
+                src.read(&pool, offset, 4096).unwrap(),
+                plain[offset..offset + 4096]
+            );
+        }
+        // The third read found both cursors above it and restarted the older one (at 2 MiB).
+        assert_eq!(positions(&pool), [4096, MIB as u64 + 4096]);
+        assert_eq!(src.starts(), 3);
     }
 
     #[test]

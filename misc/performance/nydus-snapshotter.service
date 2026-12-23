@@ -21,6 +21,9 @@ KillMode=process
 # Every mounted image holds blob, cache and content-store fds; the 1024 default soft limit runs out.
 LimitNOFILE=1048576
 OOMScoreAdjust=-999
+# Hand the snapshotter its memory pressure watch (systemd.io/PRESSURE): pressure releases
+# idle zstd decoders.
+MemoryPressureWatch=yes
 StandardOutput=journal
 StandardError=journal
 

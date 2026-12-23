@@ -288,6 +288,24 @@ async fn run(nofile: std::io::Result<(u64, u64)>) -> Result<()> {
         );
     }
 
+    // A blob gets at most one zstd decoder per daemon worker thread, the reads of one image that
+    // can be in flight at once; more start only while memory pressure is low.
+    let mut zstd_limits =
+        nydus_utils::compress::zstd_frames::CursorLimits::new(config.snapshotter.daemon.threads);
+    zstd_limits.budget = config.snapshotter.cache.zstd_cursor_memory()?;
+    nydus_utils::compress::zstd_frames::set_cursor_limits(zstd_limits);
+    info!(
+        zstd_cursor_memory = ?zstd_limits.budget,
+        zstd_cursors_per_blob = zstd_limits.per_blob,
+        "zstd decoder limits"
+    );
+    #[cfg(target_os = "linux")]
+    nydus_snapshotter::memory_pressure::start_and_log();
+    #[cfg(not(target_os = "linux"))]
+    warn!(
+        "memory pressure is Linux-only; zstd decoders beyond a blob's first start only within zstd_cursor_memory"
+    );
+
     // Probe filesystem drivers and promote the selected one to the front of
     // `fs_drivers` — same call convention as `grpc::serve` (grpc/mod.rs)
     // — so the config we hand to `DaemonSupervisor` and `serve_with_supervisor`
