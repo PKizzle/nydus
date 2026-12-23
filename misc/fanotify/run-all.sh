@@ -10,7 +10,8 @@
 #                          service tests through cargo instead
 #   STORAGE_TEST_BIN       likewise for nydus-storage
 #   IMG                    ext4 image file to create (must not live on tmpfs in a small VM)
-#   MMAP_CAT               optional static build of mmap-cat.c, for dead-chunk-test's mmap reads
+#   MMAP_CAT               optional static build of mmap-cat.c, for the mmap reads of dead-chunk-test
+#                          and disarm-safety-test
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 : "${NYDUS_IMAGE:?}" "${NYDUSD:?}"
@@ -49,6 +50,7 @@ run runtime-test "==== FANOTIFY FETCH PATH: PASS"
 run corrupt-data-test "==== FANOTIFY FILL VALIDATION: PASS ===="
 run zran-multilayer-test "==== MULTI-LAYER ZRAN: PASS ===="
 run dead-chunk-test "==== DEAD CHUNKS: PASS"
+run disarm-safety-test "==== DISARM SAFETY: PASS"
 run reuse-test "==== CACHE REUSE: PASS ===="
 run many-devices-test "==== MANY DEVICES: PASS ===="
 run ref-layer-formats-test "==== REF LAYER FORMATS: PASS ===="

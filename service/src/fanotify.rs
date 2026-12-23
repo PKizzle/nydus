@@ -236,7 +236,8 @@ impl BlobBacking {
             .is_some_and(|obj| obj.is_served_data_verified())
     }
 
-    /// Whether every byte of this blob is already in its cache file.
+    /// Whether every byte of this blob that a file of the mount maps is already in its cache
+    /// file; chunks no bootstrap references stay holes the kernel never serves as file data.
     ///
     /// `false` whenever the answer is unavailable, which keeps the mark armed -- the direction
     /// that costs performance rather than correctness.
@@ -1212,9 +1213,9 @@ impl FanotifyHandler {
     /// * Against a *concurrent fetch* on another worker, the lock gives nothing -- it is shared,
     ///   so those workers hold it too. What rules that race out is the storage layer's ordering:
     ///   a chunk's bytes are pwritten before its ready bit is set (`persist_chunk_data` in
-    ///   `storage/src/cache/cachedfile.rs`), and `is_all_data_ready` is exactly "no chunk is
-    ///   still not-ready". So an all-ready blob cannot have a write still in flight, and
-    ///   unmarking it cannot expose an unfilled hole.
+    ///   `storage/src/cache/cachedfile.rs`), and `is_all_data_ready` is exactly "no referenced
+    ///   chunk is still not-ready". So such a blob cannot have a write of file data still in
+    ///   flight, and unmarking it cannot expose an unfilled hole as file data.
     ///
     /// Failure is logged and swallowed. The mark staying on is the status quo, not a hazard, and
     /// a read that has just been served correctly must not be turned into a denial because an

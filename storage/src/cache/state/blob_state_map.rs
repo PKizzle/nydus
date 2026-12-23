@@ -298,6 +298,10 @@ impl RangeMap for BlobStateMap<IndexedChunkMap, u32> {
         self.c.is_none_ready()
     }
 
+    fn not_ready_count(&self) -> Option<u32> {
+        self.c.not_ready_count()
+    }
+
     fn set_verified(&self, data_stamp: Option<u64>) -> StorageResult<()> {
         self.c.set_verified(data_stamp)
     }

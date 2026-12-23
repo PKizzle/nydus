@@ -158,6 +158,7 @@ fi
 for t in $(cat /tests/list 2>/dev/null); do
   case $t in
     dead-chunk-test) pass="==== DEAD CHUNKS: PASS" ;;
+    disarm-safety-test) pass="==== DISARM SAFETY: PASS" ;;
     reuse-test) pass="==== CACHE REUSE: PASS ====" ;;
     runtime-test) pass="==== FANOTIFY FETCH PATH: PASS" ;;
     zran-multilayer-test) pass="==== MULTI-LAYER ZRAN: PASS ====" ;;

@@ -323,7 +323,7 @@ jobs:
         - kernel: 7.3.1
           erofs_folio: affected
           block_size: 4096
-          tests: dead-chunk-test runtime-test zran-multilayer-test reuse-test borrow-test precontent-cases many-devices-test export-block-test
+          tests: dead-chunk-test disarm-safety-test runtime-test zran-multilayer-test reuse-test borrow-test precontent-cases many-devices-test export-block-test
           image_deb: linux-image-unsigned-7.3.1-070301-generic-64k_7.3.1-070301.202610301300_arm64.deb
           modules_deb: linux-modules-7.3.1-070301-generic-64k_7.3.1-070301.202610301300_arm64.deb
           sha256: |
@@ -332,7 +332,7 @@ jobs:
         - kernel: 7.4-rc7
           erofs_folio: unaffected
           block_size: 4096
-          tests: dead-chunk-test runtime-test zran-multilayer-test reuse-test borrow-test precontent-cases many-devices-test export-block-test
+          tests: dead-chunk-test disarm-safety-test runtime-test zran-multilayer-test reuse-test borrow-test precontent-cases many-devices-test export-block-test
           image_deb: linux-image-unsigned-7.4.0-070400rc7-generic-64k_7.4.0-070400rc7.202612132234_arm64.deb
           modules_deb: linux-modules-7.4.0-070400rc7-generic-64k_7.4.0-070400rc7.202612132234_arm64.deb
           sha256: |

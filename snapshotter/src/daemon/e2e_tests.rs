@@ -523,6 +523,171 @@ fn a_second_image_borrows_a_shared_blob() {
     assert!(borrowed > 0);
 }
 
+/// Whether a fanotify group of this process holds a `FAN_PRE_ACCESS` mark on the file at `path`.
+fn pre_access_marked(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let marked = format!("fanotify ino:{:x} ", fs::metadata(path).unwrap().ino());
+    fs::read_dir("/proc/self/fd").unwrap().flatten().any(|fd| {
+        fs::read_link(fd.path()).is_ok_and(|l| l == Path::new("anon_inode:[fanotify]"))
+            && fs::read_to_string(Path::new("/proc/self/fdinfo").join(fd.file_name())).is_ok_and(
+                |info| {
+                    info.lines()
+                        .any(|l| l.starts_with(&marked) && l.contains(" mask:100000 "))
+                },
+            )
+    })
+}
+
+/// The superblock options of the top mount at `mountpoint`.
+fn super_options_at(mountpoint: &Path) -> String {
+    let target = mountpoint.display().to_string();
+    fs::read_to_string("/proc/self/mountinfo")
+        .unwrap()
+        .lines()
+        .rfind(|line| line.split_whitespace().nth(4) == Some(target.as_str()))
+        .and_then(|line| line.rsplit(' ').next())
+        .unwrap_or_else(|| panic!("nothing mounted at {target}"))
+        .to_string()
+}
+
+fn drop_page_cache() {
+    nix::unistd::sync();
+    fs::write("/proc/sys/vm/drop_caches", "3").unwrap();
+}
+
+/// Three images share a lower layer blob and each leaves other chunks of it unreferenced
+/// (built by misc/fanotify/disarm-safety-test.sh): A and B delete or replace different files of
+/// it, C is the layer alone. Through the snapshotter, with borrowing and retention on and page
+/// cache sharing off and on (on shares where the kernel's self-test allows it): A reads every
+/// file and its mark on the shared blob drops (required unless `NYDUS_E2E_REQUIRE_DROP=0`), B,
+/// another tag of the repository, borrows from A's cache with its holes, and C, staged under
+/// A's reference, starts on a wiped stage rather than on A's retained cache. Every file of each
+/// reads back intact, cold and after dropping the page cache.
+/// `NYDUS_E2E_ROOT` holds `blobs/`, `L1` (the shared blob's id), `boot-{A,B,C}` and
+/// `want-{A,B,C}/`; `NYDUS_IMAGE` is the `nydus-image` binary.
+#[test]
+#[ignore = "needs root, Linux >= 6.14 and an ext4 work dir; run misc/fanotify/disarm-safety-test.sh"]
+fn images_sharing_a_disarmed_blob_read_intact() {
+    let root = e2e_root();
+    let registry = serve_registry(root.join("blobs"), RegistryAuth::None);
+    let l1 = fs::read_to_string(root.join("L1"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let require_drop = std::env::var("NYDUS_E2E_REQUIRE_DROP").as_deref() != Ok("0");
+    let runtime = compio::runtime::Runtime::new().unwrap();
+    // The startup self-test the sharing decision rests on (`probe_and_promote_driver`).
+    let probe = root.join("ishare-probe");
+    fs::create_dir_all(&probe).unwrap();
+    let status = nydus_service::erofs_ishare::detect_once(&probe);
+    println!(
+        "DISARM E2E: EROFS page cache sharing self-test: {}",
+        status.label()
+    );
+    for share in [ErofsInodeShare::Off, ErofsInodeShare::On] {
+        let tag = format!("{share:?}").to_lowercase();
+        let mut config: SnapshotterConfig =
+            toml::from_str("[snapshotter.cache]\nborrow = true\nretention = true\n").unwrap();
+        config.snapshotter.root = root.join(format!("snapshotter-{tag}"));
+        config.snapshotter.cache.work_dir = root.join(format!("cache-{tag}"));
+        config.snapshotter.auto_zran.nydus_image = nydus_image();
+        config.snapshotter.features.erofs_inode_share = share;
+        config.backends.registry = Some(RegistryBackendConfig {
+            mirrors: Vec::new(),
+            skip_verify: false,
+            ca_cert_files: Vec::new(),
+            plain_http: true,
+            request_timeout: "10s".to_string(),
+        });
+        let supervisor = DaemonSupervisor::new(config);
+        // Required only where the self-test vouches for the kernel; elsewhere reported.
+        let shares = supervisor.inode_share_domain().is_some() && status.safe_to_share();
+        println!("DISARM E2E {tag}: mounts share page cache: {shares}");
+        let image_ref = |name: &str| format!("{}/disarm-{tag}/app:{name}", registry.addr);
+        let start = |name: &str, image: &str| {
+            let handle = runtime
+                .block_on(supervisor.ensure_instance(
+                    &image_ref(name),
+                    &root.join(format!("boot-{image}")),
+                    "k1",
+                    Some(FsDriverType::Fanotify),
+                ))
+                .unwrap_or_else(|e| panic!("{tag}: daemon start of {image}: {e:#}"));
+            let mountpoint = handle.mountpoint().to_path_buf();
+            assert_eq!(mount_fstype_at(&mountpoint).as_deref(), Some("erofs"));
+            let options = super_options_at(&mountpoint);
+            println!("DISARM E2E {tag}: image {image} mounted with {options}");
+            assert!(
+                !shares || options.split(',').any(|o| o == "inode_share"),
+                "{tag}: {image} mounted with {options}"
+            );
+            let cache = mountpoint
+                .with_file_name("stage")
+                .join(format!("{l1}.blob.data"));
+            (handle, mountpoint, cache)
+        };
+        let release = |name: &str| {
+            runtime
+                .block_on(supervisor.release(&image_ref(name), "k1"))
+                .unwrap()
+        };
+        let check = |image: &str, mountpoint: &Path, what: &str| {
+            drop_page_cache();
+            assert_same_files(&root.join(format!("want-{image}")), mountpoint);
+            drop_page_cache();
+            assert_same_files(&root.join(format!("want-{image}")), mountpoint);
+            println!("DISARM E2E {tag}: {what}: image {image} intact");
+        };
+
+        let (a, mnt_a, cache_a) = start("a", "A");
+        assert!(pre_access_marked(&cache_a), "{tag}: A did not mark L1");
+        check("A", &mnt_a, "1 A cold");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while pre_access_marked(&cache_a) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let dropped = !pre_access_marked(&cache_a);
+        println!("DISARM E2E {tag}: A's L1 mark dropped: {dropped}");
+        assert!(dropped || !require_drop, "{tag}: A's L1 mark never dropped");
+        check("A", &mnt_a, "1 A after the drop");
+
+        let borrowed = nydus_storage::cache::borrow_counters().chunks;
+        let (b, mnt_b, cache_b) = start("b", "B");
+        assert!(pre_access_marked(&cache_b), "{tag}: B did not mark L1");
+        check("B", &mnt_b, "2 B beside A");
+        let borrowed = nydus_storage::cache::borrow_counters().chunks - borrowed;
+        println!("DISARM E2E {tag}: B borrowed {borrowed} chunks");
+        assert!(borrowed > 0, "{tag}: B borrowed nothing from A's cache");
+        check("A", &mnt_a, "2 A beside B");
+
+        drop(a);
+        release("a");
+        let blocks = |path: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(path).unwrap().blocks()
+        };
+        let filled_by_a = blocks(&cache_a);
+        let (c, mnt_c, cache_c) = start("a", "C");
+        assert_eq!(cache_c, cache_a, "{tag}: C does not use the stage of A");
+        // A stage staged again from another source is wiped, caches included, so no bootstrap
+        // ever serves a cache another bootstrap of the reference filled and disarmed.
+        assert!(filled_by_a > 0);
+        assert_eq!(
+            blocks(&cache_c),
+            0,
+            "{tag}: C was staged over the cache A filled"
+        );
+        assert!(pre_access_marked(&cache_c), "{tag}: C did not mark L1");
+        check("C", &mnt_c, "3 C under A's reference");
+        check("B", &mnt_b, "3 B beside C");
+
+        drop((b, c));
+        release("a");
+        release("b");
+        assert!(!is_mounted_at(&mnt_b) && !is_mounted_at(&mnt_c));
+    }
+}
+
 /// The auto-accel path from conversion to data: `local_accel::convert` builds the
 /// artifact, its blobs go into a content store the way the auto-zran worker uploads
 /// them, `SidecarLocator::stage` lays out the backend dir from there, and the daemon
