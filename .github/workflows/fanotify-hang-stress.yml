@@ -1,0 +1,148 @@
+name: Fanotify hang stress
+
+# Throwaway: loops the VM steps that hung in fanotify-vm.yml. Publishes nothing.
+on:
+  push:
+    branches: [ci/fanotify-hang-stress]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fanotify-hang-stress
+  cancel-in-progress: false
+
+env:
+  VIRTME_NG_VERSION: "1.41"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v6
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: Linux-cargo-amd64-fanotify-vm
+        save-if: false
+    - uses: dsherret/rust-toolchain-file@v1
+    - run: bash misc/install-protoc.sh
+    - name: Build as fanotify-vm.yml does
+      run: |
+        sudo apt-get update -qq; sudo apt-get install -y -qq erofs-utils
+        E="$RUNNER_TEMP/e2e"; mkdir -p "$E/bin" "$E/registry" "$E/tests"
+        cargo build --locked --release --bin nydusd --bin nydus-image
+        cargo build --locked --release -p nydus-service --example erofs_folio_probe
+        cargo build --locked --release -p nydus-snapshotter --bin containerd-nydus
+        cargo build --locked --release -p nydusify
+        BIN=$(cargo test --locked -p nydus-snapshotter --lib --no-run --message-format=json \
+          | jq -r 'select(.profile.test and .executable != null and (.target.kind | index("lib"))) | .executable' | tail -1)
+        cp "$BIN" "$E/tests/snapshotter-tests"
+        cp target/release/examples/erofs_folio_probe "$E/tests/"
+        cp target/release/containerd-nydus target/release/nydus-image target/release/nydusify "$E/bin/"
+        bash misc/erofs-folio/demo-image.sh "$E/tests/demo.erofs" 512 4096
+    - name: Stage containerd and the registry
+      env:
+        CONTAINERD_VERSION: 2.3.8
+        NERDCTL_VERSION: 1.7.6
+      run: |
+        E="$RUNNER_TEMP/e2e"
+        curl -fsSL --retry 5 --retry-all-errors \
+          "https://github.com/containerd/containerd/releases/download/v$CONTAINERD_VERSION/containerd-static-$CONTAINERD_VERSION-linux-amd64.tar.gz" \
+          | tar -xz -C "$E" bin/containerd bin/containerd-shim-runc-v2 bin/ctr
+        curl -fsSL --retry 5 --retry-all-errors \
+          "https://github.com/containerd/nerdctl/releases/download/v$NERDCTL_VERSION/nerdctl-$NERDCTL_VERSION-linux-amd64.tar.gz" \
+          | tar -xz -C "$E/bin" nerdctl
+        pull() { for i in 1 2 3 4 5; do docker pull -q "$1" && return; sleep $((i * 5)); done; return 1; }
+        pull registry:2
+        docker run -d --name e2e-registry -p 5077:5000 -v "$E/registry:/var/lib/registry" registry:2
+        docker cp e2e-registry:/bin/registry "$E/bin/registry"
+        timeout 60 sh -c 'until curl -sf http://localhost:5077/v2/; do sleep 1; done'
+        for img in alpine:3.20 busybox:1.36; do
+          pull "$img"; docker tag "$img" "localhost:5077/$img"; docker push -q "localhost:5077/$img"
+        done
+        docker rm -f e2e-registry
+        sudo chown -R "$(id -u):$(id -g)" "$E/registry"
+        tar -C "$RUNNER_TEMP" --zstd -cf "$RUNNER_TEMP/e2e.tar.zst" e2e
+    - uses: actions/upload-artifact@v6
+      with:
+        name: e2e
+        path: ${{ runner.temp }}/e2e.tar.zst
+        retention-days: 7
+
+  stress:
+    needs: build
+    name: ${{ matrix.leg }} (${{ matrix.n }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      # Leaves at least eight of the account's twenty concurrent jobs to pull requests.
+      max-parallel: 12
+      matrix:
+        include:
+        - {leg: e2e-base, n: 1, kind: e2e}
+        - {leg: e2e-base, n: 2, kind: e2e}
+        - {leg: e2e-base, n: 3, kind: e2e}
+        - {leg: e2e-base, n: 4, kind: e2e}
+        - {leg: e2e-oldstub, n: 1, kind: e2e, old_stub: 1}
+        - {leg: e2e-oldstub, n: 2, kind: e2e, old_stub: 1}
+        - {leg: e2e-localdisk, n: 1, kind: e2e, storage: local}
+        - {leg: e2e-localdisk, n: 2, kind: e2e, storage: local}
+        - {leg: unmount, n: 1, kind: unmount}
+        - {leg: folio, n: 1, kind: folio}
+        - {leg: folio-nokvmclock, n: 1, kind: folio, vm_args: "--append no-kvmclock --append lapic=notscdeadline"}
+        - {leg: control, n: 1, kind: control}
+    env:
+      KERNEL_URL: https://kernel.ubuntu.com/mainline/v7.3.10/amd64
+      KERNEL_IMAGE_DEB: linux-image-unsigned-7.3.10-070310-generic_7.3.10-070310.202612191443_amd64.deb
+      KERNEL_MODULES_DEB: linux-modules-7.3.10-070310-generic_7.3.10-070310.202612191443_amd64.deb
+      KERNEL_SHA256: |
+        146821c42b979970542cbff2f028573c7b24edcfd9061ce8fa8967d41427965f  linux-image-unsigned-7.3.10-070310-generic_7.3.10-070310.202612191443_amd64.deb
+        6ab64d456d96e122acc6602805aa38c7858bd34aa7c4d7cf78bfee86c8385856  linux-modules-7.3.10-070310-generic_7.3.10-070310.202612191443_amd64.deb
+    steps:
+    - uses: actions/checkout@v6
+    - name: Host
+      run: |
+        echo "HOST vendor=$(cat /sys/class/dmi/id/sys_vendor) product=$(cat /sys/class/dmi/id/product_name) kernel=$(uname -r) cpus=$(nproc) clocksource=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"
+        echo "HOST cpu=$(sed -n 's/^model name.*: //p' /proc/cpuinfo | head -1) nested=$(cat /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested 2>/dev/null | tr '\n' ' ')"
+        lscpu | grep -iE 'hypervisor|virtualization|MHz' || true
+        head -1 /proc/stat
+    - name: Install VM tooling
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq qemu-system-x86 virtiofsd zstd e2fsprogs strace erofs-utils
+        pipx install "virtme-ng==$VIRTME_NG_VERSION"
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+          | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+        ls -l /dev/kvm
+    - name: Fetch kernel
+      run: |
+        K="$RUNNER_TEMP/kernel"; mkdir -p "$K"; cd "$K"
+        curl -fsSLO --retry 5 --retry-all-errors "$KERNEL_URL/$KERNEL_IMAGE_DEB"
+        curl -fsSLO --retry 5 --retry-all-errors "$KERNEL_URL/$KERNEL_MODULES_DEB"
+        echo "$KERNEL_SHA256" | sha256sum -c
+        dpkg-deb -x "$KERNEL_IMAGE_DEB" root; dpkg-deb -x "$KERNEL_MODULES_DEB" root
+        echo "VMLINUZ=$(ls "$K"/root/boot/vmlinuz-*)" >> "$GITHUB_ENV"
+    - uses: actions/download-artifact@v6
+      with:
+        name: e2e
+        path: ${{ runner.temp }}
+    - name: Loop
+      env:
+        KIND: ${{ matrix.kind }}
+        LEG: ${{ matrix.leg }}
+        VM_ARGS: ${{ matrix.vm_args }}
+        STORAGE: ${{ matrix.storage || 'virtiofs' }}
+        OLD_STUB: ${{ matrix.old_stub }}
+        BUDGET: 2400
+      run: |
+        tar -C "$RUNNER_TEMP" --zstd -xf "$RUNNER_TEMP/e2e.tar.zst"
+        E="$RUNNER_TEMP/e2e" bash misc/fanotify/hang-stress.sh
+    - uses: actions/upload-artifact@v6
+      if: always()
+      with:
+        name: out-${{ matrix.leg }}-${{ matrix.n }}
+        path: ${{ runner.temp }}/out
+        retention-days: 14

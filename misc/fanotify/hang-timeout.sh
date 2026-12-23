@@ -50,6 +50,7 @@ dump() {
 }
 
 limit=$1; shift
+[ "$limit" -le "${HANG_MAX:-$limit}" ] || limit=$HANG_MAX
 cmdline=$*
 # The 60s on top only bound a dump that hangs itself.
 /usr/bin/timeout $((limit + 60)) "$@" <&0 & cmd=$!

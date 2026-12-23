@@ -103,13 +103,28 @@ plain_http = true
 skip_verify = true
 EOF
 # fanotify is selected only when a systemd fd store would keep its group across a crash. The
-# guest has no systemd: FDSTORE tells the probe a store exists, and a socket that drains the
-# notifications stands in for it (nothing restarts the snapshotter here).
-python3 -c '
+# guest has no systemd: FDSTORE tells the probe a store exists, and this stands in for it (nothing
+# restarts the snapshotter here). Like systemd it keeps every fd under its FDNAME and closes
+# them on FDSTOREREMOVE: a stopped daemon's group left open here would block every later read of
+# its cache files.
+stub='
 import socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(sys.argv[1])
 while True: socket.recv_fds(s, 4096, 1024)
-' /run/containerd-nydus/notify.sock > "$LOGS/notify.log" 2>&1 & pids+=($!)
+'
+[ -n "${OLD_STUB:-}" ] || stub='
+import os, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.bind(sys.argv[1])
+store = {}
+while True:
+    msg, fds, _, _ = socket.recv_fds(s, 4096, 1024)
+    tags = msg.decode().splitlines()
+    name = next((t[7:] for t in tags if t.startswith("FDNAME=")), "stored")
+    if "FDSTOREREMOVE=1" in tags: fds += store.pop(name, [])
+    elif "FDSTORE=1" in tags: store.setdefault(name, []).extend(fds); continue
+    for fd in fds: os.close(fd)
+'
+python3 -c "$stub" /run/containerd-nydus/notify.sock > "$LOGS/notify.log" 2>&1 & pids+=($!)
 timeout 10 sh -c 'until [ -S /run/containerd-nydus/notify.sock ]; do sleep 0.2; done'
 NOTIFY_SOCKET=/run/containerd-nydus/notify.sock FDSTORE=512 RUST_BACKTRACE=1 \
   containerd-nydus --config /etc/nydus/config.toml > "$LOGS/snapshotter.log" 2>&1 &
