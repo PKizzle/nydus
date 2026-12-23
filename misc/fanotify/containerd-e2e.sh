@@ -46,7 +46,9 @@ command -v runc
 for bin in containerd-nydus nydus-image nydusify containerd containerd-shim-runc-v2 ctr nerdctl registry; do
   install -m 755 "$BIN_DIR/$bin" /usr/local/bin/
 done
-export PATH=/usr/local/bin:$PATH
+# Every `timeout` below and in snapshotter-e2e.sh dumps the stuck tasks before it ends a command.
+mkdir -p "$LOGS/bin"; ln -sf "$HERE/fanotify/hang-timeout.sh" "$LOGS/bin/timeout"
+export PATH=$LOGS/bin:/usr/local/bin:$PATH
 
 cat > "$LOGS/registry.yml" <<EOF
 version: 0.1

@@ -103,6 +103,14 @@ jobs:
       KERNEL_MODULES_DEB: ${{ matrix.modules_deb }}
       KERNEL_SHA256: ${{ matrix.sha256 }}
       EROFS_FOLIO: ${{ matrix.erofs_folio }}
+      # Every VM step has two limits: hang-timeout.sh in the guest dumps the stuck tasks, and
+      # vm-run.sh on the host covers a guest that cannot. From the durations of about 700 jobs: the
+      # self-test and ASan steps take up to 10s, plus 60s in the few runs that stalled and went on,
+      # hence 120s and, with the 60s a dump may take, 200s on the host. The suites (300s each, see
+      # run-all.sh) take up to 401s together, so 900s fits one hang. The containerd test takes up to
+      # 67s and its longest own limit is 300s: 480s and 600s. The job limit fits one hang per step
+      # even after the slowest build seen (22 min).
+      HANG_TIMEOUT: ${{ github.workspace }}/misc/fanotify/hang-timeout.sh
     steps:
     - name: Checkout
       uses: actions/checkout@v6
@@ -159,12 +167,15 @@ jobs:
         D="$RUNNER_TEMP/folio"; mkdir -p "$D"
         bash misc/erofs-folio/demo-image.sh "$D/demo.erofs" 512 4096
         truncate -s 64M "$D/ext4.img"; mkfs.ext4 -q -F "$D/ext4.img"
-        vng --run "$VMLINUZ" --user root --cpus 2 --memory 1G --rwdir "$RUNNER_TEMP" --exec "
-          set -e
-          modprobe erofs
-          mkdir -p /var/tmp/folio && mount -o loop '$D/ext4.img' /var/tmp/folio
-          '$GITHUB_WORKSPACE/target/release/examples/erofs_folio_probe' /var/tmp/folio '$D/demo.erofs' || true
-        " | tee "$D/probe.log"
+        cat > "$D/guest.sh" <<EOF
+        set -e
+        echo "guest up, kernel \$(uname -r)"
+        modprobe erofs
+        mkdir -p /var/tmp/folio && mount -o loop '$D/ext4.img' /var/tmp/folio
+        '$GITHUB_WORKSPACE/target/release/examples/erofs_folio_probe' /var/tmp/folio '$D/demo.erofs' || true
+        EOF
+        misc/fanotify/vm-run.sh 200 --cpus 2 --memory 1G --exec "bash $HANG_TIMEOUT 120 bash $D/guest.sh" \
+          | tee "$D/probe.log"
         bash misc/erofs-folio/expect.sh "$D/probe.log" "$EROFS_FOLIO" image
     - name: Run misc/fanotify in the VM
       if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
@@ -195,7 +206,7 @@ jobs:
         bash misc/fanotify/run-all.sh
         EOF
         cat "$RUNNER_TEMP/guest.sh"
-        vng --run "$VMLINUZ" --user root --cpus 4 --memory 6G --rwdir "$RUNNER_TEMP" --exec "bash $RUNNER_TEMP/guest.sh"
+        misc/fanotify/vm-run.sh 900 --cpus 4 --memory 6G --exec "bash $RUNNER_TEMP/guest.sh"
     # The production path through containerd: Prepare -> in-process fanotify daemon -> container
     # reads, and the auto-accel lifecycle (misc/fanotify/containerd-e2e.sh), on the 7.3.y LTS
     # kernel. The guest has neither docker nor network, so docker stages the registry storage and
@@ -240,7 +251,7 @@ jobs:
         cd '$GITHUB_WORKSPACE'
         BIN_DIR='$E/bin' REGISTRY_DIR='$E/registry' IMG='$E/containerd.img' bash misc/fanotify/containerd-e2e.sh
         EOF
-        vng --run "$VMLINUZ" --user root --cpus 4 --memory 6G --rwdir "$RUNNER_TEMP" --exec "bash $E/guest.sh" \
+        misc/fanotify/vm-run.sh 600 --cpus 4 --memory 6G --exec "bash $HANG_TIMEOUT 480 bash $E/guest.sh" \
           | tee "$E/vm.log"
         grep -qx '==== CONTAINERD E2E: PASS ====' "$E/vm.log"
     # The sanitizer jobs have no >= 6.14 kernel, so the nydus-service tests that need one (the
@@ -283,7 +294,8 @@ jobs:
           '$ASAN_SERVICE_TEST_BIN' --include-ignored --skip block_nbd:: --test-threads=4 --nocapture > '$D/test.log' 2>&1
         echo "exit status \$?" >> '$D/test.log'
         EOF
-        vng --run "$VMLINUZ" --user root --cpus 4 --memory 6G --rwdir "$RUNNER_TEMP" --exec "bash $D/guest.sh"
+        misc/fanotify/vm-run.sh 200 --cpus 4 --memory 6G --exec "bash $HANG_TIMEOUT 120 bash $D/guest.sh" ||
+          { cat "$D/test.log"; exit 1; }
         cat "$D/test.log"
         # The kernel-fixture tests are ignored outside this VM, hence --include-ignored (the NBD
         # test needs a module the guest lacks), and --nocapture, without which libtest hides a

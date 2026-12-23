@@ -8,6 +8,7 @@
 #
 # Needs root, Linux >= 6.14, cargo, and ROOT on ext4 (tmpfs has no pre-content marks).
 set -u
+. "$(dirname "$0")/lib.sh"
 NI="${NYDUS_IMAGE:-./target/release/nydus-image}"
 CARGO="${CARGO:-cargo}"
 ROOT="${ROOT:-/var/tmp/release-unmount}"
@@ -29,12 +30,9 @@ cp "$ROOT/out/$META" "$ROOT/artifact/backend/$META"
 cp "$BOOTSTRAP" "$ROOT/artifact/bootstrap"
 cp "$BOOTSTRAP" "$ROOT/artifact/stage/bootstrap"
 
-# A test filter that matches nothing passes with "0 passed": require each test to have run.
 for test in release_unmounts_fanotify_erofs shutdown_keeps_busy_fanotify_mounts_live; do
-  OUT=$(NYDUS_E2E_ROOT="$ROOT" "$CARGO" test -p nydus-snapshotter --lib \
-    "daemon::tests::$test" -- --ignored --exact --nocapture 2>&1)
-  echo "$OUT" | tail -5
-  echo "$OUT" | grep -q "test result: ok. 1 passed" || fail "$test failed or did not run"
+  NYDUS_E2E_ROOT="$ROOT" run_one_test "$test" "$CARGO" test -p nydus-snapshotter --lib \
+    "daemon::tests::$test" -- --ignored --exact --nocapture
 done
 if grep -q " $ROOT/snapshotter" /proc/self/mounts; then
   grep " $ROOT/snapshotter" /proc/self/mounts
