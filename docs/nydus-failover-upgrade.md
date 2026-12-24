@@ -23,6 +23,11 @@ running containers must keep their rootfs mounts working while the process bounc
    (`LISTEN_FDS`/`LISTEN_FDNAMES`). `DaemonSupervisor::restore_from_store` matches each fd to its
    persisted `upgrade.state` + daemon record, restores the in-process daemon around the live fd,
    and containers resume without a remount.
+4. When a mount's last user is gone, the daemon is stopped, its mount unmounted, and the fd evicted
+   with `FDSTOREREMOVE=1`, which systemd handles asynchronously. Until then its copy keeps a
+   fanotify group open that nobody reads, and the kernel would hold every read of the same cache
+   files until that group answers. The daemon therefore drops its marks right after the unmount
+   (`FanotifyHandler::release_marks`), never while the mount is still up.
 
 Every state file involved (`upgrade.state`, the per-daemon records under
 `<root>/daemons/records/`, the tarfs verity sidecars) is written via temp-file + fsync + rename,
