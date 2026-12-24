@@ -16,4 +16,4 @@ mkfifo "$HANG_VM/mon.in" "$HANG_VM/mon.out"
   vng --run "$VMLINUZ" --user root ${RWDIR:+--rwdir "$RWDIR"} \
   --append earlycon=uart8250,io,0x2f8,115200 --append keep_bootcon --append panic_print=0xe0 \
   --append unknown_nmi_panic --append sysctl.kernel.panic_on_unrecovered_nmi=1 "$@" \
-  --qemu-opts="-chardev file,id=hang,path=$HANG_VM/console -device isa-serial,index=1,chardev=hang -chardev pipe,id=mon,path=$HANG_VM/mon -mon chardev=mon"
+  --qemu-opts="-chardev file,id=hang,path=$HANG_VM/console -device isa-serial,index=1,chardev=hang -chardev pipe,id=mon,path=$HANG_VM/mon -mon chardev=mon ${QEMU_OPTS:-}"

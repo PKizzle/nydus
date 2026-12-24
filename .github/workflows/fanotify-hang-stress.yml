@@ -78,15 +78,16 @@ jobs:
     timeout-minutes: 240
     strategy:
       fail-fast: false
-      # Leaves at least twelve of the account's twenty concurrent jobs to pull requests.
-      max-parallel: 8
+      # Leaves at least eleven of the account's twenty concurrent jobs to pull requests.
+      max-parallel: 9
       matrix:
         include:
         - {leg: ab-e2e, n: 1, kind: e2e, variants: 9p tmpfs disk, kernel: 7.3.10}
-        - {leg: ab-e2e, n: 2, kind: e2e, variants: 9p tmpfs disk, kernel: 7.3.10}
+        - {leg: why, n: 1, kind: e2e, variants: 9p noioeventfd noeventidx pci, kernel: 7.3.10}
+        - {leg: why, n: 2, kind: e2e, variants: 9p noioeventfd noeventidx pci, kernel: 7.3.10}
+        - {leg: why, n: 3, kind: e2e, variants: 9p noioeventfd noeventidx pci, kernel: 7.3.10}
         - {leg: ab-suites, n: 1, kind: suites, variants: 9p tmpfs disk, kernel: 7.3.10}
-        - {leg: ab-suites, n: 2, kind: suites, variants: 9p tmpfs disk, kernel: 7.3.10}
-        - {leg: ab-suites, n: 3, kind: suites, variants: 9p tmpfs disk, kernel: 7.4-rc7}
+        - {leg: ab-suites, n: 2, kind: suites, variants: 9p tmpfs disk, kernel: 7.4-rc7}
         - {leg: soak-e2e, n: 1, kind: e2e, variants: tmpfs, kernel: 7.3.10}
         - {leg: soak-suites, n: 1, kind: suites, variants: tmpfs, kernel: 7.3.10}
         - {leg: soak-suites, n: 2, kind: suites, variants: tmpfs, kernel: 7.4-rc7}

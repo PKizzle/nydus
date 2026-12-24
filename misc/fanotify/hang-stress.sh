@@ -8,6 +8,10 @@
 #     9p     a vng --rwdir
 #     tmpfs  the guest's /var/tmp
 #     disk   an ext4 on a virtio-blk disk, a sparse file on the runner
+#   and, with 9p, one change each to find the lost notification:
+#     noioeventfd  kicks reach QEMU synchronously in the vCPU thread, not through an eventfd
+#     noeventidx   no notification suppression by index
+#     pci          a q35 machine: PCI devices with MSI-X instead of virtio-mmio on the IOAPIC
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT="$RUNNER_TEMP/out"; W="$RUNNER_TEMP/w"; mkdir -p "$OUT" "$W"
@@ -21,7 +25,7 @@ cat > "$HERE/hang-guest.sh" <<EOF
 echo "guest up, \$(uname -r), cpus \$(nproc)"
 modprobe erofs
 case \$1 in
-  9p) D=\$2
+  9p | noioeventfd | noeventidx | pci) D=\$2
     # The latency of the share itself, before the test loads it.
     for bs in 4k 512k; do
       dd if=/dev/zero of=\$D/probe bs=\$bs count=500 conv=notrunc 2>&1 | sed -n "s/^.*copied/9P PROBE \$bs x 500/p"
@@ -57,13 +61,16 @@ i=0; bad=0; read -ra variants <<<"$VARIANTS"; end=$((SECONDS + BUDGET))
 while [ $SECONDS -lt $end ]; do
   i=$((i + 1)); t=$SECONDS; log="$W/current.log"; : > "$log"; mkdir -p "$W/tmp-$i" "$W/d-$i"
   v=${variants[$(((i - 1) % ${#variants[@]}))]}; args=()
-  export RWDIR=
+  export RWDIR='' QEMU_OPTS=''
   case $v in
     9p) RWDIR="$RUNNER_TEMP" ;;
+    noioeventfd) RWDIR="$RUNNER_TEMP" QEMU_OPTS="-global virtio-mmio.ioeventfd=off" ;;
+    noeventidx) RWDIR="$RUNNER_TEMP" QEMU_OPTS="-global virtio-9p-device.event_idx=off" ;;
+    pci) RWDIR="$RUNNER_TEMP" args=(--disable-microvm) ;;
     disk) truncate -s 8G "$W/tmp-$i/disk.img"; args=(--disk "$W/tmp-$i/disk.img") ;;
   esac
   c0=$(psi cpu) d0=$(psi io) s0=$(steal)
-  "$HERE/hang-queues.sh" "$log" "$W/tmp-$i" > "$W/tmp-$i.queues" 2>&1 & watcher=$!
+  "$HERE/hang-queues.sh" "$W/tmp-$i" > "$W/tmp-$i.queues" 2>&1 & watcher=$!
   # A pipe, because QEMU opens stdout and stderr by path and the two would overwrite each other.
   TMPDIR="$W/tmp-$i" "$HERE/vm-run.sh" $host --cpus 4 --memory 6G "${args[@]}" \
     --append log_buf_len=4M --append sysctl.kernel.hung_task_timeout_secs=10 \
@@ -72,13 +79,14 @@ while [ $SECONDS -lt $end ]; do
     < /dev/null 2>&1 | cat >> "$log"
   rc=${PIPESTATUS[0]}; r=FAIL
   hung=$(grep -a -m1 '^==== HANG: no end' "$log" | cut -c1-150)
-  if [ -n "$hung" ]; then r=HANG; wait $watcher; else kill $watcher; grep -aqF "$pass" "$log" && r=pass; fi
+  kill $watcher 2>/dev/null; wait $watcher 2>/dev/null
+  if [ -n "$hung" ]; then r=HANG; elif grep -aqF "$pass" "$log"; then r=pass; fi
   blocked=$(sed -n '/^== kernel warnings/,$p' "$log" | grep -acE 'more than|stall|respond|emory|oom')
-  echo "RESULT leg=$LEG kind=$KIND v=$v i=$i $r rc=$rc secs=$((SECONDS - t)) blocked=$blocked" \
+  echo "RESULT leg=$LEG kind=$KIND v=$v i=$i $r rc=$rc secs=$((SECONDS - t)) blocked=$blocked quiet_s=$(sed -n 's/.*RESUMED after \([0-9]*\) s.*/\1/p' "$W/tmp-$i.queues" | sort -n | tail -1)" \
     "psi_cpu_ms=$((($(psi cpu) - c0) / 1000)) psi_io_ms=$((($(psi io) - d0) / 1000)) steal=$(($(steal) - s0))" \
     "$(grep -a -m1 '^PEAK' "$log" | tr -d '\r') $(grep -a '^9P PROBE' "$log" | tr -d '\r' | tr '\n' ' ') $hung"
   cp "$log" "$OUT/$LEG-$i-$v-$r.log"
-  if [ $r = HANG ]; then cp "$W/tmp-$i.queues" "$OUT/$LEG-$i-$v-$r.queues"; fi
+  cp "$W/tmp-$i.queues" "$OUT/$LEG-$i-$v-$r.queues"
   # Return this VM's disk space and page cache; a full runner disk would look like a slow one.
   truncate -c -s 0 "$W/d-$i/ext4.img" "$W/tmp-$i/disk.img" 2>/dev/null
   # A broken harness fails every time: stop early instead of using up the budget.
