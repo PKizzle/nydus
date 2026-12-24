@@ -3847,15 +3847,15 @@ mod tests {
         drop(meta);
         release.send(()).unwrap();
 
-        // The reader is dropped when the loader ends. That attempt reads the metadata four
-        // times (read_metadata retries three times); a loader that kept going after the
-        // cache was gone would have made its further attempts first.
+        // The reader is dropped when the loader ends. That attempt reads the metadata once; a
+        // loader that kept going after the cache was gone would have made its further attempts
+        // first.
         dropped
             .recv_timeout(Duration::from_secs(60))
             .expect("the loader never ended");
         assert_eq!(
             reads.load(Ordering::SeqCst),
-            4,
+            1,
             "the load kept retrying for a cache that was gone"
         );
     }

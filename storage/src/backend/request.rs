@@ -220,6 +220,11 @@ impl Request {
         self.dragonfly_scheduler_endpoint().is_empty()
     }
 
+    /// Whether a request with this context goes through the configured proxy.
+    fn routes_via_proxy(&self, context: &BackendContext, temp_disable_proxy: bool) -> bool {
+        !(temp_disable_proxy || context.disable_proxy || self.proxy_config.url.is_empty())
+    }
+
     /// Route a request through the appropriate path.
     #[allow(clippy::too_many_arguments)]
     pub fn call<R: Read + Clone + Send + 'static>(
@@ -239,12 +244,12 @@ impl Request {
         // Populate context for diagnostic logging
         context.method = method.to_string();
         context.url = super::redact_url(url);
-        context.using_proxy = false;
+        context.using_proxy = self.routes_via_proxy(context, temp_disable_proxy);
 
         // If proxy is disabled for this request or no proxy is configured, go direct.
         // When temp_disable_proxy is true (auth requests), also skip the Connection-level
         // HTTP proxy to prevent use_http from rewriting the auth realm URL scheme.
-        if temp_disable_proxy || context.disable_proxy || self.proxy_config.url.is_empty() {
+        if !context.using_proxy {
             trace!(
                 "request path: DIRECT (temp_disable={}, ctx_disable={}, no_proxy={}), url={}",
                 temp_disable_proxy,
@@ -289,7 +294,6 @@ impl Request {
                     ));
                 }
 
-                context.using_proxy = true;
                 context.using_proxy_sdk = true;
                 trace!(
                     "request path: SDK_PROXY, endpoint={}, url={}",
@@ -332,7 +336,6 @@ impl Request {
 
             // #2: Http proxy path
             // This runs for both pure HTTP proxy and SDK-fallback-to-HTTP paths.
-            context.using_proxy = true;
             trace!(
                 "request path: HTTP_PROXY, proxy_url={}, url={}",
                 super::redact_url(&self.proxy_config.url),
@@ -420,9 +423,7 @@ impl Request {
         #[cfg(feature = "backend-dragonfly-proxy")]
         {
             let endpoint = self.dragonfly_scheduler_endpoint();
-            let use_sdk = !temp_disable_proxy
-                && !context.disable_proxy
-                && !self.proxy_config.url.is_empty()
+            let use_sdk = self.routes_via_proxy(context, temp_disable_proxy)
                 && !endpoint.is_empty()
                 && !context.disable_proxy_sdk
                 && method == Method::GET;
@@ -451,7 +452,7 @@ impl Request {
         headers.extend(self.custom_headers.clone());
         context.method = method.to_string();
         context.url = super::redact_url(url);
-        context.using_proxy = false;
+        context.using_proxy = self.routes_via_proxy(context, temp_disable_proxy);
         self.connection
             .call_stream_status(method, url, query, headers, temp_disable_proxy, dst)
             .map_err(RequestError::Connection)
@@ -639,6 +640,49 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(matches!(result, Err(RequestError::Connection(_))));
+    }
+
+    /// `retry_op` limits the fallback to the origin only for a request that used the proxy.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support io_uring")]
+    fn test_context_records_whether_the_proxy_was_used() {
+        const URL: &str = "http://127.0.0.1:1/nonexistent";
+        for (proxy_url, disable_proxy, expected) in [
+            ("", false, false),
+            ("http://127.0.0.1:1", false, true),
+            ("http://127.0.0.1:1", true, false),
+        ] {
+            let req = make_request(proxy_url, "");
+            let ctx = || BackendContext {
+                disable_proxy,
+                ..Default::default()
+            };
+
+            let mut buffered = ctx();
+            let _ = req.call::<&[u8]>(
+                Method::GET,
+                URL,
+                None,
+                None,
+                &mut HeaderMap::new(),
+                true,
+                &mut buffered,
+                false,
+            );
+            assert_eq!(buffered.using_proxy, expected);
+
+            let mut streamed = ctx();
+            let _ = req.call_stream_status(
+                Method::GET,
+                URL,
+                None,
+                &mut HeaderMap::new(),
+                &mut streamed,
+                false,
+                &mut [0u8; 4],
+            );
+            assert_eq!(streamed.using_proxy, expected);
+        }
     }
 
     #[test]
