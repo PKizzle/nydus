@@ -75,6 +75,11 @@ struct ImageCapture {
     /// `Inner::mount_marks`) — removing the mark when one image finishes
     /// would silently end event delivery for every other in-flight capture.
     mark_dev: u64,
+    /// Mount id of a container's root mount, for a capture made by
+    /// `attach_container`. Its mark is its own (not counted in
+    /// `Inner::mount_marks`), and its events carry paths relative to the
+    /// container's root, so they are attributed by this id, not by path.
+    container_mnt: Option<u64>,
     first_seen: Instant,
     last_event: Instant,
     /// Ordered list of first-seen paths (relative to mount_root, image-root style: `/bin/app`).
@@ -95,6 +100,7 @@ impl ImageCapture {
             image_ref,
             mount_root,
             mark_dev,
+            container_mnt: None,
             first_seen: now,
             last_event: now,
             files: Vec::new(),
@@ -372,6 +378,64 @@ impl AccessTracer {
         Ok(())
     }
 
+    /// Record what container `pid` of `image_ref` reads through its root mount.
+    ///
+    /// The mark goes on the mount inside the container's mount namespace: a
+    /// `FAN_MARK_MOUNT` mark covers one mount, and the container reads through
+    /// its own copy of the host-side rootfs mount. The capture ends when it
+    /// settles. Returns false when nothing is recorded because the tracer is
+    /// disabled or the image is already accelerated.
+    #[cfg(target_os = "linux")]
+    pub fn attach_container(&self, image_ref: &str, pid: u32) -> Result<bool> {
+        let Some(fanotify) = self.inner.fanotify.as_ref() else {
+            return Ok(false);
+        };
+        if self.is_already_accelerated(image_ref) {
+            self.inner
+                .metrics
+                .skipped_already_accelerated_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(false);
+        }
+        let mount_root = PathBuf::from(format!("/proc/{pid}/root"));
+        let (root, mnt_id) = open_mount(&mount_root)?;
+        // A process outside a container shares the host's root mount, and marking that would
+        // record the whole node.
+        anyhow::ensure!(
+            mnt_id != open_mount(Path::new("/"))?.1,
+            "process {pid} does not run in a container"
+        );
+        // Taken first, so an event that follows the mark finds its capture.
+        let mut mounts = self
+            .inner
+            .mounts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("access_tracer mounts mutex poisoned"))?;
+        fanotify
+            .mark(
+                MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_MOUNT,
+                MaskFlags::FAN_OPEN | MaskFlags::FAN_ACCESS,
+                &root,
+                None::<&Path>,
+            )
+            .with_context(|| format!("mark the root mount of process {pid}"))?;
+        // Mount ids are reused: one still held by an earlier capture belongs to a mount that is gone.
+        mounts.retain(|_, state| state.container_mnt != Some(mnt_id));
+        let mut capture = ImageCapture::new(image_ref.to_string(), mount_root.clone(), 0);
+        capture.container_mnt = Some(mnt_id);
+        mounts.insert(mount_root, capture);
+        info!(
+            image = image_ref,
+            pid, "access_tracer attached to container"
+        );
+        Ok(true)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn attach_container(&self, _image_ref: &str, _pid: u32) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Drop every capture reference `holder` (a snapshot key) attached, tearing
     /// down captures whose refcount reaches zero. Called from the gRPC
     /// `remove()` path so tracer state shrinks with the snapshots that created
@@ -515,6 +579,7 @@ impl AccessTracer {
                 }
                 state.settled = true;
             }
+            drop_settled_containers(&self.inner, &mut mounts);
         }
         if !had_state {
             return Ok(false);
@@ -606,6 +671,11 @@ impl AccessTracer {
             .collect();
         for path in to_remove {
             if let Some(state) = mounts.remove(&path) {
+                #[cfg(target_os = "linux")]
+                if state.container_mnt.is_some() {
+                    unmark_container(&self.inner, &state);
+                    continue;
+                }
                 // Refcounted: other images' captures share the same vfsmount
                 // mark, so removing it outright here would silently end
                 // event delivery for every other in-flight capture.
@@ -689,6 +759,56 @@ fn mount_dev(path: &Path) -> Result<u64> {
 #[cfg(not(target_os = "linux"))]
 fn mount_dev(_path: &Path) -> Result<u64> {
     Ok(0)
+}
+
+/// Open a mount's root directory and read the id of the mount the descriptor is on.
+#[cfg(target_os = "linux")]
+fn open_mount(root: &Path) -> Result<(std::fs::File, u64)> {
+    let file = std::fs::File::open(root).with_context(|| format!("open {}", root.display()))?;
+    let mnt_id = fd_mnt_id(file.as_fd())?;
+    Ok((file, mnt_id))
+}
+
+#[cfg(target_os = "linux")]
+fn fd_mnt_id(fd: std::os::fd::BorrowedFd<'_>) -> Result<u64> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
+        .context("read fdinfo")?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .context("fdinfo has no mnt_id")?
+        .trim()
+        .parse()
+        .context("parse mnt_id")
+}
+
+/// Remove the mark of a container capture. The mount, and the mark with it, is usually gone, and
+/// the pid may name another process by now.
+#[cfg(target_os = "linux")]
+fn unmark_container(inner: &Inner, state: &ImageCapture) {
+    if let Some(fanotify) = inner.fanotify.as_ref()
+        && let Ok((root, mnt_id)) = open_mount(&state.mount_root)
+        && state.container_mnt == Some(mnt_id)
+    {
+        let _ = fanotify.mark(
+            MarkFlags::FAN_MARK_REMOVE | MarkFlags::FAN_MARK_MOUNT,
+            MaskFlags::FAN_OPEN | MaskFlags::FAN_ACCESS,
+            &root,
+            None::<&Path>,
+        );
+    }
+}
+
+/// End the settled container captures. No snapshot removal detaches them, unlike the captures
+/// `attach` makes.
+#[cfg(target_os = "linux")]
+fn drop_settled_containers(inner: &Inner, mounts: &mut HashMap<PathBuf, ImageCapture>) {
+    mounts.retain(|_, state| {
+        let ended = state.settled && state.container_mnt.is_some();
+        if ended {
+            unmark_container(inner, state);
+        }
+        !ended
+    });
 }
 
 fn compile_exclude_patterns(globs: &[String]) -> Vec<Pattern> {
@@ -791,7 +911,7 @@ fn process_events(inner: &Inner, events: Vec<nix::sys::fanotify::FanotifyEvent>)
         };
 
         if let Some(path) = path_buf
-            && let Err(err) = record_event(inner, &path)
+            && let Err(err) = record_event(inner, &path, || fd_mnt_id(fd).ok())
         {
             debug!(error = %err, "access_tracer dropped event");
             inner
@@ -803,17 +923,32 @@ fn process_events(inner: &Inner, events: Vec<nix::sys::fanotify::FanotifyEvent>)
 }
 
 #[cfg(target_os = "linux")]
-fn record_event(inner: &Inner, path: &Path) -> Result<()> {
+fn record_event(inner: &Inner, path: &Path, mnt_id: impl FnOnce() -> Option<u64>) -> Result<()> {
     let mut mounts = inner
         .mounts
         .lock()
         .map_err(|_| anyhow::anyhow!("mounts mutex poisoned"))?;
+    // The mount id costs a read of fdinfo, so it is only looked up when a container is traced.
+    if mounts.values().any(|state| state.container_mnt.is_some())
+        && let Some(mnt_id) = mnt_id()
+        && let Some(state) = mounts
+            .values_mut()
+            .find(|state| state.container_mnt == Some(mnt_id))
+    {
+        // The path of an unlinked file names nothing that could be prefetched.
+        let rel = path.to_string_lossy();
+        if !rel.ends_with(" (deleted)") {
+            record_path(inner, state, rel.into_owned());
+        }
+        return Ok(());
+    }
     // Find the longest matching mount_root prefix (HashMap iteration order is
     // arbitrary, and nested roots must resolve to the most specific capture).
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut matched: Option<&mut ImageCapture> = None;
     for state in mounts.values_mut() {
-        if canonical.starts_with(&state.mount_root)
+        if state.container_mnt.is_none()
+            && canonical.starts_with(&state.mount_root)
             && matched.as_ref().is_none_or(|best| {
                 state.mount_root.as_os_str().len() > best.mount_root.as_os_str().len()
             })
@@ -823,9 +958,6 @@ fn record_event(inner: &Inner, path: &Path) -> Result<()> {
     }
     let state =
         matched.ok_or_else(|| anyhow::anyhow!("no mount root matches {}", canonical.display()))?;
-    if state.settled {
-        return Ok(());
-    }
     let rel = canonical
         .strip_prefix(&state.mount_root)
         .map(|p| {
@@ -834,20 +966,23 @@ fn record_event(inner: &Inner, path: &Path) -> Result<()> {
             s
         })
         .unwrap_or_else(|_| canonical.to_string_lossy().into_owned());
+    record_path(inner, state, rel);
+    Ok(())
+}
 
-    if inner.exclude_patterns.iter().any(|p| p.matches(&rel)) {
-        return Ok(());
-    }
-    if state.seen.contains(&rel) {
-        return Ok(());
-    }
-    if state.files.len() >= inner.config.max_files {
-        return Ok(());
+/// Append `rel`, a path from the image root, to the capture.
+#[cfg(target_os = "linux")]
+fn record_path(inner: &Inner, state: &mut ImageCapture, rel: String) {
+    if state.settled
+        || inner.exclude_patterns.iter().any(|p| p.matches(&rel))
+        || state.seen.contains(&rel)
+        || state.files.len() >= inner.config.max_files
+    {
+        return;
     }
     state.last_event = Instant::now();
     state.seen.insert(rel.clone());
     state.files.push(rel);
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -858,6 +993,15 @@ fn check_settle(inner: &Inner, settle_idle: Duration, settle_max: Duration) {
     let mut flushes: Vec<(String, Vec<String>)> = Vec::new();
     if let Ok(mut mounts) = inner.mounts.lock() {
         let now = Instant::now();
+        // An image is idle once all its mounts are: a container still opening files must not be
+        // cut off because its lower directories went quiet.
+        let mut last_event: HashMap<String, Instant> = HashMap::new();
+        for state in mounts.values().filter(|state| !state.settled) {
+            let last = last_event
+                .entry(state.image_ref.clone())
+                .or_insert(state.last_event);
+            *last = (*last).max(state.last_event);
+        }
         // Aggregate per-image: a single image may have multiple mounts
         // (different snapshot keys) and we want one flush per image with
         // de-duplicated paths preserving first-seen order across mounts.
@@ -866,7 +1010,7 @@ fn check_settle(inner: &Inner, settle_idle: Duration, settle_max: Duration) {
             if state.settled {
                 continue;
             }
-            let idle = now.duration_since(state.last_event);
+            let idle = now.duration_since(last_event[&state.image_ref]);
             let elapsed = now.duration_since(state.first_seen);
             if state.files.is_empty() {
                 if elapsed >= settle_max {
@@ -921,6 +1065,7 @@ fn check_settle(inner: &Inner, settle_idle: Duration, settle_max: Duration) {
             }
             flushes.push((image_ref, files));
         }
+        drop_settled_containers(inner, &mut mounts);
     }
 
     for (image_ref, files) in flushes {
@@ -1038,6 +1183,122 @@ mod tests {
         );
         assert_eq!(profile.image, "registry/app:1");
         assert_eq!(profile.prefetch_files(), vec!["/bin/a", "/bin/b", "/etc/c"]);
+    }
+
+    /// A tracer without a fanotify group, and the profile store it writes to.
+    #[cfg(target_os = "linux")]
+    fn disabled_tracer(dir: &Path) -> (Arc<AccessTracer>, PrefetchProfileStore) {
+        let store = PrefetchProfileStore::new(dir.join("profiles"));
+        let config = AccessCaptureConfig {
+            enable: false,
+            ..Default::default()
+        };
+        (AccessTracer::start(config, store.clone(), None), store)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn container_events_are_attributed_by_mount_and_end_with_the_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tracer, store) = disabled_tracer(tmp.path());
+        let inner = &tracer.inner;
+        for (image, mnt_id) in [("app", 7), ("db", 8)] {
+            let root = PathBuf::from(format!("/proc/{}/root", u32::MAX - mnt_id));
+            let mut capture = ImageCapture::new(image.to_string(), root.clone(), 0);
+            capture.container_mnt = Some(u64::from(mnt_id));
+            inner.mounts.lock().unwrap().insert(root, capture);
+        }
+        for (path, mnt_id) in [
+            ("/bin/app", 7),
+            ("/bin/db", 8),
+            ("/etc/app", 7),
+            ("/etc/gone (deleted)", 7),
+            ("/proc/1/maps", 7),
+        ] {
+            record_event(inner, Path::new(path), || Some(mnt_id)).unwrap();
+        }
+        assert!(record_event(inner, Path::new("/bin/host"), || Some(9)).is_err());
+        let hour = Duration::from_secs(3600);
+        check_settle(inner, Duration::ZERO, hour);
+        let files: Vec<_> = store
+            .list()
+            .unwrap()
+            .iter()
+            .map(|profile| (profile.image.clone(), profile.prefetch_files()))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                (
+                    "app".to_string(),
+                    vec!["/bin/app".to_string(), "/etc/app".to_string()]
+                ),
+                ("db".to_string(), vec!["/bin/db".to_string()]),
+            ]
+        );
+        assert!(inner.mounts.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_idle_mount_does_not_settle_an_image_that_is_still_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tracer, store) = disabled_tracer(tmp.path());
+        let inner = &tracer.inner;
+        for (root, idle) in [("/idle", 10), ("/active", 0)] {
+            let mut capture = ImageCapture::new("app".to_string(), root.into(), 0);
+            capture.files.push(format!("/bin{root}"));
+            capture.last_event -= Duration::from_secs(idle);
+            inner.mounts.lock().unwrap().insert(root.into(), capture);
+        }
+        check_settle(inner, Duration::from_secs(5), Duration::from_secs(60));
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    /// A process whose root is another mount in its own namespace, as in a container, that reads
+    /// a file only once the tracer is attached.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root: fanotify_init and a mount namespace"]
+    fn attach_container_records_reads_inside_its_mount_namespace() {
+        use std::io::{BufRead, Write};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PrefetchProfileStore::new(tmp.path().join("profiles"));
+        let config = AccessCaptureConfig::default();
+        let tracer = AccessTracer::start(config, store.clone(), None);
+        assert!(tracer.status().enabled);
+
+        let mut child = std::process::Command::new("unshare")
+            .args(["--mount", "sh", "-c"])
+            .arg(
+                "mount --bind / /mnt && cd /mnt && pivot_root . mnt && \
+                 echo ready && read -r _ && cat /etc/os-release >/dev/null && echo read && read -r _",
+            )
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+
+        assert!(tracer.attach_container("app", std::process::id()).is_err());
+        assert!(tracer.attach_container("app", child.id()).unwrap());
+        writeln!(stdin, "go").unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "read");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(tracer.settle_image("app").unwrap());
+        drop(stdin);
+        child.wait().unwrap();
+
+        let files = store.list().unwrap()[0].prefetch_files();
+        // /etc/os-release is a symlink on most distributions; the event names its target.
+        assert!(
+            files.iter().any(|f| f.ends_with("/os-release")),
+            "{files:?}"
+        );
+        assert!(files.iter().any(|f| f.ends_with("/cat")), "{files:?}");
+        assert_eq!(tracer.status().active_images, 0);
     }
 
     /// Regression: pre-fix, `AccessTracer::start` was called with
