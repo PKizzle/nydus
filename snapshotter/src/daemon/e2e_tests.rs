@@ -1082,3 +1082,172 @@ fn registry_credentials_survive_restart_and_heal() {
     assert!(leaked.is_empty(), "credentials on disk: {leaked:#?}");
     println!("NO_SECRETS_ON_DISK_OK");
 }
+
+/// The client half of the cancelled-`Prepare` tests: containerd's calls over the socket.
+struct Client(
+    containerd_snapshots::api::snapshots::v1::snapshots_client::SnapshotsClient<
+        crate::containerd_grpc::ContainerdChannel,
+    >,
+);
+
+impl Client {
+    fn new(socket: &Path) -> Self {
+        let channel = crate::containerd_grpc::ContainerdChannel::new(socket, "k8s.io");
+        Self(
+            containerd_snapshots::api::snapshots::v1::snapshots_client::SnapshotsClient::new(
+                channel,
+            ),
+        )
+    }
+
+    async fn prepare(&self, key: &str, parent: &str) {
+        let labels = [(
+            crate::source::labels::NYDUS_FS_DRIVER.to_string(),
+            "fanotify".to_string(),
+        )];
+        let request = containerd_snapshots::api::snapshots::v1::PrepareSnapshotRequest {
+            key: key.to_string(),
+            parent: parent.to_string(),
+            labels: labels.into(),
+            ..Default::default()
+        };
+        self.0.clone().prepare(request).await.unwrap();
+    }
+
+    async fn remove(&self, key: &str) {
+        let request = containerd_snapshots::api::snapshots::v1::RemoveSnapshotRequest {
+            key: key.to_string(),
+            ..Default::default()
+        };
+        self.0.clone().remove(request).await.unwrap();
+    }
+}
+
+/// Wait until `holders` snapshots hold the running daemon of `image_ref`.
+async fn wait_for_holders(supervisor: &DaemonSupervisor, image_ref: &str, holders: usize) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let held = {
+            let instances = supervisor.instances.read().await;
+            instances.get(image_ref).map(|inst| {
+                let held = inst.holders.lock().unwrap().len();
+                (inst.daemon.get_state(), held)
+            })
+        };
+        if held == Some((DaemonState::RUNNING, holders)) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{image_ref}: expected a running daemon with {holders} holders, got {held:?}"
+        );
+        compio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// How long a cancelled call's reset gets to reach the server before the call may go on.
+const CANCEL_DELIVERY: Duration = Duration::from_millis(500);
+
+/// A client that cancels its `Prepare` over the socket while the daemon starts leaves a tracked
+/// daemon: it serves its files, and removing the snapshot stops it and unmounts the image.
+/// `NYDUS_E2E_ROOT` as for [`registry_credentials_survive_restart_and_heal`].
+#[test]
+#[ignore = "needs root, Linux >= 6.14 and an ext4 work dir; run misc/fanotify/cancelled-prepare-test.sh"]
+fn a_prepare_cancelled_while_its_daemon_starts_keeps_the_daemon_tracked() {
+    let root = e2e_root();
+    let image_ref = format!("{}/e2e/start:1", serve_blobs(root.join("blobs")));
+    let (socket, supervisor, parent) = crate::grpc::tests::serve_nydus_image(
+        registry_config(&root.join("cancel-start")),
+        &image_ref,
+        &root.join("bootstrap"),
+    );
+    let slug = slug_for(&image_ref);
+    let mountpoint = supervisor.daemons_root().join(&slug).join("mnt");
+    // A start reads the image's record after its last look at `instances`. A FIFO there stops it
+    // at that point until the write end is opened and closed again.
+    let record = supervisor.record_path(&slug);
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    nix::unistd::mkfifo(&record, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let client = Client::new(&socket);
+        let mut prepare = Box::pin(client.prepare("k8s.io/9/c1", &parent));
+        let start = blocking::unblock(move || fs::OpenOptions::new().write(true).open(record));
+        let start = match futures::future::select(&mut prepare, start).await {
+            futures::future::Either::Left(_) => panic!("the prepare read no record"),
+            futures::future::Either::Right((start, _)) => start.unwrap(),
+        };
+        // The started daemon cannot be tracked while this is held.
+        let untracked = supervisor.instances.read().await;
+        drop(start);
+        while !is_mounted_at(&mountpoint) {
+            assert!(futures::poll!(&mut prepare).is_pending());
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(prepare);
+        compio::time::sleep(CANCEL_DELIVERY).await;
+        drop(untracked);
+
+        wait_for_holders(&supervisor, &image_ref, 1).await;
+        let (src, mnt) = (root.join("src"), mountpoint.clone());
+        blocking::unblock(move || assert_same_files(&src, &mnt)).await;
+        client.remove("k8s.io/9/c1").await;
+        assert!(!is_mounted_at(&mountpoint), "the mount outlived its daemon");
+    });
+}
+
+/// A client that cancels its `Prepare` over the socket while it heals the image's failed daemon
+/// in place stops neither the heal nor the daemon's tracking: the healed daemon serves every
+/// file and keeps both containers as holders.
+/// `NYDUS_E2E_ROOT` as for [`registry_credentials_survive_restart_and_heal`].
+#[test]
+#[ignore = "needs root, Linux >= 6.14 and an ext4 work dir; run misc/fanotify/cancelled-prepare-test.sh"]
+fn a_prepare_cancelled_while_it_heals_a_daemon_finishes_the_heal() {
+    let root = e2e_root();
+    let image_ref = format!("{}/e2e/heal:1", serve_blobs(root.join("blobs")));
+    let (socket, supervisor, parent) = crate::grpc::tests::serve_nydus_image(
+        registry_config(&root.join("cancel-heal")),
+        &image_ref,
+        &root.join("bootstrap"),
+    );
+    let mountpoint = supervisor
+        .daemons_root()
+        .join(slug_for(&image_ref))
+        .join("mnt");
+
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let client = Client::new(&socket);
+        client.prepare("k8s.io/9/c1", &parent).await;
+        wait_for_holders(&supervisor, &image_ref, 1).await;
+        nydus_service::fanotify::inject_panic_on_next_event(&mountpoint);
+        let first = mountpoint.join(&regular_files(&root.join("src"))[0]);
+        let err = fs::read(first).expect_err("the injected panic was not hit");
+        assert_eq!(err.raw_os_error(), Some(libc::EIO), "{err}");
+
+        let (healing_tx, healing_rx) = async_channel::bounded(1);
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        *super::tests::TAKEOVER_GAP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            healing_tx.send_blocking(()).unwrap();
+            let _ = go_rx.recv();
+        }));
+        let mut prepare = Box::pin(client.prepare("k8s.io/9/c2", &parent));
+        match futures::future::select(&mut prepare, Box::pin(healing_rx.recv())).await {
+            futures::future::Either::Left(_) => panic!("the prepare did not heal the daemon"),
+            futures::future::Either::Right((healing, _)) => healing.unwrap(),
+        }
+        // The healed daemon cannot be tracked while this is held.
+        let untracked = supervisor.instances.read().await;
+        go_tx.send(()).unwrap();
+        drop(prepare);
+        compio::time::sleep(CANCEL_DELIVERY).await;
+        drop(untracked);
+
+        wait_for_holders(&supervisor, &image_ref, 2).await;
+        let (src, mnt) = (root.join("src"), mountpoint.clone());
+        blocking::unblock(move || assert_same_files(&src, &mnt)).await;
+        client.remove("k8s.io/9/c1").await;
+        assert!(is_mounted_at(&mountpoint), "a held daemon was stopped");
+        client.remove("k8s.io/9/c2").await;
+        assert!(!is_mounted_at(&mountpoint), "the mount outlived its daemon");
+    });
+}
