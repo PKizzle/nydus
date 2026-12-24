@@ -70,17 +70,11 @@ jobs:
         # "cannot overwrite directory './nydusify' with non-directory".
         stage=release-artifacts
         mkdir -p "$stage"
-        for b in nydusd nydus-image nydusctl nydusify; do
-          sudo mv "target/$RUST_TARGET/release/$b" "$stage/$b"
-        done
-        # Snapshotter binaries (built by `make static-release` --workspace):
-        # containerd-nydus is the product; nydus-migrate carries the manual
+        # containerd-nydus is the snapshotter; nydus-migrate carries the manual
         # reconcile-snapshots/repair-labels subcommands operators need;
-        # nydus-credential-bridge is its deployment companion. Guarded so a
-        # target that ever drops one of them degrades the tarball, not the
-        # release.
-        for b in containerd-nydus nydus-migrate nydus-credential-bridge; do
-          [ -f "target/$RUST_TARGET/release/$b" ] && sudo mv "target/$RUST_TARGET/release/$b" "$stage/$b" || true
+        # nydus-credential-bridge is its deployment companion.
+        for b in nydusd nydus-image nydusctl nydusify containerd-nydus nydus-migrate nydus-credential-bridge; do
+          sudo mv "target/$RUST_TARGET/release/$b" "$stage/$b"
         done
         sudo cp -r misc/configs "$stage/"
         sudo chown -R $(id -un):$(id -gn) "$stage" ~/.cargo/
@@ -118,18 +112,19 @@ jobs:
         fi
         rustup target add ${RUST_TARGET}
         make -e RUST_TARGET_STATIC=$RUST_TARGET static-release
-        sudo mv target/$RUST_TARGET/release/nydusd .
-        sudo mv target/$RUST_TARGET/release/nydusctl .
-        sudo cp -r misc/configs .
-        sudo chown -R $(id -un):$(id -gn) . ~/.cargo/
+        # A directory of its own, as on Linux: `nydusify` is also a source directory.
+        stage=release-artifacts
+        mkdir -p "$stage"
+        for b in nydusd nydusctl nydus-image nydusify; do
+          sudo mv "target/$RUST_TARGET/release/$b" "$stage/$b"
+        done
+        sudo cp -r misc/configs "$stage/"
+        sudo chown -R $(id -un):$(id -gn) "$stage" ~/.cargo/
     - name: store-artifacts
       uses: actions/upload-artifact@v6
       with:
         name: nydus-artifacts-darwin-${{ matrix.arch }}
-        path: |
-          nydusctl
-          nydusd
-          configs
+        path: release-artifacts/*
 
   prepare-tarball-linux:
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
@@ -139,6 +134,7 @@ jobs:
         os: [linux]
     needs: [nydus-linux]
     steps:
+    - uses: actions/checkout@v6
     - name: download artifacts
       uses: actions/download-artifact@v7
       with:
@@ -156,6 +152,29 @@ jobs:
         shasum="$tarball.sha256sum"
         sha256sum $tarball > $shasum
         echo "tarball_shasum=${shasum}" >> $GITHUB_ENV
+    - name: check the tarball is complete
+      run: misc/release/check-packages.sh "$tarball"
+    # The goreleaser job runs once the release is public, so its packages are built and checked
+    # here first.
+    - uses: actions/setup-go@v6
+      if: matrix.arch == 'amd64' || matrix.arch == 'arm64'
+      with:
+        go-version-file: 'go.work'
+        cache-dependency-path: "**/*.sum"
+    - name: prepare packages
+      if: matrix.arch == 'amd64' || matrix.arch == 'arm64'
+      run: GOARCH=${{ matrix.arch }} sh ./goreleaser.sh
+    - name: build packages
+      if: matrix.arch == 'amd64' || matrix.arch == 'arm64'
+      uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a
+      with:
+        version: v2.20.6
+        args: release --clean --snapshot
+      env:
+        MAKE_LATEST: "false"
+    - name: check the packages are complete
+      if: matrix.arch == 'amd64' || matrix.arch == 'arm64'
+      run: misc/release/check-packages.sh dist/*.deb dist/*.rpm dist/*.zip
     - name: store-artifacts
       uses: actions/upload-artifact@v6
       with:
@@ -173,6 +192,7 @@ jobs:
         os: [darwin]
     needs: [nydus-macos]
     steps:
+    - uses: actions/checkout@v6
     - name: download artifacts
       uses: actions/download-artifact@v7
       with:
@@ -189,6 +209,8 @@ jobs:
         shasum="$tarball.sha256sum"
         sha256sum $tarball > $shasum
         echo "tarball_shasum=${shasum}" >> $GITHUB_ENV
+    - name: check the tarball is complete
+      run: misc/release/check-packages.sh "$tarball"
     - name: store-artifacts
       uses: actions/upload-artifact@v6
       with:
