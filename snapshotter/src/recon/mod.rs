@@ -345,20 +345,24 @@ impl Reconciler {
     }
 
     /// Build the observed holder map (image_ref -> snapshot keys that would
-    /// release it on `remove()`) and clamp daemon refcounts to it. Aborts
-    /// without touching anything if the store cannot be enumerated or any
-    /// snapshot's daemon resolution *errors* — a holder we fail to resolve
-    /// must never be clamped away. (A snapshot that legitimately resolves to
-    /// no daemon — a plain overlay image — is simply not a holder.)
+    /// release it on `remove()`), clamp daemon refcounts to it and drop the
+    /// holders whose snapshot is gone. Aborts without touching anything if the
+    /// store cannot be enumerated or any snapshot's daemon resolution *errors*
+    /// — a holder we fail to resolve must never be clamped away. (A snapshot
+    /// that legitimately resolves to no daemon — a plain overlay image — is
+    /// simply not a holder.)
     async fn check_refcounts(&self) {
         let Some(overlay) = &self.refcount_recon else {
             return;
         };
         let overlay = overlay.clone();
         let store = self.store.clone();
+        // Holders acquired from here on may belong to snapshots the listing misses.
+        let listed_at = std::time::Instant::now();
         // Sync fjall reads + parent-chain walks — off the reactor.
-        let observed = blocking::unblock(move || -> Result<HashMap<String, HashSet<String>>> {
+        let listing = blocking::unblock(move || -> Result<_> {
             let mut observed: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut snapshots = HashSet::new();
             for snap in store.list().context("list snapshots for refcount recon")? {
                 let stamped = snap
                     .labels
@@ -375,20 +379,27 @@ impl Reconciler {
                     },
                 };
                 if let Some(image_ref) = resolved {
-                    observed.entry(image_ref).or_default().insert(snap.key);
+                    observed
+                        .entry(image_ref)
+                        .or_default()
+                        .insert(snap.key.clone());
                 }
+                snapshots.insert(snap.key);
             }
-            Ok(observed)
+            Ok((observed, snapshots))
         })
         .await;
-        let observed = match observed {
-            Ok(observed) => observed,
+        let (observed, snapshots) = match listing {
+            Ok(listing) => listing,
             Err(e) => {
                 warn!(error = %e, "skipping refcount reconciliation; holder resolution incomplete");
                 return;
             }
         };
-        let report = self.supervisor.reconcile_refcounts(&observed).await;
+        let report = self
+            .supervisor
+            .reconcile_refcounts(&observed, &snapshots, listed_at)
+            .await;
         if report.clamped > 0 || report.stopped > 0 {
             info!(
                 checked = report.checked,
