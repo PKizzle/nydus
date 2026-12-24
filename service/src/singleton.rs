@@ -336,6 +336,12 @@ impl ServiceController {
             // Unmount the EROFS filesystem
             let mountpoint = fanotify.mountpoint().to_path_buf();
             result = Self::umount_fanotify_erofs(&fanotify, &mountpoint);
+            // A copy of the group fd may outlive the handler (systemd's fd store), and a marked
+            // group nobody reads blocks every reader of the cache files, the next daemon's
+            // included. If the mount is still up, its marks must stay.
+            if result.is_ok() {
+                fanotify.release_marks();
+            }
             // After the unmount, so no reader waits for the flush; if the mount is still up,
             // whatever it queued meanwhile is denied before the handler drops.
             fanotify.seal();
@@ -802,6 +808,62 @@ mod tests {
         let service_controller = create_service_controller();
         assert!(service_controller.unregister_fanotify_handlers().is_ok());
         assert!(!service_controller.fanotify_enabled.load(Ordering::Acquire));
+    }
+
+    /// A copy of a group that outlives its unregistered handler, as in systemd's fd store until
+    /// the removal is handled, must not block the reads of the next handler on the same cache
+    /// files. While the unmount fails, the marks stay: they keep the live mount from reading
+    /// unfilled holes.
+    #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
+    fn a_parked_group_of_an_unregistered_handler_blocks_no_reader() {
+        use crate::fanotify::tests::{fanotify_fixture, marked_files, umount, walkdir};
+
+        let (work, mgr) = fanotify_fixture("parked-group");
+        let mnt = work.path().join("mnt");
+        let mut controller = create_service_controller();
+        controller.blob_cache_mgr = mgr;
+        let register = || {
+            let stage = work.path().join("stage");
+            let (stage, mnt) = (stage.to_str().unwrap(), mnt.to_str().unwrap());
+            controller
+                .register_fanotify_handler("img", stage, mnt, 2)
+                .unwrap();
+            let parked = controller.fanotify.lock().unwrap()["img"].get_file();
+            let parked = parked.unwrap();
+            assert_ne!(marked_files(&parked), 0);
+            parked
+        };
+        // The fixture's first file with data; opening it raises no event.
+        let open = || {
+            let file = walkdir(&mnt).into_iter().find_map(|path| {
+                let file = std::fs::File::open(path).unwrap();
+                (file.metadata().unwrap().len() > 0).then_some(file)
+            });
+            file.expect("the fixture has a file with data")
+        };
+
+        let parked = register();
+        let busy = open();
+        assert!(controller.unregister_fanotify_handler("img").is_err());
+        assert_ne!(marked_files(&parked), 0, "a live mount lost its marks");
+        umount(&mnt);
+        drop((busy, parked));
+
+        let parked = register();
+        controller.unregister_fanotify_handler("img").unwrap();
+        let next = register();
+        let mut file = open();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || tx.send(std::io::copy(&mut file, &mut std::io::sink())));
+        let read = rx.recv_timeout(std::time::Duration::from_secs(10));
+        // Closed before the check, so a failing test leaves no reader blocked.
+        drop((parked, next));
+        assert!(
+            matches!(read, Ok(Ok(1..))),
+            "the next handler's reader: {read:?}"
+        );
+        controller.unregister_fanotify_handler("img").unwrap();
     }
 
     /// A failed handler makes the daemon unhealthy for the supervisor, while state-machine
