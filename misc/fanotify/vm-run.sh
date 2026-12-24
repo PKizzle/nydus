@@ -13,7 +13,7 @@ trap 'rm -rf "$HANG_VM"' EXIT
 mkfifo "$HANG_VM/mon.in" "$HANG_VM/mon.out"
 # panic_print: 0x20 replays the kernel log, 0x40 all CPUs' backtraces, 0x80 blocked tasks.
 "$(dirname "$0")/hang-timeout.sh" "$limit" \
-  vng --run "$VMLINUZ" --user root --rwdir "$RUNNER_TEMP" \
+  vng --run "$VMLINUZ" --user root ${RWDIR:+--rwdir "$RWDIR"} \
   --append earlycon=uart8250,io,0x2f8,115200 --append keep_bootcon --append panic_print=0xe0 \
   --append unknown_nmi_panic --append sysctl.kernel.panic_on_unrecovered_nmi=1 "$@" \
   --qemu-opts="-chardev file,id=hang,path=$HANG_VM/console -device isa-serial,index=1,chardev=hang -chardev pipe,id=mon,path=$HANG_VM/mon -mon chardev=mon"

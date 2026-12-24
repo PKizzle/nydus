@@ -48,7 +48,7 @@ dump() {
     echo w > /proc/sysrq-trigger; echo l > /proc/sysrq-trigger; sleep 1
     dmesg | tail -n 500
   fi
-  if [ -n "${HANG_STRESS:-}" ]; then echo "== again, after the dump"; cat /proc/interrupts; dump_tasks; fi
+  if [ -n "${HANG_STRESS:-}" ]; then echo "== again, after the dump"; cat /proc/interrupts; dump_tasks; echo "== samples"; cat /run/samples; fi
   echo "==== HANG: end of dump ===="
 }
 

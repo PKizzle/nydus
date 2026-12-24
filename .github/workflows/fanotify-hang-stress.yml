@@ -32,15 +32,16 @@ jobs:
         sudo apt-get update -qq; sudo apt-get install -y -qq erofs-utils
         E="$RUNNER_TEMP/e2e"; mkdir -p "$E/bin" "$E/registry" "$E/tests"
         cargo build --locked --release --bin nydusd --bin nydus-image
-        cargo build --locked --release -p nydus-service --example erofs_folio_probe
         cargo build --locked --release -p nydus-snapshotter --bin containerd-nydus
         cargo build --locked --release -p nydusify
-        BIN=$(cargo test --locked -p nydus-snapshotter --lib --no-run --message-format=json \
-          | jq -r 'select(.profile.test and .executable != null and (.target.kind | index("lib"))) | .executable' | tail -1)
-        cp "$BIN" "$E/tests/snapshotter-tests"
-        cp target/release/examples/erofs_folio_probe "$E/tests/"
+        for c in snapshotter service storage; do
+          BIN=$(cargo test --locked -p nydus-$c --lib --no-run --message-format=json \
+            | jq -r 'select(.profile.test and .executable != null and (.target.kind | index("lib"))) | .executable' | tail -1)
+          strip -o "$E/tests/$c-tests" "$BIN"
+        done
+        cc -static -O2 -o "$E/tests/mmap-cat" misc/fanotify/mmap-cat.c
+        cp target/release/nydusd "$E/tests/"
         cp target/release/containerd-nydus target/release/nydus-image target/release/nydusify "$E/bin/"
-        bash misc/erofs-folio/demo-image.sh "$E/tests/demo.erofs" 512 4096
     - name: Stage containerd and the registry
       env:
         CONTAINERD_VERSION: 2.3.8
@@ -63,19 +64,6 @@ jobs:
         done
         docker rm -f e2e-registry
         sudo chown -R "$(id -u):$(id -g)" "$E/registry"
-        while read -r v sha; do
-          mkdir -p "$RUNNER_TEMP/rel-$v" "$E/bin-$v"
-          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/rel-$v.tgz" \
-            "https://github.com/PKizzle/nydus/releases/download/$v/nydus-static-$v-linux-amd64.tgz"
-          echo "$sha  $RUNNER_TEMP/rel-$v.tgz" | sha256sum -c
-          tar -xzf "$RUNNER_TEMP/rel-$v.tgz" -C "$RUNNER_TEMP/rel-$v"
-          cp "$E"/bin/* "$E/bin-$v/"
-          for b in containerd-nydus nydus-image nydusify; do cp "$RUNNER_TEMP/rel-$v/nydus-static/$b" "$E/bin-$v/"; done
-        done <<'END'
-        v3.6.5 4d05515329fbda95cceaaf00fb81f1a2866a2e2692b34d1d4506740462cae057
-        v3.6.4 e598cb35413bcd6584838229a035b233f1e34172c51802789850a5d11720f286
-        v3.6.2 b86de0fb3add21b6dba0785250062fe0a850853cb818243cf18c8df4eb30a030
-        END
         tar -C "$RUNNER_TEMP" --zstd -cf "$RUNNER_TEMP/e2e.tar.zst" e2e
     - uses: actions/upload-artifact@v6
       with:
@@ -87,32 +75,24 @@ jobs:
     needs: build
     name: ${{ matrix.leg }} (${{ matrix.n }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 240
     strategy:
       fail-fast: false
-      # Leaves at least eight of the account's twenty concurrent jobs to pull requests.
-      max-parallel: 12
+      # Leaves at least twelve of the account's twenty concurrent jobs to pull requests.
+      max-parallel: 8
       matrix:
         include:
-        - {leg: copy, n: 1, kind: copy, variants: "base no9p cpu1 idlepoll force9p"}
-        - {leg: copy, n: 2, kind: copy, variants: "base no9p cpu1 idlepoll force9p"}
-        - {leg: copy, n: 3, kind: copy, variants: "base no9p cpu1 idlepoll force9p"}
-        - {leg: copy, n: 4, kind: copy, variants: "base no9p cpu1 idlepoll force9p"}
-        - {leg: versions, n: 1, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
-        - {leg: versions, n: 2, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
-        - {leg: versions, n: 3, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
-        - {leg: versions, n: 4, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
-        - {leg: versions, n: 5, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
-        - {leg: versions, n: 6, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
-        - {leg: versions, n: 7, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
-        - {leg: versions, n: 8, kind: e2e, variants: "v3.6.5 v3.6.4 v3.6.2"}
+        - {leg: ab-e2e, n: 1, kind: e2e, variants: 9p tmpfs disk, kernel: 7.3.10}
+        - {leg: ab-e2e, n: 2, kind: e2e, variants: 9p tmpfs disk, kernel: 7.3.10}
+        - {leg: ab-suites, n: 1, kind: suites, variants: 9p tmpfs disk, kernel: 7.3.10}
+        - {leg: ab-suites, n: 2, kind: suites, variants: 9p tmpfs disk, kernel: 7.3.10}
+        - {leg: ab-suites, n: 3, kind: suites, variants: 9p tmpfs disk, kernel: 7.4-rc7}
+        - {leg: soak-e2e, n: 1, kind: e2e, variants: tmpfs, kernel: 7.3.10}
+        - {leg: soak-suites, n: 1, kind: suites, variants: tmpfs, kernel: 7.3.10}
+        - {leg: soak-suites, n: 2, kind: suites, variants: tmpfs, kernel: 7.4-rc7}
     env:
-      KERNEL_URL: https://kernel.ubuntu.com/mainline/v7.3.10/amd64
-      KERNEL_IMAGE_DEB: linux-image-unsigned-7.3.10-070310-generic_7.3.10-070310.202612191443_amd64.deb
-      KERNEL_MODULES_DEB: linux-modules-7.3.10-070310-generic_7.3.10-070310.202612191443_amd64.deb
-      KERNEL_SHA256: |
-        146821c42b979970542cbff2f028573c7b24edcfd9061ce8fa8967d41427965f  linux-image-unsigned-7.3.10-070310-generic_7.3.10-070310.202612191443_amd64.deb
-        6ab64d456d96e122acc6602805aa38c7858bd34aa7c4d7cf78bfee86c8385856  linux-modules-7.3.10-070310-generic_7.3.10-070310.202612191443_amd64.deb
+      KERNEL_URL: https://kernel.ubuntu.com/mainline/v${{ matrix.kernel }}/amd64
+      KERNEL_SHA256: ${{ matrix.kernel == '7.3.10' && '146821c42b979970542cbff2f028573c7b24edcfd9061ce8fa8967d41427965f  linux-image-unsigned-7.3.10-070310-generic_7.3.10-070310.202612191443_amd64.deb;6ab64d456d96e122acc6602805aa38c7858bd34aa7c4d7cf78bfee86c8385856  linux-modules-7.3.10-070310-generic_7.3.10-070310.202612191443_amd64.deb' || 'c5029f712a840284c684f1ab5498e6c7ec5f7942df5e7ab353145e634c87c14a  linux-image-unsigned-7.4.0-070400rc7-generic_7.4.0-070400rc7.202612132234_amd64.deb;8b7360b53eddbd6f51d5c121e531fa48196aa6aa6042267343b2f423bfe4e629  linux-modules-7.4.0-070400rc7-generic_7.4.0-070400rc7.202612132234_amd64.deb' }}
     steps:
     - uses: actions/checkout@v6
     - name: Host
@@ -133,10 +113,10 @@ jobs:
     - name: Fetch kernel
       run: |
         K="$RUNNER_TEMP/kernel"; mkdir -p "$K"; cd "$K"
-        curl -fsSLO --retry 5 --retry-all-errors "$KERNEL_URL/$KERNEL_IMAGE_DEB"
-        curl -fsSLO --retry 5 --retry-all-errors "$KERNEL_URL/$KERNEL_MODULES_DEB"
-        echo "$KERNEL_SHA256" | sha256sum -c
-        dpkg-deb -x "$KERNEL_IMAGE_DEB" root; dpkg-deb -x "$KERNEL_MODULES_DEB" root
+        tr ';' '\n' <<<"$KERNEL_SHA256" > sums
+        while read -r _ f; do curl -fsSLO --retry 5 --retry-all-errors "$KERNEL_URL/$f"; done < sums
+        sha256sum -c sums
+        for f in *.deb; do dpkg-deb -x "$f" root; done
         echo "VMLINUZ=$(ls "$K"/root/boot/vmlinuz-*)" >> "$GITHUB_ENV"
     - uses: actions/download-artifact@v6
       with:
@@ -147,7 +127,7 @@ jobs:
         KIND: ${{ matrix.kind }}
         LEG: ${{ matrix.leg }}
         VARIANTS: ${{ matrix.variants }}
-        BUDGET: 3000
+        BUDGET: 10800
       run: |
         tar -C "$RUNNER_TEMP" --zstd -xf "$RUNNER_TEMP/e2e.tar.zst"
         E="$RUNNER_TEMP/e2e" bash misc/fanotify/hang-stress.sh

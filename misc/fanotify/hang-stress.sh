@@ -1,79 +1,88 @@
 #!/usr/bin/env bash
-# Boots fresh VMs in a loop for BUDGET seconds, each running one of the steps that hung in CI, and
-# keeps the log of every run that did not pass. Prints one RESULT line per VM.
-#   KIND=e2e|copy  E=<dir with bin/, bin-<version>/, registry/>  LEG=<name>  VMLINUZ  RUNNER_TEMP
-#   VARIANTS="base v3.6.4 ...": takes turns between them, so that they share hosts and time:
-#     base     this branch's build, image and binaries on 9p, 4 vCPUs, as in CI
-#     v<x>     the binaries of that release in E/bin-v<x>
-#     no9p     image on a guest tmpfs, binaries read through the root virtiofs
-#     cpu1, idlepoll, force9p   one vCPU; idle=poll; the root file system on 9p as well
-# KIND=copy uses no nydus: it makes and mounts the loop image and copies the binaries, five times.
+# Boots fresh VMs in a loop for BUDGET seconds, each running the containerd e2e or all fanotify
+# suites, and prints one RESULT line per VM. Logs of runs that did not pass, or in which a task was
+# blocked for more than 10 s, are kept.
+#   KIND=e2e|suites  LEG=<name>  VMLINUZ  RUNNER_TEMP  E=<dir with bin/, registry/, tests/>
+#   VARIANTS="9p tmpfs disk": where the image, the logs and the registry live; the variants take
+#   turns, so that they share hosts and time:
+#     9p     a vng --rwdir
+#     tmpfs  the guest's /var/tmp
+#     disk   an ext4 on a virtio-blk disk, a sparse file on the runner
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
-OUT="$RUNNER_TEMP/out"; W="$RUNNER_TEMP/w"; mkdir -p "$OUT" "$W/d"
+OUT="$RUNNER_TEMP/out"; W="$RUNNER_TEMP/w"; mkdir -p "$OUT" "$W"
 case $KIND in
-  e2e) guest=180 host=310 pass='==== CONTAINERD E2E: PASS ====' ;;
-  copy) guest=60 host=170 pass='==== COPY: PASS ====' ;;
+  e2e) guest=480 host=600 pass='==== CONTAINERD E2E: PASS ====' ;;
+  suites) guest=800 host=900 pass='==== ALL FANOTIFY SUITES: PASS ====' ;;
   *) echo "unknown KIND $KIND"; exit 1 ;;
 esac
-# $1 is the variant, $2 the registry storage of this VM, $3 the binaries. Kept off the 9p share.
+# $1 is the variant, $2 a 9p directory of this VM. The file itself is read through virtiofs.
 cat > "$HERE/hang-guest.sh" <<EOF
-echo "guest up, \$(uname -r), clocksource \$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource), cpus \$(nproc)"
+echo "guest up, \$(uname -r), cpus \$(nproc)"
 modprobe erofs
-D='$W/d' BIN=\$3
-if [ "\$1" = no9p ]; then
-  D=/run/hang-local; mkdir -p \$D /run/root; mount -t tmpfs -o size=5G none \$D
-  mount --bind / /run/root; BIN=/run/root\$3
-fi
-echo "image on \$(stat -f -c %T \$D), binaries on \$(stat -f -c %T \$BIN)"
-export HANG_MAX=45 IMG=\$D/ext4.img
+case \$1 in
+  9p) D=\$2
+    # The latency of the share itself, before the test loads it.
+    for bs in 4k 512k; do
+      dd if=/dev/zero of=\$D/probe bs=\$bs count=500 conv=notrunc 2>&1 | sed -n "s/^.*copied/9P PROBE \$bs x 500/p"
+    done ;;
+  tmpfs) D=/var/tmp ;;
+  disk) D=/run/disk; mkdir \$D; mkfs.ext4 -q -F /dev/vda; mount /dev/vda \$D ;;
+esac
+# uptime, loop0: reads, sectors read, writes, sectors written, in flight, ms busy; MemAvailable kB
+( while sleep 5; do
+    echo "\$(cut -d' ' -f1 /proc/uptime) \$(awk '\$3=="loop0"{print \$4,\$6,\$8,\$10,\$12,\$13}' /proc/diskstats) \$(awk '/^MemAvail/{print \$2}' /proc/meminfo)"
+  done > /run/samples ) &
+export IMG=\$D/ext4.img
+mkdir -p /run/systemd/resolve
+[ -e /etc/resolv.conf ] || echo 'nameserver 127.0.0.1' > /run/systemd/resolve/stub-resolv.conf
 cd '$HERE/../..'
 if [ '$KIND' = e2e ]; then
-  BIN_DIR="\$BIN" REGISTRY_DIR="\$2" LOGS=\$D/logs bash misc/fanotify/containerd-e2e.sh
+  cp -R '$E/registry' \$D/registry
+  BIN_DIR='$E/bin' REGISTRY_DIR=\$D/registry bash misc/fanotify/containerd-e2e.sh
 else
-  mkdir -p /run/m /run/bin
-  for round in 1 2 3 4 5; do
-    truncate -s 0 \$IMG; truncate -s 4G \$IMG; mkfs.ext4 -q -F \$IMG; mount -o loop \$IMG /run/m
-    echo "round \$round mounted at \$(cut -d' ' -f1 /proc/uptime)"
-    for b in containerd-nydus nydus-image nydusify containerd containerd-shim-runc-v2 ctr nerdctl registry; do
-      install -m 755 "\$BIN/\$b" /run/bin/ && install -m 755 "\$BIN/\$b" /run/m/ || exit 1
-    done
-    sync -f /run/m; umount /run/m
-    echo "round \$round done at \$(cut -d' ' -f1 /proc/uptime)"
-  done && echo '==== COPY: PASS ===='
+  T='$E/tests'
+  NYDUS_IMAGE='$E/bin/nydus-image' NYDUSD=\$T/nydusd SNAPSHOTTER_TEST_BIN=\$T/snapshotter-tests \
+  SERVICE_TEST_BIN=\$T/service-tests STORAGE_TEST_BIN=\$T/storage-tests MMAP_CAT=\$T/mmap-cat \
+    bash misc/fanotify/run-all.sh
 fi
+echo "PEAK image_mib=\$(du -m \$IMG | cut -f1) tmpfs_mib=\$(df -m --output=used /var/tmp | tail -1 | tr -d ' ') min_available_mib=\$(awk 'NR==1||\$8<m{m=\$8}END{print int(m/1024)}' /run/samples)"
+echo "== samples"; cat /run/samples
 echo "== kernel warnings"
-dmesg | grep -iE 'detected stall|blocked for more|failed to respond|read timed out|unstable' | head -40
+dmesg | grep -iE 'detected stall|blocked .*more than|failed to respond|oom-kill|Out of memory' | head -40
 EOF
-i=0; read -ra variants <<<"$VARIANTS"; end=$((SECONDS + BUDGET))
+psi() { awk -F'total=' '/^some/{print $2}' "/proc/pressure/$1"; }
+steal() { awk '/^cpu /{print $9}' /proc/stat; }
+i=0; bad=0; read -ra variants <<<"$VARIANTS"; end=$((SECONDS + BUDGET))
 while [ $SECONDS -lt $end ]; do
-  i=$((i + 1)); t=$SECONDS; log="$W/current.log"; registry="$W/registry-$i"; : > "$log"
-  v=${variants[$(((i - 1) % ${#variants[@]}))]}; bin="$E/bin"; cpus=4 args=()
+  i=$((i + 1)); t=$SECONDS; log="$W/current.log"; : > "$log"; mkdir -p "$W/tmp-$i" "$W/d-$i"
+  v=${variants[$(((i - 1) % ${#variants[@]}))]}; args=()
+  export RWDIR=
   case $v in
-    v*) bin="$E/bin-$v" ;;
-    cpu1) cpus=1 ;;
-    idlepoll) args=(--append idle=poll) ;;
-    force9p) args=(--force-9p) ;;
+    9p) RWDIR="$RUNNER_TEMP" ;;
+    disk) truncate -s 8G "$W/tmp-$i/disk.img"; args=(--disk "$W/tmp-$i/disk.img") ;;
   esac
-  [ "$KIND" != e2e ] || cp -R "$E/registry" "$registry"
-  mkdir -p "$W/tmp-$i"
+  c0=$(psi cpu) d0=$(psi io) s0=$(steal)
   "$HERE/hang-queues.sh" "$log" "$W/tmp-$i" > "$W/tmp-$i.queues" 2>&1 & watcher=$!
   # A pipe, because QEMU opens stdout and stderr by path and the two would overwrite each other.
-  TMPDIR="$W/tmp-$i" "$HERE/vm-run.sh" $host --cpus $cpus --memory 6G "${args[@]}" \
-    --append log_buf_len=4M --append sysctl.kernel.hung_task_timeout_secs=20 \
-    --append rcupdate.rcu_cpu_stall_timeout=15 --append sysctl.fs.fanotify.watchdog_timeout=10 \
-    --exec "env HANG_STRESS=1 bash $HERE/hang-timeout.sh $guest bash $HERE/hang-guest.sh $v $registry $bin" \
+  TMPDIR="$W/tmp-$i" "$HERE/vm-run.sh" $host --cpus 4 --memory 6G "${args[@]}" \
+    --append log_buf_len=4M --append sysctl.kernel.hung_task_timeout_secs=10 \
+    --append sysctl.fs.fanotify.watchdog_timeout=10 \
+    --exec "env HANG_STRESS=1 bash $HERE/hang-timeout.sh $guest bash $HERE/hang-guest.sh $v $W/d-$i" \
     < /dev/null 2>&1 | cat >> "$log"
   rc=${PIPESTATUS[0]}; r=FAIL
   hung=$(grep -a -m1 '^==== HANG: no end' "$log" | cut -c1-150)
   if [ -n "$hung" ]; then r=HANG; wait $watcher; else kill $watcher; grep -aqF "$pass" "$log" && r=pass; fi
-  warn=$(sed -n '/^== kernel warnings/,$p' "$log" | grep -acE 'stall|blocked|respond')
-  clock=$(sed -n '/^== kernel warnings/,$p' "$log" | grep -ac 'read timed out')
-  echo "RESULT leg=$LEG kind=$KIND v=$v i=$i $r rc=$rc secs=$((SECONDS - t)) warnings=$warn clock=$clock $hung"
-  # The first log of each variant is kept as a sample of a passing run.
-  if [ $r != pass ] || [ "$warn" != 0 ] || [ $i -le ${#variants[@]} ]; then
-    cp "$log" "$OUT/$LEG-$i-$v-$r.log"
-    [ $r != HANG ] || cp "$W/tmp-$i.queues" "$OUT/$LEG-$i-$v-$r.queues"
-  fi
+  blocked=$(sed -n '/^== kernel warnings/,$p' "$log" | grep -acE 'more than|stall|respond|emory|oom')
+  echo "RESULT leg=$LEG kind=$KIND v=$v i=$i $r rc=$rc secs=$((SECONDS - t)) blocked=$blocked" \
+    "psi_cpu_ms=$((($(psi cpu) - c0) / 1000)) psi_io_ms=$((($(psi io) - d0) / 1000)) steal=$(($(steal) - s0))" \
+    "$(grep -a -m1 '^PEAK' "$log" | tr -d '\r') $(grep -a '^9P PROBE' "$log" | tr -d '\r' | tr '\n' ' ') $hung"
+  cp "$log" "$OUT/$LEG-$i-$v-$r.log"
+  if [ $r = HANG ]; then cp "$W/tmp-$i.queues" "$OUT/$LEG-$i-$v-$r.queues"; fi
+  # Return this VM's disk space and page cache; a full runner disk would look like a slow one.
+  truncate -c -s 0 "$W/d-$i/ext4.img" "$W/tmp-$i/disk.img" 2>/dev/null
+  # A broken harness fails every time: stop early instead of using up the budget.
+  [ $r = pass ] || bad=$((bad + 1))
+  if [ $i = $((2 * ${#variants[@]})) ] && [ $bad = $i ]; then echo "nothing passes"; exit 1; fi
 done
 echo "SUMMARY leg=$LEG vms=$i"
