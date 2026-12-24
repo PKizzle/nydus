@@ -31,7 +31,7 @@
 #                which must be the one the binaries were built in
 #   HOST_TOOLS   optional host programs the FANOTIFY_TESTS scripts need beyond busybox, e.g.
 #                "strace mkfs.ext4 dd timeout"; copied with their shared libraries, so the host
-#                must have the guest's architecture
+#                must have the guest's architecture; FANOTIFY_TESTS needs at least "timeout"
 #   BLOCK_SIZE   optional EROFS block size for the FANOTIFY_TESTS scripts that take one
 #                (default 4096); at most the guest's page size
 #   PSI_TEST     optional; with FANOTIFY_TESTS and SNAPSHOTTER_TEST_BIN, also runs the memory
@@ -97,6 +97,9 @@ if [ -n "${FANOTIFY_TESTS:-}" ]; then
     mkdir -p "$ROOT/usr/local/bin"; cp -L "$bin" "$ROOT/usr/local/bin/$tool"
     for lib in $(ldd "$bin" | grep -oE '/[^ ]+'); do cp -L --parents "$lib" "$ROOT"; done
   done
+  # Every `timeout` in the scripts dumps the stuck tasks before it ends a command.
+  mv "$ROOT/usr/local/bin/timeout" "$ROOT/usr/bin/timeout"
+  cp "$(dirname "$0")/../fanotify/hang-timeout.sh" "$ROOT/usr/local/bin/timeout"
   echo "$FANOTIFY_TESTS" > "$ROOT/tests/list"
   echo "${BLOCK_SIZE:-4096}" > "$ROOT/tests/block_size"
   if [ -n "${PSI_TEST:-}" ]; then : "${SNAPSHOTTER_TEST_BIN:?}"; touch "$ROOT/tests/psi"; fi
@@ -172,10 +175,13 @@ for t in $(cat /tests/list 2>/dev/null); do
     STORAGE_TEST_BIN=$([ -x /bin/storage-tests ] && echo /bin/storage-tests) \
     SERVICE_TEST_BIN=$([ -x /bin/service-tests ] && echo /bin/service-tests) \
     CARGO=$([ -x /bin/cargo-prebuilt ] && echo /bin/cargo-prebuilt) \
-    bash /tests/$t.sh > /ext/$t.log 2>&1
+    /usr/local/bin/timeout 300 bash /tests/$t.sh 9>&2 > /ext/$t.log 2>&1
+  rc=$?
   cat /ext/$t.log
   if grep -qF "$pass" /ext/$t.log && ! grep -q SKIP /ext/$t.log; then r=PASS; else r=FAIL; fi
   echo "==== FANOTIFY $t: $r ===="
+  # After a hang (limit as in run-all.sh) later scripts would run beside stuck tasks.
+  [ "$rc" != 124 ] || break
 done
 dmesg | grep -m5 'erofs.*failed' || true
 sync

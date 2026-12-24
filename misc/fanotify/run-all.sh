@@ -22,10 +22,14 @@ umount "$FS" 2>/dev/null
 rm -f "$IMG"; truncate -s 4G "$IMG"; mkfs.ext4 -q -F "$IMG" || exit 1
 mkdir -p "$FS"; mount -o loop "$IMG" "$FS" || exit 1
 
+# Every `timeout` below and in the scripts dumps the stuck tasks before it ends a command; fd 9
+# gets the dump past the scripts' own redirections.
+mkdir -p "$FS/bin"; ln -s "$HERE/hang-timeout.sh" "$FS/bin/timeout"
+export PATH="$FS/bin:$PATH"
+exec 9>&2
 # The scripts call sudo; a guest without a usable one gets a pass-through, since this is root.
 if ! sudo -n true 2>/dev/null; then
-  mkdir -p "$FS/bin"; printf '#!/bin/sh\nexec "$@"\n' > "$FS/bin/sudo"; chmod +x "$FS/bin/sudo"
-  export PATH="$FS/bin:$PATH"
+  printf '#!/bin/sh\nexec "$@"\n' > "$FS/bin/sudo"; chmod +x "$FS/bin/sudo"
 fi
 # The snapshotter scripts run `$CARGO test -p nydus-snapshotter --lib <test> -- <args>`.
 if [ -n "${SNAPSHOTTER_TEST_BIN:-}" ]; then
@@ -39,9 +43,15 @@ EOF
 fi
 
 FAILED=""
+# Per script. The slowest one takes 82s in CI, and stalls of 60s that end by themselves occur.
+LIMIT=300
 run() { # <script> <PASS line> [<whole-suite SKIP line the kernel may legitimately print>]
   echo; echo "======== $1 ========"
-  ROOT="$FS/$1" bash "$HERE/$1.sh" 2>&1 | tee "$FS/$1.log"
+  ROOT="$FS/$1" timeout "$LIMIT" bash "$HERE/$1.sh" 2>&1 | tee "$FS/$1.log"
+  if [ "${PIPESTATUS[0]}" = 124 ]; then
+    # Later scripts would run beside stuck tasks, and more hangs would exceed the CI job's limit.
+    echo "==== FAILED:$FAILED $1 (hung; the scripts after it did not run) ===="; exit 1
+  fi
   if [ -n "${3:-}" ] && grep -qF "$3" "$FS/$1.log"; then return; fi
   if ! grep -qF "$2" "$FS/$1.log" || grep -q "SKIP" "$FS/$1.log"; then FAILED="$FAILED $1"; fi
 }
