@@ -411,9 +411,9 @@ impl ServiceController {
                 return Ok(());
             }
             let err = std::io::Error::last_os_error();
-            // EINVAL means it is not a mountpoint any more — someone else already
-            // unmounted it, which is the outcome we wanted.
-            if err.raw_os_error() == Some(libc::EINVAL) {
+            // EINVAL means it is not a mountpoint any more, ENOENT that the directory is gone
+            // too — someone else already unmounted it, which is the outcome we wanted.
+            if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) {
                 return Ok(());
             }
             if err.raw_os_error() != Some(libc::EBUSY) || attempt == UMOUNT_MAX_ATTEMPTS {
@@ -847,6 +847,8 @@ mod tests {
         assert_ne!(marked_files(&parked), 0, "a live mount lost its marks");
         umount(&mnt);
         drop((busy, parked));
+        // An unmounted mount whose directory is gone as well counts as unmounted.
+        std::fs::remove_dir(&mnt).unwrap();
         controller.unregister_fanotify_handler("img").unwrap();
 
         let parked = register();

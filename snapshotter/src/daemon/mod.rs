@@ -564,6 +564,9 @@ pub struct DaemonSupervisor {
     /// Flap guard for `recover()`: a daemon recovered within this window is
     /// skipped on the next pass instead of being restarted again and again.
     recent_recoveries: StdMutex<HashMap<String, Instant>>,
+    /// Image refs of unheld daemons `teardown_unheld` kept because their mount was in use;
+    /// `retry_kept_daemons` tears them down once it is free.
+    kept_unheld: StdMutex<HashSet<String>>,
     /// Why the daemon dirs cannot take fanotify pre-content marks (`None`: they can), probed
     /// on the first fanotify start. The driver probe tests only the cache `work_dir`.
     daemons_take_marks: Arc<std::sync::OnceLock<Option<String>>>,
@@ -669,6 +672,7 @@ impl DaemonSupervisor {
             probe_pass: async_lock::Mutex::new(()),
             probe_timeouts_total: AtomicU64::new(0),
             recent_recoveries: StdMutex::new(HashMap::new()),
+            kept_unheld: StdMutex::default(),
             daemons_take_marks: Arc::new(std::sync::OnceLock::new()),
             auth_heal_pending: AtomicBool::new(false),
             auth_heal_pass: async_lock::Mutex::new(()),
@@ -769,20 +773,27 @@ impl DaemonSupervisor {
     /// different content (its mount is live — replacing would leak its FUSE
     /// threads and stack a new mount over the held one), and stop + remove an
     /// unhealthy one before the caller starts a replacement. Mirrors
-    /// `spawn_instance`. An unhealthy fanotify daemon of the same bootstrap is
-    /// healed in place instead (see `heal_fanotify_in_place`), so the caller
-    /// finds a healthy instance to reuse; if that fails, it stays and this
-    /// fails, since a second daemon must not be started over its mount.
+    /// `spawn_instance`. A healthy daemon that no snapshot holds is torn down
+    /// if its mount is free; one still in use is refused like a held one, since
+    /// its users would read unfilled holes. An unhealthy fanotify daemon of the
+    /// same bootstrap is healed in place instead (see `heal_fanotify_in_place`),
+    /// so the caller finds a healthy instance to reuse; if that fails, it stays
+    /// and this fails, since a second daemon must not be started over its mount.
     async fn evict_replaceable_instance(&self, image_ref: &str, bootstrap: &Path) -> Result<()> {
         // Under the caller's start lock: the start that follows is never refused.
         self.refuse_when_shutting_down()?;
         let mut instances = self.instances.write().await;
         if let Some(inst) = instances.get(image_ref) {
             if is_healthy_state(inst.daemon.get_state()) {
+                let serving = inst.bootstrap.clone();
+                drop(instances);
+                if self.teardown_unheld(image_ref).await {
+                    return Ok(());
+                }
                 bail!(
                     "daemon {image_ref} is already serving bootstrap {}; refusing to replace it \
-                     with {} while it is healthy",
-                    inst.bootstrap.display(),
+                     with {} while it is healthy and in use",
+                    serving.display(),
                     bootstrap.display()
                 );
             }
@@ -1221,39 +1232,53 @@ impl DaemonSupervisor {
         Ok(())
     }
 
+    /// `teardown_unheld` under the image's start lock.
+    async fn teardown_if_unreferenced(&self, image_ref: &str) -> bool {
+        let start_lock = self.start_lock(image_ref).await;
+        let _guard = start_lock.lock().await;
+        self.teardown_unheld(image_ref).await
+    }
+
+    /// Tear down the unheld daemons kept while their mount was in use, if it is free now.
+    pub async fn retry_kept_daemons(&self) {
+        let kept: Vec<String> = self.kept_unheld.lock().unwrap().iter().cloned().collect();
+        for image_ref in kept {
+            if self.teardown_if_unreferenced(&image_ref).await {
+                info!(image_ref, "stopped unheld nydus daemon; its mount is free");
+            }
+        }
+    }
+
     /// Stop, unmount and persist as stopped the daemon for `image_ref` if its
     /// refcount is still zero. Returns whether it was torn down.
     ///
     /// The instance leaves the map under the write lock, so no acquire can
     /// reach it afterwards; the stop itself runs on the blocking pool with no
-    /// instances lock held, because unmounting a busy fanotify EROFS mount
-    /// retries for seconds. The per-image start lock is held throughout, so a
-    /// concurrent ensure cannot start a daemon over (and adopt) the mount
-    /// being torn down. The failover state is cleared only after the unmount.
+    /// instances lock held. The caller holds the per-image start lock
+    /// throughout, so a concurrent ensure cannot start a daemon over (and
+    /// adopt) the mount being torn down. The failover state is cleared only
+    /// after the unmount.
     ///
-    /// A fanotify daemon whose mount is still in use stays, unheld, and the
-    /// next refcount reconciliation tries again: reads through a mount nobody
-    /// serves return unfilled holes. An open file makes the unmount fail; an
-    /// overlay does not (it holds its own clone of the mount), so overlays are
-    /// looked up first.
-    async fn teardown_if_unreferenced(&self, image_ref: &str) -> bool {
-        let start_lock = self.start_lock(image_ref).await;
-        let _guard = start_lock.lock().await;
+    /// A fanotify daemon whose mount is still in use stays, unheld, and
+    /// `retry_kept_daemons` tries again: reads through a mount nobody serves
+    /// return unfilled holes. An open file makes the unmount fail; an overlay
+    /// does not (it holds its own clone of the mount), so the mount table is
+    /// searched for overlays first. Bind mounts of the image, as read-only
+    /// views have, and lazily detached overlays are not detected.
+    async fn teardown_unheld(&self, image_ref: &str) -> bool {
         let inst = {
             let mut instances = self.instances.write().await;
             match instances.get(image_ref) {
                 Some(inst) if inst.refcount.load(Ordering::SeqCst) == 0 => {
-                    let overlays = if is_fanotify_mount(&inst.mountpoint) {
-                        overlay_refs_of(&inst.mountpoint)
-                    } else {
-                        0
+                    let in_use = match overlay_refs_of(&inst.mountpoint) {
+                        Ok(overlays) if overlays > 0 && is_fanotify_mount(&inst.mountpoint) => {
+                            Some(format!("{overlays} overlays use it"))
+                        }
+                        Ok(_) => None,
+                        Err(e) => Some(format!("cannot read the mount table: {e}")),
                     };
-                    if overlays > 0 {
-                        warn!(
-                            image_ref,
-                            overlays,
-                            "no snapshot holds this nydus daemon, but overlays still use its mount; keeping it"
-                        );
+                    if let Some(reason) = in_use {
+                        self.keep_unheld(image_ref, &reason);
                         return false;
                     }
                     instances.remove(image_ref)
@@ -1262,11 +1287,12 @@ impl DaemonSupervisor {
             }
         };
         let Some(inst) = inst else {
+            self.kept_unheld.lock().unwrap().remove(image_ref);
             return false;
         };
         let stopping = inst.clone();
         let unmounted = blocking::unblock(move || {
-            unmount_fanotify(&stopping)?;
+            unmount_free_fanotify(&stopping)?;
             let stopped = stop_instance(&stopping);
             // Close the stopped daemon's cache files: a retained stage keeps no fd open.
             nydus_storage::factory::BLOB_FACTORY.gc(None);
@@ -1277,7 +1303,7 @@ impl DaemonSupervisor {
             Ok(Ok(())) => {}
             Ok(Err(e)) => warn!(image_ref, error = %e, "failed to stop nydus daemon cleanly"),
             Err(e) => {
-                warn!(image_ref, error = %e, "cannot unmount the fanotify EROFS mount; keeping its daemon");
+                self.keep_unheld(image_ref, &format!("cannot unmount it: {e}"));
                 self.instances
                     .write()
                     .await
@@ -1285,6 +1311,7 @@ impl DaemonSupervisor {
                 return false;
             }
         }
+        self.kept_unheld.lock().unwrap().remove(image_ref);
         inst.released_at.store(unix_now(), Ordering::SeqCst);
         if let Err(e) = self.persist_instance_record(&inst, false).await {
             warn!(image_ref, error = %e, "failed to persist stopped daemon record");
@@ -1293,6 +1320,21 @@ impl DaemonSupervisor {
         // revive a daemon nobody references on the next start.
         self.clear_failover_state(&slug_for(image_ref));
         true
+    }
+
+    /// Note that `teardown_unheld` kept the daemon of `image_ref`; logged once until it is gone.
+    fn keep_unheld(&self, image_ref: &str, reason: &str) {
+        if self
+            .kept_unheld
+            .lock()
+            .unwrap()
+            .insert(image_ref.to_string())
+        {
+            warn!(
+                image_ref,
+                reason, "keeping a nydus daemon no snapshot holds until its mount is free"
+            );
+        }
     }
 
     /// Evict the retained stage of `record`, a stopped daemon record the retention policy chose:
@@ -1701,7 +1743,7 @@ impl DaemonSupervisor {
                 report.dead += 1;
             }
             report.results.push(MountProbeResult {
-                affected_overlays: overlay_refs_of(&mountpoint),
+                affected_overlays: overlay_refs_of(&mountpoint).unwrap_or(0),
                 slug,
                 image_ref,
                 mountpoint,
@@ -3258,7 +3300,13 @@ impl DaemonSupervisor {
                 // Each layer runs before READY. Its detach is `MNT_DETACH`, which does not wait
                 // for the mount's users; reading the mount table has no timeout of its own.
                 crate::fdstore::extend_start_timeout(self.startup_timeout);
-                let overlay_refs = overlay_refs_of(&mountpoint);
+                let overlay_refs = match overlay_refs_of(&mountpoint) {
+                    Ok(overlay_refs) => overlay_refs,
+                    Err(e) => {
+                        warn!(slug, error = %e, "cannot read the mount table; leaving the orphaned mount");
+                        break;
+                    }
+                };
                 if !orphan_mount_is_sweepable(&mount_source, &fstype, overlay_refs) {
                     if fstype == "erofs" && overlay_refs > 0 {
                         warn!(
@@ -5365,12 +5413,10 @@ fn read_data_probe(mountpoint: &Path) -> Result<(), String> {
 /// Number of overlay mounts whose `lowerdir=` chain references `mountpoint` —
 /// the container rootfs instances that break when that mount dies.
 #[cfg(target_os = "linux")]
-fn overlay_refs_of(mountpoint: &Path) -> usize {
-    let Ok(mounts) = fs::read_to_string("/proc/self/mounts") else {
-        return 0;
-    };
+fn overlay_refs_of(mountpoint: &Path) -> io::Result<usize> {
+    let mounts = fs::read_to_string("/proc/self/mounts")?;
     let needle = mountpoint.display().to_string();
-    mounts
+    Ok(mounts
         .lines()
         .filter(|line| {
             let mut fields = line.split_whitespace();
@@ -5379,12 +5425,12 @@ fn overlay_refs_of(mountpoint: &Path) -> usize {
             matches!(fstype, Some("overlay"))
                 && options.is_some_and(|opts| overlay_references(opts, &needle))
         })
-        .count()
+        .count())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn overlay_refs_of(_mountpoint: &Path) -> usize {
-    0
+fn overlay_refs_of(_mountpoint: &Path) -> io::Result<usize> {
+    Ok(0)
 }
 
 /// Does an overlay mount-options string reference `daemon_mnt` as a lowerdir
@@ -5867,6 +5913,15 @@ fn unmount_fanotify(inst: &DaemonInstance) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let _ = inst;
     Ok(())
+}
+
+/// `unmount_fanotify`, but a busy mount fails at once, and its daemon serves it all the while.
+fn unmount_free_fanotify(inst: &DaemonInstance) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if is_fanotify_mount(&inst.mountpoint) {
+        nix::mount::umount(&inst.mountpoint)?;
+    }
+    unmount_fanotify(inst)
 }
 
 fn stop_instance(inst: &DaemonInstance) -> Result<()> {
@@ -7277,8 +7332,10 @@ mod tests {
     }
 
     /// A daemon without holders stays while its mount is used, by an overlay or by an open file,
-    /// and serves what was never fetched; its failover state stays too. The reconciler stops it
-    /// once the mount is free. `NYDUS_E2E_ROOT` as for `release_unmounts_fanotify_erofs`.
+    /// and serves what was never fetched, also while its teardown is retried; its failover state
+    /// stays too. Once the mount is free, the next reconciler tick stops it, and so does a start
+    /// of other content under the same image ref, which is refused until then. `NYDUS_E2E_ROOT`
+    /// as for `release_unmounts_fanotify_erofs`.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs root, Linux >= 6.14 and an ext4 work dir; run misc/fanotify/release-unmount-test.sh"]
@@ -7287,21 +7344,30 @@ mod tests {
         let bootstrap = root.join("artifact/bootstrap");
         let backend = root.join("artifact/backend");
         let runtime = compio::runtime::Runtime::new().unwrap();
-        for by_overlay in [true, false] {
-            let dir = root.join(format!("snapshotter-used-{by_overlay}"));
+        for (by_overlay, moved_tag) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let dir = root.join(format!("snapshotter-used-{by_overlay}-{moved_tag}"));
             let mut config = SnapshotterConfig::default();
             config.snapshotter.root = dir.clone();
             let store = crate::store::SnapshotStore::open(&dir.join("metadata.fjall")).unwrap();
             let supervisor = Arc::new(DaemonSupervisor::new(config.clone()));
             let reconciler =
                 crate::recon::Reconciler::new(supervisor.clone(), Arc::new(store), Duration::ZERO)
+                    .with_slow_interval(Duration::from_secs(3600))
                     .with_refcount_recon(Arc::new(crate::overlay::OverlayEngine::new(config)));
+            // The slow pass: every later one is a fast tick.
+            runtime.block_on(reconciler.run_once()).unwrap();
             let image_ref = "e2e.invalid/used/app:1";
-            let mountpoint = runtime
-                .block_on(supervisor.ensure_instance_local(image_ref, &bootstrap, &backend, "k1"))
-                .unwrap()
-                .mountpoint()
-                .to_path_buf();
+            let new_content = dir.join("bootstrap-v2");
+            fs::copy(&bootstrap, &new_content).unwrap();
+            let ensure = |bootstrap: &Path, holder: &str| {
+                runtime
+                    .block_on(
+                        supervisor.ensure_instance_local(image_ref, bootstrap, &backend, holder),
+                    )
+                    .map(|handle| handle.mountpoint().to_path_buf())
+            };
+            let mountpoint = ensure(&bootstrap, "k1").unwrap();
             let state = supervisor.failover_state_path(&slug_for(image_ref));
             fs::write(&state, b"parked").unwrap();
             let rootfs = dir.join("rootfs");
@@ -7334,19 +7400,39 @@ mod tests {
                 .unwrap();
             assert!(is_mounted_at(&mountpoint), "a mount in use was removed");
             assert!(state.exists(), "the state of a serving daemon was cleared");
-            let mut data = String::new();
-            match &mut open {
-                Some(file) => std::io::Read::read_to_string(file, &mut data).unwrap(),
-                None => fs::File::open(rootfs.join("hello.txt"))
-                    .and_then(|mut file| std::io::Read::read_to_string(&mut file, &mut data))
-                    .unwrap(),
-            };
+            let used = if by_overlay { &rootfs } else { &mountpoint }.join("hello.txt");
+            let reader = std::thread::spawn(move || {
+                // The first retries are under way by then.
+                std::thread::sleep(Duration::from_secs(1));
+                fs::read_to_string(used)
+            });
+            while !reader.is_finished() {
+                runtime.block_on(reconciler.run_once()).unwrap();
+            }
+            let data = reader.join().unwrap().expect("a retry failed a read");
             assert!(data.starts_with("RELEASE_OK_"), "the mount is not served");
+            assert!(
+                ensure(&new_content, "k2").is_err(),
+                "a mount in use was replaced"
+            );
+            assert!(is_mounted_at(&mountpoint), "a mount in use was removed");
 
             if open.take().is_none() {
                 nix::mount::umount(&rootfs).unwrap();
             }
-            runtime.block_on(reconciler.run_once()).unwrap();
+            if moved_tag {
+                ensure(&new_content, "k2").expect("an unused daemon blocked the new content");
+                assert!(
+                    fs::read_to_string(mountpoint.join("hello.txt"))
+                        .unwrap()
+                        .starts_with("RELEASE_OK_")
+                );
+                runtime
+                    .block_on(supervisor.release(image_ref, "k2"))
+                    .unwrap();
+            } else {
+                runtime.block_on(reconciler.run_once()).unwrap();
+            }
             assert!(!is_mounted_at(&mountpoint), "an unused mount stayed");
             assert!(!state.exists());
             assert!(runtime.block_on(supervisor.active_slugs()).is_empty());
