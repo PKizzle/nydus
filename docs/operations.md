@@ -261,7 +261,8 @@ snapshot record names. What happens to it depends on what is known about it:
 - An empty one, as every nydus data layer has, is replaced when its layer is pulled again.
 - One with content is deleted after the next reboot of the node. Until then a mount may still use
   it, and no mount table lists lazily detached mounts. The snapshotter stores the kernel's boot ID
-  in `<root>/boot-id` to recognise its first start after a reboot.
+  in `<root>/boot-id` to recognise its first start after a reboot. If a snapshot of the same name
+  is created before that, the leftover is renamed to `old-*`.
 - If the snapshot store is empty at that start, nothing is deleted: the store may have been lost.
 - While some snapshot record has no directory, all of those with content are kept: an interrupted
   commit leaves a snapshot's only copy under another name. containerd removes such a snapshot in

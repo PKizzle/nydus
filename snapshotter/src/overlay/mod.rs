@@ -25,8 +25,8 @@ use labels::{bootstrap_digest_from_key, image_ref, is_image_ref_like, normalize_
 use mounts::{bind_mount, overlay_mount};
 pub use paths::snapshot_dir_name;
 use paths::{
-    REMOVED_PREFIX, dir_usage, ensure_short_link, fs_dir, is_snapshot_dir_name, remove_short_link,
-    snapshot_dir, work_dir,
+    ASIDE_PREFIX, REMOVED_PREFIX, dir_usage, ensure_short_link, fs_dir, is_snapshot_dir_name,
+    remove_short_link, snapshot_dir, work_dir,
 };
 use sha2::Digest as _;
 use std::collections::{HashMap, HashSet};
@@ -265,6 +265,9 @@ impl OverlayEngine {
         if store.exists(name)? {
             return Err(StoreError::AlreadyExists(name.to_string()).into());
         }
+        // Without content to commit, a directory at `dst` may be that content.
+        fs::symlink_metadata(&src)
+            .with_context(|| format!("snapshot directory {} is unusable", src.display()))?;
         self.clear_leftover(name)?;
 
         if let Some(parent) = dst.parent() {
@@ -360,7 +363,7 @@ impl OverlayEngine {
             return Ok(HashSet::new());
         }
         let dirs = self.dir_names().and_then(|mut dirs| {
-            dirs.retain(|name| is_snapshot_dir_name(name));
+            dirs.retain(|name| is_snapshot_dir_name(name) || name.starts_with(ASIDE_PREFIX));
             let records = store.list()?;
             if records.is_empty() && !dirs.is_empty() {
                 bail!("the snapshot store is empty; it may have been lost");
@@ -726,25 +729,41 @@ impl OverlayEngine {
     }
 
     /// Make way for a snapshot `key` that has no record: an interrupted
-    /// operation may have left its directory. Only an empty one, as every
-    /// nydus data layer has, is removed here; one with content is left to
-    /// [`Self::sweep_dirs`] and is an error. Call with `dir_lock` held.
+    /// operation may have left its directory. An empty one, as every nydus
+    /// data layer has, is removed. One with content is renamed: mounts using
+    /// it, lazily detached ones too, hold the directory and not its path.
+    /// [`Self::leftover_dirs`] finds it later. Call with `dir_lock` held.
     fn clear_leftover(&self, key: &str) -> Result<()> {
         let dir = self.snapshot_dir(key);
         // `work` first: it has content while an overlay uses the directory.
         for path in [self.work_dir(key), self.fs_dir(key), dir.clone()] {
             match fs::remove_dir(&path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    return Err(e).with_context(|| {
-                        format!(
-                            "snapshot directory for {key} already exists: {}",
-                            dir.display()
-                        )
+                    return self.set_aside(key).with_context(|| {
+                        format!("failed to rename leftover directory {}", dir.display())
                     });
                 }
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    /// Rename the directory of `key` to a free name no snapshot can have.
+    fn set_aside(&self, key: &str) -> io::Result<()> {
+        let name = snapshot_dir_name(key);
+        let mut n = 0u64;
+        let aside = loop {
+            let path = self
+                .snapshots_root()
+                .join(format!("{ASIDE_PREFIX}{n}-{name}"));
+            if !path.try_exists()? {
+                break path;
+            }
+            n += 1;
+        };
+        fs::rename(self.snapshot_dir(key), &aside)?;
+        info!(key, dir = %aside.display(), "set a snapshot directory without a record aside");
         Ok(())
     }
 
@@ -1110,22 +1129,66 @@ mod tests {
         assert!(engine.fs_dir("layer").join("file").exists());
     }
 
+    /// Its name can be used again at once, and nothing is deleted before the
+    /// next boot, however often that happens.
     #[test]
-    fn a_leftover_with_content_blocks_its_name() {
+    fn leftovers_with_content_are_set_aside() {
         let dir = tempdir().unwrap();
         let (engine, store) = test_engine(dir.path());
-        commit_content(&engine, &store, "layer");
-        store.remove("layer").unwrap();
         let no_labels = HashMap::new();
-        assert!(engine.prepare(&store, "layer", "", &no_labels).is_err());
+        commit_content(&engine, &store, "kept");
+        assert!(engine.leftover_dirs(&store, "boot-1").unwrap().is_empty());
+        for _ in 0..3 {
+            commit_content(&engine, &store, "layer");
+            store.remove("layer").unwrap();
+        }
+        engine.prepare(&store, "layer", "", &no_labels).unwrap();
+        assert_eq!(fs::read_dir(engine.fs_dir("layer")).unwrap().count(), 0);
+
+        let name = snapshot_dir_name("layer");
+        let aside: HashSet<_> = (0..3)
+            .map(|n| format!("{ASIDE_PREFIX}{n}-{name}"))
+            .collect();
+        engine.sweep_dirs(&store, &HashSet::new()).unwrap();
+        assert!(engine.leftover_dirs(&store, "boot-1").unwrap().is_empty());
+        for dir in &aside {
+            assert!(engine.snapshots_root().join(dir).join("fs/file").exists());
+        }
+
+        let leftovers = engine.leftover_dirs(&store, "boot-2").unwrap();
+        assert_eq!(leftovers, aside);
+        assert_eq!(engine.sweep_dirs(&store, &leftovers).unwrap(), 3);
+        assert_eq!(dirs_of(&engine), names(&["kept", "layer"]));
+    }
+
+    /// The content of an interrupted commit survives a retry and another
+    /// snapshot taking its name, until its own snapshot is removed.
+    #[test]
+    fn an_interrupted_commit_keeps_its_content() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        let no_labels = HashMap::new();
         engine.prepare(&store, "active", "", &no_labels).unwrap();
+        fs::write(engine.fs_dir("active").join("file"), b"mine").unwrap();
+        fs::rename(engine.snapshot_dir("active"), engine.snapshot_dir("layer")).unwrap();
+
         assert!(
             engine
                 .commit(&store, "layer", "active", &no_labels)
                 .is_err()
         );
         assert!(engine.fs_dir("layer").join("file").exists());
-        assert!(engine.fs_dir("active").is_dir());
+
+        commit_content(&engine, &store, "layer");
+        let aside = format!("{ASIDE_PREFIX}0-{}", snapshot_dir_name("layer"));
+        let content = engine.snapshots_root().join(&aside).join("fs/file");
+        let leftovers = HashSet::from([aside]);
+        assert_eq!(engine.sweep_dirs(&store, &leftovers).unwrap(), 0);
+        assert_eq!(fs::read(&content).unwrap(), b"mine");
+
+        engine.remove(&store, "active").unwrap();
+        assert_eq!(engine.sweep_dirs(&store, &leftovers).unwrap(), 1);
+        assert!(engine.fs_dir("layer").join("file").exists());
     }
 
     #[test]

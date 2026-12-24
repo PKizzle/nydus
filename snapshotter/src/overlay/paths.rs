@@ -56,6 +56,10 @@ pub(super) fn is_snapshot_dir_name(name: &str) -> bool {
 /// tree is still to be deleted.
 pub(super) const REMOVED_PREFIX: &str = "rm-";
 
+/// Prefix of a directory in `snapshots/` that has content but no record and
+/// was in the way of a new snapshot.
+pub(super) const ASIDE_PREFIX: &str = "old-";
+
 /// Flat farm of short symlinks used only inside `lowerdir=` mount options,
 /// mirroring Docker overlay2's `l/` directory. The snapshot dir names above
 /// run ~65 chars and cost ~69 bytes per layer in the option string even after
@@ -195,6 +199,7 @@ mod tests {
         assert!(is_snapshot_dir_name(&name));
         assert!(!is_snapshot_dir_name("1234567890123456"));
         assert!(!is_snapshot_dir_name(&format!("{REMOVED_PREFIX}{name}")));
+        assert!(!is_snapshot_dir_name(&format!("{ASIDE_PREFIX}0-{name}")));
         assert!(
             name.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
