@@ -111,6 +111,7 @@ docker run -d --name "$NAME" --privileged --cgroupns=private --tmpfs /run --tmpf
   nydus-containerd-config-node:"$CONTAINERD_VERSION" > /dev/null
 docker run -d --name "$NAME-registry" --network "container:$NAME" registry:2 > /dev/null
 # containerd's and nydus's state on ext4: overlayfs does not stack on the container's own overlayfs.
+# shellcheck disable=SC2016 # expands inside the node
 node sh -c 'truncate -s 3G /var/tmp/state.img && mkfs.ext4 -q /var/tmp/state.img && mkdir /state &&
   mount -o loop /var/tmp/state.img /state && for d in containerd containerd-nydus; do
   mkdir -p /state/$d /var/lib/$d && mount --bind /state/$d /var/lib/$d; done'

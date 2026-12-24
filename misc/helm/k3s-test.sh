@@ -46,6 +46,7 @@ ready() {
     kubectl get serviceaccount default > /dev/null 2>&1; do sleep 2; done'
 }
 restart_k3s() {
+  # shellcheck disable=SC2016 # expands inside the node
   node timeout 60 sh -c 'pid=$(cat /run/k3s.pid); kill "$pid"; while [ "$(cat /run/k3s.pid)" = "$pid" ]; do sleep 1; done'
   ready
 }
