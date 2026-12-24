@@ -551,7 +551,8 @@ mod tests {
             for backend in proxies(mode, &dir) {
                 let reader = backend.get_reader("blob_id").unwrap();
                 let mut buf = vec![0u8; 3];
-                assert!(reader.try_read(&mut buf, 5).is_err());
+                let err = reader.try_read(&mut buf, 5).unwrap_err();
+                assert_eq!(err.is_not_found(), matches!(mode, Mode::NotFound), "{err}");
             }
         }
     }

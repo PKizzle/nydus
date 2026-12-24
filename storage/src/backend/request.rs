@@ -220,7 +220,9 @@ impl Request {
         self.dragonfly_scheduler_endpoint().is_empty()
     }
 
-    /// Whether a request with this context goes through the configured proxy.
+    /// Whether a request with this context is a proxy request. With `disable_proxy` it is not:
+    /// it carries no Dragonfly headers, though `Connection` still sends it to an HTTP proxy,
+    /// which forwards it to the origin.
     fn routes_via_proxy(&self, context: &BackendContext, temp_disable_proxy: bool) -> bool {
         !(temp_disable_proxy || context.disable_proxy || self.proxy_config.url.is_empty())
     }

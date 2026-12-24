@@ -231,19 +231,42 @@ impl BackendError {
             feature = "backend-s3",
             feature = "backend-http-proxy",
         ))]
-        {
-            let mut err: Option<&(dyn std::error::Error + 'static)> = Some(self);
-            while let Some(e) = err {
-                if matches!(
-                    e.downcast_ref::<self::connection::ConnectionError>(),
-                    Some(self::connection::ConnectionError::Disconnected)
-                ) {
-                    return true;
-                }
-                err = e.source();
-            }
+        if let Some(self::connection::ConnectionError::Disconnected) = self.connection_error() {
+            return true;
         }
         false
+    }
+
+    /// Returns true if the server answered that the blob does not exist (404).
+    pub fn is_not_found(&self) -> bool {
+        #[cfg(any(
+            feature = "backend-oss",
+            feature = "backend-registry",
+            feature = "backend-s3",
+            feature = "backend-http-proxy",
+        ))]
+        if let Some(self::connection::ConnectionError::NotFound(_)) = self.connection_error() {
+            return true;
+        }
+        false
+    }
+
+    /// The connection error in this error's chain, if any.
+    #[cfg(any(
+        feature = "backend-oss",
+        feature = "backend-registry",
+        feature = "backend-s3",
+        feature = "backend-http-proxy",
+    ))]
+    fn connection_error(&self) -> Option<&self::connection::ConnectionError> {
+        let mut err: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(e) = err {
+            if let Some(e) = e.downcast_ref() {
+                return Some(e);
+            }
+            err = e.source();
+        }
+        None
     }
 
     /// Returns true if this is a proxy SDK internal error.
@@ -284,6 +307,8 @@ fn random_duration(min_millis: u64, max_millis: u64) -> Duration {
 /// Retry policy:
 /// - On-demand requests get 3 retries, prefetch gets 1
 /// - Proxy-forbidden (403): return immediately, no retry (no origin fallback)
+/// - Not found (404) when no attempt used a proxy: return immediately, the origin does not have
+///   the blob
 /// - Proxy rate-limited (429) + prefetch: return immediately
 /// - Proxy rate-limited + on-demand: disable proxy, apply QPS limiter, retry via source
 /// - SDK internal error: disable SDK, retry via HTTP proxy
@@ -304,8 +329,8 @@ where
     let is_prefetch = context.request_source == RequestSource::Prefetch;
     let mut retry_count: u32 = if is_prefetch { 1 } else { 3 };
     // The waits give the server time to recover, so they do not depend on the speed of this
-    // machine. Three doubled ones take at most 7 s, far less than readers of the same chunk wait
-    // for this fill (`SINGLE_INFLIGHT_WAIT_TIMEOUT`).
+    // machine. Three waits, each up to twice the last, take at most 7 s, far less than readers of
+    // the same chunk wait for this fill (`SINGLE_INFLIGHT_WAIT_TIMEOUT`).
     let mut backoff_factor = 1;
 
     loop {
@@ -374,19 +399,23 @@ where
                     }
                 }
 
+                // `disable_proxy` is set only by an earlier fallback from the proxy.
+                let proxied = context.using_proxy || context.disable_proxy;
+
                 // Do not retry for:
                 // 1. No remaining retry count
                 // 2. Proxy forbidden
                 // 3. Proxy limited + prefetch
                 // 4. A shut-down connection, which fails every retry too: retrying it only
                 //    holds the caller (and any lock it holds) through the waits between them.
-                let final_error =
-                    proxy_forbidden || (proxy_limited && is_prefetch) || err.is_disconnected();
+                // 5. A blob the origin does not have. A proxy's 404 says nothing about the origin.
+                let final_error = proxy_forbidden
+                    || (proxy_limited && is_prefetch)
+                    || err.is_disconnected()
+                    || (err.is_not_found() && !proxied);
                 if retry_count > 0 && !final_error {
                     retry_count -= 1;
 
-                    // `disable_proxy` is set only by an earlier fallback from the proxy.
-                    let proxied = context.using_proxy || context.disable_proxy;
                     // Proxied on-demand request, last retry or rate-limited: disable proxy, use
                     // QPS limiter
                     if (retry_count == 0 || proxy_limited) && proxied && !is_prefetch {

@@ -253,7 +253,7 @@ pub enum ProxyError {
 
 ### Error Classification in retry_op()
 
-`BackendError` provides three classification methods that `retry_op()` uses to
+`BackendError` provides these classification methods that `retry_op()` uses to
 determine the retry strategy:
 
 - `is_proxy_forbidden()` -- Detects `ProxyError::Forbidden`. The proxy has
@@ -271,6 +271,13 @@ determine the retry strategy:
   has failed (not the upstream). Disable the SDK and fall back to the HTTP proxy
   path for subsequent retries.
 
+- `is_not_found()` -- The server answered 404. Final if no attempt used a proxy,
+  because the origin does not have the blob. A 404 through a proxy says nothing
+  about the origin and is retried.
+
+- `is_disconnected()` -- The connection was shut down with its filesystem. Final,
+  because every retry fails the same way.
+
 ## Retry Strategy
 
 `retry_op()` orchestrates retries with proxy-aware fallback. The retry budget
@@ -281,6 +288,7 @@ and behavior differ based on the request source:
 | Retry budget | 3 retries | 1 retry |
 | After SDK non-internal error | Budget reduced to 1 | Budget reduced to 0 (no retry) |
 | On 403 (forbidden) | Immediate return, no retry | Immediate return, no retry |
+| On 404, no attempt used a proxy | Immediate return, no retry | Immediate return, no retry |
 | On 429 (rate limit) | Disable proxy, apply QPS limiter, retry direct | Immediate return, no retry |
 | On SDK internal | Disable SDK, retry via HTTP proxy | Disable SDK, retry via HTTP proxy |
 | Other failure through the proxy | Retry at once | Random sleep of 100ms-1s before the retry |
@@ -288,8 +296,7 @@ and behavior differ based on the request source:
 | Failure without a proxy | Random sleep of 100ms-1s, doubled for each further retry | Random sleep of 100ms-1s before the retry |
 
 The on-demand waits without a proxy add up to 0.7-7 s, which lets a read outlast a brief registry
-outage. On-demand reads from local storage
-(`localfs`, `localdisk`) are retried without a wait.
+outage. On-demand reads from local storage (`localfs`, `localdisk`) are retried without a wait.
 
 ### Why 403 is fatal
 
@@ -344,6 +351,8 @@ retry_op(metrics, context, data_len, op)
   |           |
   |           +-- 403 Forbidden? --> break (no retry, return error)
   |           |
+  |           +-- 404 and no attempt used a proxy, or disconnected? --> break
+  |           |
   |           +-- 429 Rate Limited?
   |           |     +-- Prefetch:  break (no retry)
   |           |     +-- OnDemand:  disable_proxy=true, acquire QPS token
@@ -355,7 +364,7 @@ retry_op(metrics, context, data_len, op)
   |           |     +-- Prefetch:  retry_count=0 (no more retries)
   |           |     +-- OnDemand:  retry_count=min(retry_count, 1)
   |           |
-  |           +-- Last attempt + OnDemand + failed through the proxy?
+  |           +-- Last attempt + OnDemand + an attempt used the proxy?
   |           |     +-- disable_proxy=true, acquire QPS token
   |           |
   |           +-- (else) Prefetch, or remote without a proxy?
