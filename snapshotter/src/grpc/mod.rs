@@ -1900,14 +1900,34 @@ pub async fn serve_with_supervisor(
 
     let app = tonic::service::Routes::new(grpc)
         .add_service(health_service)
-        .into_axum_router();
+        .into_axum_router()
+        .layer(axum::middleware::from_fn(run_to_completion));
     cyper_axum::serve(listener, app.into_make_service()).await?;
 
     Ok(())
 }
 
+/// Axum middleware running each request on its own task, so a client that gives up cannot stop
+/// it halfway: hyper drops a cancelled request's future at whatever await it reached, which for a
+/// `Prepare` starting or healing a daemon leaves the daemon untracked and its mount unserved.
+/// A streamed response body stays with the connection and still ends with the client.
+pub(crate) async fn run_to_completion(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let (tx, rx) = futures::channel::oneshot::channel();
+    compio::runtime::spawn(async move {
+        // Nobody receives the response of a cancelled request.
+        let _ = tx.send(next.run(request).await);
+    })
+    .detach();
+    rx.await
+        .unwrap_or_else(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn create_private_dirs_creates_and_tightens_0700() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2460,7 +2480,9 @@ mod tests {
                     ready_tx.send(()).unwrap();
                     let snapshotter = test_snapshotter(&server_root);
                     let grpc = snapshots::server(Arc::new(snapshotter));
-                    let app = snapshots::tonic::service::Routes::new(grpc).into_axum_router();
+                    let app = snapshots::tonic::service::Routes::new(grpc)
+                        .into_axum_router()
+                        .layer(axum::middleware::from_fn(run_to_completion));
                     cyper_axum::serve(listener, app.into_make_service())
                         .await
                         .unwrap();
@@ -2555,6 +2577,79 @@ mod tests {
             .unwrap()
             .expect("the meta layer holds a bootstrap");
         (meta, bootstrap)
+    }
+
+    /// Serve a snapshotter with `config` on a Unix socket from its own thread, as production
+    /// does. Its store holds the chain of a nydus image `image_ref` with `bootstrap`. Returns
+    /// the socket, the supervisor and the key to prepare a container's rootfs on.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn serve_nydus_image(
+        config: SnapshotterConfig,
+        image_ref: &str,
+        bootstrap: &Path,
+    ) -> (PathBuf, Arc<DaemonSupervisor>, String) {
+        let root = config.snapshotter.root.clone();
+        std::fs::create_dir_all(&root).unwrap();
+        let lookup = Arc::new(crate::containerd_lookup::ContainerdLookup::new_cli_only());
+        let mut snapshotter = test_snapshotter_with_config(&root, config);
+        snapshotter.overlay = snapshotter
+            .overlay
+            .clone()
+            .with_containerd_lookup(Some(lookup.clone()));
+        snapshotter.containerd_lookup = Some(lookup.clone());
+        let (meta, staged) = commit_nydus_chain(&snapshotter);
+        std::fs::copy(bootstrap, staged).unwrap();
+        let chain = parent_chain_digest(&meta).unwrap();
+        lookup.seed("k8s.io", "sha256:t1", &[image_ref], 1, &[chain]);
+        let supervisor = snapshotter.supervisor.clone();
+        let socket = root.join("grpc.sock");
+        let path = socket.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(async move {
+                    let listener = compio::net::UnixListener::bind(&path).await.unwrap();
+                    ready_tx.send(()).unwrap();
+                    let app = snapshots::tonic::service::Routes::new(snapshots::server(Arc::new(
+                        snapshotter,
+                    )))
+                    .into_axum_router()
+                    .layer(axum::middleware::from_fn(run_to_completion));
+                    cyper_axum::serve(listener, app.into_make_service())
+                        .await
+                        .unwrap();
+                });
+        });
+        ready_rx.recv().unwrap();
+        (socket, supervisor, meta)
+    }
+
+    /// A client that drops a `List` stream ends it on the server: `run_to_completion` detaches
+    /// the handler, never the response body.
+    #[compio::test]
+    async fn a_dropped_client_ends_a_streamed_response() {
+        use futures::StreamExt as _;
+        use tower::ServiceExt as _;
+        let alive = Arc::new(());
+        let held = alive.clone();
+        let app = axum::Router::new()
+            .fallback(move || async move {
+                axum::body::Body::from_stream(futures::stream::repeat_with(move || {
+                    let _held = &held;
+                    Ok::<_, std::io::Error>("x")
+                }))
+            })
+            .layer(axum::middleware::from_fn(run_to_completion));
+        let response = app
+            .oneshot(axum::extract::Request::new(axum::body::Body::empty()))
+            .await
+            .unwrap();
+        let mut body = response.into_body().into_data_stream();
+        assert!(body.next().await.is_some());
+        assert_eq!(Arc::strong_count(&alive), 2);
+        drop(body);
+        assert_eq!(Arc::strong_count(&alive), 1);
     }
 
     fn lowerdir_of(mounts: &[snapshots::api::types::Mount]) -> String {
