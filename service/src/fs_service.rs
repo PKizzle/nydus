@@ -88,6 +88,10 @@ impl FsBackendCollection {
         Ok(())
     }
 
+    pub(crate) fn mountpoints(&self) -> Vec<String> {
+        self.0.keys().cloned().collect()
+    }
+
     pub fn del(&mut self, id: &str) {
         self.0.remove(id);
     }
@@ -188,6 +192,11 @@ pub trait FsService: Send + Sync {
         let (fs, fs_idx) = self
             .backend_from_mountpoint(&cmd.mountpoint)?
             .ok_or(Error::NotFound)?;
+
+        // First, since the invalidation below waits for file reads in flight.
+        if let Some(rafs) = fs.deref().as_any().downcast_ref::<Rafs>() {
+            rafs.stop_prefetch();
+        }
 
         if self.is_fuse()
             && let Some(rafs) = fs.deref().as_any().downcast_ref::<Rafs>()

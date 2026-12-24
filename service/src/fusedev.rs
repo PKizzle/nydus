@@ -6,6 +6,7 @@
 //! Nydus FUSE filesystem daemon.
 
 use core::option::Option::None;
+use nydus_rafs::fs::Rafs;
 use nydus_rafs::metadata::{RafsInode, RafsInodeWalkAction};
 use std::any::Any;
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -545,6 +546,15 @@ impl NydusDaemon for FusedevDaemon {
     }
 
     fn stop(&self) {
+        // The service threads exit only after the file reads in flight.
+        let mountpoints = self.service.backend_collection().mountpoints();
+        for mountpoint in mountpoints {
+            if let Ok(Some((fs, _))) = self.service.backend_from_mountpoint(&mountpoint)
+                && let Some(rafs) = fs.deref().as_any().downcast_ref::<Rafs>()
+            {
+                rafs.stop_prefetch();
+            }
+        }
         let session = self
             .service
             .session

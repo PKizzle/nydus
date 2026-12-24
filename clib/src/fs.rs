@@ -217,7 +217,6 @@ pub unsafe extern "C" fn nydus_close_rafs(handle: NydusFsHandle) {
         let mut fs = Box::from_raw(handle as *mut FileSystemState);
         assert_eq!(fs.magic, NYDUS_FS_HANDLE_MAGIC);
         fs.magic -= 0x4fdf_03cd_ae34_9d9a;
-        fs.rafs.destroy().unwrap();
     }
 }
 
@@ -266,7 +265,7 @@ pub(crate) mod tests {
     ///
     /// `BlobFactory` caches one `BlobCacheMgr` per whole-`ConfigV2` key. Every test here used
     /// to build a byte-identical config with `id = "my_id"`, so all of them shared a single
-    /// entry -- and one test's `nydus_close_rafs` -> `Rafs::destroy` -> `BLOB_FACTORY.gc()`
+    /// entry -- and one test's `nydus_close_rafs` -> `Rafs::drop` -> `BLOB_FACTORY.gc()`
     /// raced another test's open. At `--test-threads=8` that failed 38 runs out of 60; serially
     /// it never failed, which is why it only ever showed up in CI.
     static NEXT_TEST_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

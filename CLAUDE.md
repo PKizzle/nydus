@@ -41,6 +41,9 @@ sudo BLOCK_SIZE=16384 NYDUS_IMAGE=... misc/fanotify/export-block-test.sh   # exp
 # needs NO kernel >= 6.14, so this one runs anywhere FUSE does)
 sudo NYDUS_IMAGE=./target/release/nydus-image NYDUSD=./target/release/nydusd \
   misc/fusedev/disk-pressure.sh
+# Prefetch stops at unmount, against a registry that holds reads back (root + FUSE)
+sudo NYDUS_IMAGE=./target/release/nydus-image NYDUSD=./target/release/nydusd \
+  misc/fusedev/prefetch-umount.sh
 ```
 
 > **The fanotify suite runs in a privileged container**, so a dedicated Linux VM is not required as
