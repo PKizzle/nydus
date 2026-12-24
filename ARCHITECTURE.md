@@ -40,7 +40,7 @@ Starting with v3.0, the **containerd remote snapshotter** (formerly a separate G
 │                                                                      │
 │  Sidecar NRI plugins (optional, separate small binaries):            │
 │   - nydus-optimizer (record access traces)                           │
-│   - nydus-prefetch  (replay traces)                                  │
+│   - nydus-prefetchfiles (forward prefetch annotations)               │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -282,9 +282,10 @@ roughly one conversion, not one conversion *plus* a settle timer:
    conversion's duration alone, not conversion + tracer settle.
 3. **Access tracing continues in parallel**: the fanotify `FAN_CLASS_NOTIF` tracer
    (`snapshotter/src/access_tracer.rs`) records first-access file order for the running container
-   (order-preserving, `settle_idle` / `settle_max` bounded). A second source — the NRI optimizer
-   plugin (`snapshotter/src/nri.rs`) — posts profiles to the sysctl API directly and force-settles
-   on `StopContainer`.
+   (order-preserving, `settle_idle` / `settle_max` bounded). The tracer marks the image's lower
+   directories, which container reads do not pass through; with the NRI optimizer plugin
+   ([docs/nri-plugins.md](docs/nri-plugins.md)) it also marks the container's root mount before
+   the container's command runs, and settles on `StopContainer`.
 4. **Optimize stage on settle** (`AutoZranStage::Optimize`): once the tracer (or NRI) settles,
    the job ends the capture. The base sidecar is final: `nydus-image optimize` packs a prefetch
    blob by copying chunk bytes, and a zran chunk decodes only with its layer's zran index, so

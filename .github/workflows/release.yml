@@ -76,10 +76,12 @@ jobs:
         # Snapshotter binaries (built by `make static-release` --workspace):
         # containerd-nydus is the product; nydus-migrate carries the manual
         # reconcile-snapshots/repair-labels subcommands operators need;
-        # nydus-credential-bridge is its deployment companion. Guarded so a
+        # nydus-credential-bridge is its deployment companion; the two
+        # NRI plugins are described in docs/nri-plugins.md. Guarded so a
         # target that ever drops one of them degrades the tarball, not the
         # release.
-        for b in containerd-nydus nydus-migrate nydus-credential-bridge; do
+        for b in containerd-nydus nydus-migrate nydus-credential-bridge \
+                 nydus-optimizer-nri-plugin nydus-prefetchfiles-nri-plugin; do
           [ -f "target/$RUST_TARGET/release/$b" ] && sudo mv "target/$RUST_TARGET/release/$b" "$stage/$b" || true
         done
         sudo cp -r misc/configs "$stage/"
