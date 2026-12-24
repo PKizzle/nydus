@@ -861,6 +861,10 @@ impl DaemonSupervisor {
         }
         self.evict_replaceable_instance(image_ref, bootstrap)
             .await?;
+        // A daemon healed in place serves its other holders too; starting another would drop them.
+        if let Some(handle) = self.try_reuse_instance(image_ref, bootstrap, holder).await {
+            return Ok(handle);
+        }
 
         let instance = self
             .start_instance(image_ref, bootstrap, driver_override)
