@@ -243,13 +243,12 @@ struct DaemonInstance {
     /// persisted record carries only a count, not the keys, so the difference
     /// is "ballast" that `release_holder` drains on releases for unknown keys
     /// (pre-restart holders being removed).
-    holders: StdMutex<HashSet<String>>,
-    /// The subset of `holders` restored from a persisted record rather than
-    /// acquired by this process. Such a key predates every snapshot-store
-    /// listing the reconciler takes, so its absence from one means its
-    /// snapshot is gone (its `remove()` was missed) and the key is pruned. A
-    /// key acquired since can postdate the listing and is never pruned.
-    restored_holders: StdMutex<HashSet<String>>,
+    ///
+    /// Each key maps to its latest acquisition (or its restore from a record).
+    /// A snapshot's row exists before the snapshot acquires, so a key that a
+    /// later store listing lacks has lost its snapshot without a release (an
+    /// RPC cancelled midway, say), and `reconcile_refcounts` drops it.
+    holders: StdMutex<HashMap<String, Instant>>,
     /// Mio poller kept alive for the entire lifetime of the daemon - the
     /// `Waker` passed into `create_fuse_daemon` borrows its registry.
     _poll: Arc<Mutex<Poll>>,
@@ -274,10 +273,11 @@ struct DaemonInstance {
 
 impl DaemonInstance {
     /// Idempotently register `holder` (a snapshot key) as a user of this
-    /// daemon. Only the first acquisition per key bumps `refcount`.
+    /// daemon. Only the first acquisition per key bumps `refcount`; every one
+    /// renews the key's acquisition time.
     fn acquire_holder(&self, holder: &str) {
         let mut holders = self.holders.lock().unwrap();
-        if holders.insert(holder.to_string()) {
+        if holders.insert(holder.to_string(), Instant::now()).is_none() {
             self.refcount.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -290,7 +290,7 @@ impl DaemonInstance {
     /// still reach zero and tear down.
     fn release_holder(&self, holder: &str) -> usize {
         let mut holders = self.holders.lock().unwrap();
-        let tracked = holders.remove(holder);
+        let tracked = holders.remove(holder).is_some();
         let current = self.refcount.load(Ordering::SeqCst);
         if tracked || current > holders.len() {
             if current == 0 {
@@ -1122,8 +1122,7 @@ impl DaemonSupervisor {
             bootstrap: bootstrap.to_path_buf(),
             daemon,
             refcount: AtomicUsize::new(0),
-            holders: StdMutex::new(HashSet::new()),
-            restored_holders: StdMutex::new(HashSet::new()),
+            holders: StdMutex::new(HashMap::new()),
             failover_armed: AtomicBool::new(armed),
             driver_override,
             registry_auth,
@@ -1361,10 +1360,16 @@ impl DaemonSupervisor {
     /// restored from records for holders that disappeared while the
     /// snapshotter was down) otherwise inflates monotonically and pins
     /// daemons forever. Shrink-only by design: the target floors at the
-    /// in-memory holder count and unhealthy daemons are skipped. The only
-    /// holders dropped are keys restored from a record that `observed` no
-    /// longer contains (see `DaemonInstance::restored_holders`); the caller
-    /// passes `observed` only when the whole store listing resolved.
+    /// in-memory holder count and unhealthy daemons are skipped.
+    ///
+    /// `snapshots` holds every key of the store listing `observed` was built
+    /// from, and `listed_at` is a time before that listing began. The only
+    /// holders dropped are keys last acquired before `listed_at` that
+    /// `snapshots` lacks (see `DaemonInstance::holders`). A key acquired since
+    /// may belong to a snapshot the listing is too old to contain, and a listed
+    /// snapshot that does not resolve to this daemon may belong to a `Prepare`
+    /// that has not stamped it yet: both are kept. The caller passes a listing
+    /// only when the whole of it resolved.
     ///
     /// A healthy daemon whose target is zero — no tracked and no observed
     /// holder — is torn down exactly as `release()` would have: no `remove()`
@@ -1375,6 +1380,8 @@ impl DaemonSupervisor {
     pub async fn reconcile_refcounts(
         &self,
         observed: &HashMap<String, HashSet<String>>,
+        snapshots: &HashSet<String>,
+        listed_at: Instant,
     ) -> RefcountReconReport {
         let mut report = RefcountReconReport::default();
         let instances = self.instances.write().await;
@@ -1384,19 +1391,12 @@ impl DaemonSupervisor {
             if !is_healthy_state(inst.daemon.get_state()) {
                 continue;
             }
-            let observed_keys = observed.get(image_ref);
             let tracked = {
                 let mut holders = inst.holders.lock().unwrap();
-                inst.restored_holders.lock().unwrap().retain(|key| {
-                    let live = observed_keys.is_some_and(|keys| keys.contains(key));
-                    if !live {
-                        holders.remove(key);
-                    }
-                    live
-                });
+                holders.retain(|key, acquired| *acquired >= listed_at || snapshots.contains(key));
                 holders.len()
             };
-            let observed_holders = observed_keys.map_or(0, |keys| keys.len());
+            let observed_holders = observed.get(image_ref).map_or(0, |keys| keys.len());
             let target = tracked.max(observed_holders);
             if target == 0 {
                 unheld.push(image_ref.clone());
@@ -2071,8 +2071,7 @@ impl DaemonSupervisor {
             let before_state = format!("{:?}", old.daemon.get_state());
             let bootstrap = old.bootstrap.clone();
             let refcount = old.refcount.load(Ordering::SeqCst);
-            let holders: HashSet<String> = old.holders.lock().unwrap().clone();
-            let restored_holders: HashSet<String> = old.restored_holders.lock().unwrap().clone();
+            let holders = old.holders.lock().unwrap().clone();
             warn!(image_ref, state = %before_state, "recovering unhealthy nydus daemon");
 
             // Consumer preservation depends on what is mounted:
@@ -2118,7 +2117,6 @@ impl DaemonSupervisor {
                     // real holder into keyless ballast that release() can
                     // never drain.
                     *instance.holders.lock().unwrap() = holders;
-                    *instance.restored_holders.lock().unwrap() = restored_holders;
                     let after_state = format!("{:?}", instance.daemon.get_state());
                     if let Err(e) = self.persist_instance_record(&instance, true).await {
                         warn!(image_ref, error = %e, "failed to persist recovered daemon record");
@@ -2623,8 +2621,7 @@ impl DaemonSupervisor {
                 bootstrap: bootstrap.to_path_buf(),
                 daemon,
                 refcount: AtomicUsize::new(0),
-                holders: StdMutex::new(HashSet::new()),
-                restored_holders: StdMutex::new(HashSet::new()),
+                holders: StdMutex::new(HashMap::new()),
                 _poll: poll,
                 // Blockdev/EROFS export has no fuse fd to preserve.
                 failover_armed: AtomicBool::new(false),
@@ -2709,8 +2706,7 @@ impl DaemonSupervisor {
                 bootstrap: bootstrap.to_path_buf(),
                 daemon,
                 refcount: AtomicUsize::new(0),
-                holders: StdMutex::new(HashSet::new()),
-                restored_holders: StdMutex::new(HashSet::new()),
+                holders: StdMutex::new(HashMap::new()),
                 _poll: poll,
                 // Tarfs is a kernel mount; there is no fuse fd to preserve.
                 failover_armed: AtomicBool::new(false),
@@ -2795,8 +2791,7 @@ impl DaemonSupervisor {
             bootstrap: bootstrap.to_path_buf(),
             daemon,
             refcount: AtomicUsize::new(0),
-            holders: StdMutex::new(HashSet::new()),
-            restored_holders: StdMutex::new(HashSet::new()),
+            holders: StdMutex::new(HashMap::new()),
             failover_armed: AtomicBool::new(armed),
             driver_override,
             registry_auth: false,
@@ -3156,7 +3151,6 @@ impl DaemonSupervisor {
                 Ok(instance) => {
                     let (refcount, holders) = restored_holder_state(&record);
                     instance.refcount.store(refcount, Ordering::SeqCst);
-                    *instance.restored_holders.lock().unwrap() = holders.clone();
                     *instance.holders.lock().unwrap() = holders;
                     if let Err(e) = self.persist_instance_record(&instance, true).await {
                         warn!(image_ref = %record.image_ref, error = %e, "failed to persist rebuilt daemon record");
@@ -3399,7 +3393,6 @@ impl DaemonSupervisor {
             bootstrap,
             daemon,
             refcount: AtomicUsize::new(refcount),
-            restored_holders: StdMutex::new(holders.clone()),
             holders: StdMutex::new(holders),
             _poll: poll,
             // The fd stays in systemd's store across restarts, so this daemon is
@@ -3474,7 +3467,6 @@ impl DaemonSupervisor {
             bootstrap: record.bootstrap.clone(),
             daemon,
             refcount: AtomicUsize::new(refcount),
-            restored_holders: StdMutex::new(holders.clone()),
             holders: StdMutex::new(holders),
             _poll: poll,
             // The fd stays in systemd's store (it holds its own dup), so this
@@ -3666,7 +3658,6 @@ impl DaemonSupervisor {
                 daemon,
                 refcount: AtomicUsize::new(old.refcount.load(Ordering::SeqCst)),
                 holders: StdMutex::new(old.holders.lock().unwrap().clone()),
-                restored_holders: StdMutex::new(old.restored_holders.lock().unwrap().clone()),
                 failover_armed: AtomicBool::new(old.failover_armed.load(Ordering::SeqCst)),
                 driver_override: old.driver_override,
                 registry_auth: old.registry_auth,
@@ -3833,7 +3824,7 @@ impl DaemonSupervisor {
                 0
             },
             holder_keys: if live {
-                let mut keys: Vec<String> = inst.holders.lock().unwrap().iter().cloned().collect();
+                let mut keys: Vec<String> = inst.holders.lock().unwrap().keys().cloned().collect();
                 keys.sort();
                 keys
             } else {
@@ -4617,8 +4608,13 @@ fn validate_spawn_request(image_ref: &str, bootstrap: &Path) -> Result<()> {
 /// starts with. The refcount is restored as persisted (a daemon nobody held
 /// stays at zero, so the reconciler can reclaim it) and never below the
 /// restored holder count.
-fn restored_holder_state(record: &DaemonStatusRecord) -> (usize, HashSet<String>) {
-    let holders: HashSet<String> = record.holder_keys.iter().cloned().collect();
+fn restored_holder_state(record: &DaemonStatusRecord) -> (usize, HashMap<String, Instant>) {
+    let now = Instant::now();
+    let holders: HashMap<String, Instant> = record
+        .holder_keys
+        .iter()
+        .map(|k| (k.clone(), now))
+        .collect();
     (record.refcount.max(holders.len()), holders)
 }
 
@@ -5963,8 +5959,7 @@ fn test_instance_with_daemon(
         bootstrap: PathBuf::from("/tmp/bootstrap"),
         daemon,
         refcount: AtomicUsize::new(0),
-        holders: StdMutex::new(HashSet::new()),
-        restored_holders: StdMutex::new(HashSet::new()),
+        holders: StdMutex::new(HashMap::new()),
         _poll: Arc::new(Mutex::new(Poll::new().unwrap())),
         failover_armed: AtomicBool::new(false),
         driver_override: None,
@@ -8703,8 +8698,8 @@ mod tests {
         let supervisor = DaemonSupervisor::new(SnapshotterConfig::default());
         let runtime = compio::runtime::Runtime::new().unwrap();
         let inst = test_instance();
+        inst.acquire_holder("k1");
         inst.refcount.store(240, Ordering::SeqCst);
-        inst.holders.lock().unwrap().insert("k1".to_string());
         runtime.block_on(async {
             supervisor
                 .instances
@@ -8713,19 +8708,24 @@ mod tests {
                 .insert("img".to_string(), Arc::new(inst));
         });
 
+        let listed = HashSet::from(["k1".to_string()]);
+        let reconcile = |observed: &HashMap<String, HashSet<String>>| {
+            runtime.block_on(supervisor.reconcile_refcounts(observed, &listed, Instant::now()))
+        };
+
         // Observed {k1, k2} -> clamp 240 -> 2.
         let observed = HashMap::from([(
             "img".to_string(),
             HashSet::from(["k1".to_string(), "k2".to_string()]),
         )]);
-        let report = runtime.block_on(supervisor.reconcile_refcounts(&observed));
+        let report = reconcile(&observed);
         assert_eq!(report.checked, 1);
         assert_eq!(report.clamped, 1);
         assert_eq!(report.corrections[0].before, 240);
         assert_eq!(report.corrections[0].after, 2);
 
         // Observed empty -> floors at tracked holders (1), never below.
-        let report = runtime.block_on(supervisor.reconcile_refcounts(&HashMap::new()));
+        let report = reconcile(&HashMap::new());
         assert_eq!(report.clamped, 1);
         assert_eq!(report.corrections[0].after, 1);
 
@@ -8734,7 +8734,7 @@ mod tests {
             "img".to_string(),
             (1..=5).map(|i| format!("k{i}")).collect::<HashSet<_>>(),
         )]);
-        let report = runtime.block_on(supervisor.reconcile_refcounts(&observed));
+        let report = reconcile(&observed);
         assert_eq!(report.clamped, 0);
     }
 
@@ -8844,8 +8844,10 @@ mod tests {
         assert!(!live.contains(&slug_for("slow")));
     }
 
+    /// A holder is dropped only when a listing begun after its latest acquisition
+    /// lacks its snapshot.
     #[test]
-    fn reconcile_refcounts_prunes_restored_holders_gone_from_the_store() {
+    fn reconcile_refcounts_prunes_holders_gone_from_the_store() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = SnapshotterConfig::default();
         config.snapshotter.root = dir.path().to_path_buf();
@@ -8855,12 +8857,15 @@ mod tests {
             "img",
             dir.path().join("daemons/img/mnt"),
         ));
-        let restored = HashSet::from(["k-gone".to_string(), "k-live".to_string()]);
-        *inst.holders.lock().unwrap() = restored.clone();
-        *inst.restored_holders.lock().unwrap() = restored;
-        inst.refcount.store(2, Ordering::SeqCst);
-        // Acquired by this process: may postdate the store listing.
-        inst.acquire_holder("k-new");
+        let keys = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<HashSet<_>>();
+        let mut record = sample_record(PathBuf::from("/tmp/bootstrap"));
+        record.holder_keys = vec!["restored-gone".to_string(), "restored-live".to_string()];
+        let (refcount, holders) = restored_holder_state(&record);
+        inst.refcount.store(refcount, Ordering::SeqCst);
+        *inst.holders.lock().unwrap() = holders;
+        for key in ["gone", "unstamped", "again"] {
+            inst.acquire_holder(key);
+        }
         runtime.block_on(async {
             supervisor
                 .instances
@@ -8868,27 +8873,20 @@ mod tests {
                 .await
                 .insert("img".to_string(), inst.clone());
         });
+        // Strictly after every acquisition above, whatever the clock's resolution.
+        let acquired = Instant::now();
+        while Instant::now() == acquired {}
 
-        let observed = HashMap::from([("img".to_string(), HashSet::from(["k-live".to_string()]))]);
-        runtime.block_on(supervisor.reconcile_refcounts(&observed));
-        assert_eq!(
-            *inst.holders.lock().unwrap(),
-            HashSet::from(["k-live".to_string(), "k-new".to_string()])
-        );
-        assert_eq!(inst.refcount.load(Ordering::SeqCst), 2);
-
-        runtime.block_on(supervisor.reconcile_refcounts(&HashMap::new()));
-        assert_eq!(
-            *inst.holders.lock().unwrap(),
-            HashSet::from(["k-new".to_string()]),
-            "a live-acquired key is never pruned"
-        );
-        assert_eq!(inst.refcount.load(Ordering::SeqCst), 1);
-        assert!(
-            runtime
-                .block_on(supervisor.active_slugs())
-                .contains(&slug_for("img"))
-        );
+        let listed_at = Instant::now();
+        // Prepared after the listing: one for the first time, one under a key held before.
+        inst.acquire_holder("new");
+        inst.acquire_holder("again");
+        let observed = HashMap::from([("img".to_string(), keys(&["restored-live"]))]);
+        let listed = keys(&["restored-live", "unstamped"]);
+        runtime.block_on(supervisor.reconcile_refcounts(&observed, &listed, listed_at));
+        let held: HashSet<String> = inst.holders.lock().unwrap().keys().cloned().collect();
+        assert_eq!(held, keys(&["restored-live", "unstamped", "new", "again"]));
+        assert_eq!(inst.refcount.load(Ordering::SeqCst), 4);
     }
 
     #[test]
@@ -8907,7 +8905,8 @@ mod tests {
             instances.insert("idle".to_string(), Arc::new(idle));
         });
 
-        runtime.block_on(supervisor.reconcile_refcounts(&HashMap::new()));
+        let listed = HashSet::from(["k1".to_string()]);
+        runtime.block_on(supervisor.reconcile_refcounts(&HashMap::new(), &listed, Instant::now()));
 
         let live = runtime.block_on(supervisor.active_slugs());
         assert!(
@@ -8937,7 +8936,9 @@ mod tests {
 
         let (refcount, holders) = restored_holder_state(&record);
         assert_eq!(refcount, 2);
-        assert_eq!(holders, HashSet::from(["k1".to_string(), "k2".to_string()]));
+        let mut keys: Vec<&str> = holders.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["k1", "k2"]);
 
         // Re-acquiring a restored key (containerd re-issuing Mounts) must not
         // count it twice.
@@ -8952,7 +8953,7 @@ mod tests {
     fn restored_holder_state_keeps_a_zero_refcount() {
         let mut record = sample_record(PathBuf::from("/tmp/bootstrap"));
         record.refcount = 0;
-        assert_eq!(restored_holder_state(&record), (0, HashSet::new()));
+        assert_eq!(restored_holder_state(&record), (0, HashMap::new()));
     }
 
     #[test]
@@ -8962,7 +8963,7 @@ mod tests {
         value.as_object_mut().unwrap().remove("holder_keys");
         let record: DaemonStatusRecord = serde_json::from_value(value).unwrap();
         assert!(record.holder_keys.is_empty());
-        assert_eq!(restored_holder_state(&record), (1, HashSet::new()));
+        assert_eq!(restored_holder_state(&record), (1, HashMap::new()));
     }
 
     /// A parked fd without a live record is reclaimed only when every record was read: a
