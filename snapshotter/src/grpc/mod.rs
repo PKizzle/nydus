@@ -1790,7 +1790,8 @@ pub async fn serve_with_supervisor(
     )
     .with_slow_interval(parse_duration(&config.snapshotter.cache.gc_period)?)
     .with_cache_gc(cache_manager, cache_gc_policy)
-    .with_refcount_recon(Arc::new(overlay.clone()));
+    .with_refcount_recon(Arc::new(overlay.clone()))
+    .with_disk_metrics(metrics.clone());
     if config.snapshotter.recon.mount_probe {
         reconciler = reconciler.with_mount_probe(parse_duration(
             &config.snapshotter.recon.mount_probe_timeout,

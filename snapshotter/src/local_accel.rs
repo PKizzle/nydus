@@ -32,6 +32,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::auto_zran::AUTO_ACCEL_MANIFEST_VERSION;
+use crate::metrics::CpuTask;
 
 /// A layer of the source image (tar, gzip or zstd) as it exists in containerd's content store.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -262,9 +263,47 @@ fn build_command(prog: &Path, args: &[OsString], sched: SchedClass, nice: i32) -
     }
 }
 
-/// Run `nydus-image` with `args`. `reads` are the input files it may read besides the ones under
-/// `config.work_dir`, which is the only place it may write.
-fn run(config: &LocalAccelConfig, args: &[OsString], reads: &[&Path], what: &str) -> Result<()> {
+/// Reap `child`, counting its CPU time as `task`'s: [`std::process::Child`] drops the resource
+/// usage. `flags` are `wait4(2)`'s; with `WNOHANG`, `None` while the child runs.
+fn reap(
+    child: &mut std::process::Child,
+    task: CpuTask,
+    flags: libc::c_int,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    use std::time::Duration;
+    let mut status = 0;
+    // SAFETY: `rusage` is plain integers, for which all zeroes is a valid value.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `status` and `usage` are valid to write to, and the pid is that of a child
+        // nothing else reaps.
+        match unsafe { libc::wait4(child.id() as libc::pid_t, &mut status, flags, &mut usage) } {
+            0 => return Ok(None),
+            -1 => {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+            _ => break,
+        }
+    }
+    let time = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+    task.record(time(usage.ru_utime) + time(usage.ru_stime));
+    Ok(Some(std::os::unix::process::ExitStatusExt::from_raw(
+        status,
+    )))
+}
+
+/// Run `nydus-image` with `args`, its CPU time counted as `task`'s. `reads` are the input files it
+/// may read besides the ones under `config.work_dir`, which is the only place it may write.
+fn run(
+    config: &LocalAccelConfig,
+    args: &[OsString],
+    reads: &[&Path],
+    what: &str,
+    task: CpuTask,
+) -> Result<()> {
     let mut cmd = build_command(&config.nydus_image, args, config.sched, config.nice);
     #[cfg(target_os = "linux")]
     if config.sandbox {
@@ -274,14 +313,27 @@ fn run(config: &LocalAccelConfig, args: &[OsString], reads: &[&Path], what: &str
     }
     #[cfg(not(target_os = "linux"))]
     let _ = reads;
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .with_context(|| format!("failed to spawn nydus-image for {what}"))?;
-    if !output.status.success() {
+    let mut stderr = Vec::new();
+    let read = child
+        .stderr
+        .take()
+        .map(|mut pipe| std::io::Read::read_to_end(&mut pipe, &mut stderr));
+    let status = reap(&mut child, task, 0)
+        .with_context(|| format!("failed to wait for nydus-image for {what}"))?
+        .context("wait4 without WNOHANG returned no status")?;
+    read.transpose()
+        .with_context(|| format!("failed to read the output of nydus-image for {what}"))?;
+    if !status.success() {
         return Err(RunFailed {
             what: what.to_string(),
-            status: output.status,
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            status,
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
         }
         .into());
     }
@@ -376,7 +428,13 @@ pub fn convert(config: &LocalAccelConfig, layers: &[SourceLayer]) -> Result<Node
         let bootstrap = out_dir.join("bootstrap");
         let args = targz_ref_args(&layer.path, &layer.diff_id, &bootstrap, &out_dir);
         let started = std::time::Instant::now();
-        let created = run(config, &args, &[&layer.path], "targz-ref convert");
+        let created = run(
+            config,
+            &args,
+            &[&layer.path],
+            "targz-ref convert",
+            CpuTask::Create,
+        );
         STEP_SECONDS[0].observe(started.elapsed());
         if let Err(e) = created {
             if e.downcast_ref::<RunFailed>()
@@ -428,7 +486,7 @@ pub fn convert(config: &LocalAccelConfig, layers: &[SourceLayer]) -> Result<Node
     let bootstrap = stage.join("bootstrap");
     let margs = merge_args(&bootstrap, &blob_ids, &layer_bootstraps);
     let started = std::time::Instant::now();
-    let merged = run(config, &margs, &[], "merge");
+    let merged = run(config, &margs, &[], "merge", CpuTask::Merge);
     STEP_SECONDS[1].observe(started.elapsed());
     merged?;
 
@@ -525,14 +583,16 @@ pub fn node_view(
     // A timeout past the clock's range never runs out.
     let deadline = std::time::Instant::now().checked_add(timeout);
     let status = loop {
-        if let Some(status) = child.try_wait().context("failed to wait for nydus-image")? {
+        if let Some(status) = reap(&mut child, CpuTask::NodeView, libc::WNOHANG)
+            .context("failed to wait for nydus-image")?
+        {
             // Nothing it started may outlive it and write its output after the caller's check.
             kill_group(child.id());
             break status;
         }
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             kill_group(child.id());
-            let _ = child.wait();
+            let _ = reap(&mut child, CpuTask::NodeView, 0);
             return Err(
                 anyhow::anyhow!("nydus-image node-view timed out after {timeout:?}").into(),
             );
@@ -862,6 +922,34 @@ mod tests {
         // sources follow, lower then upper
         assert_eq!(s[s.len() - 2], "/w/l0/bootstrap");
         assert_eq!(s[s.len() - 1], "/w/l1/bootstrap");
+    }
+
+    /// A subprocess's CPU time is counted, and its exit status and stderr still reach the caller.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_counts_the_cpu_time_of_a_failed_subprocess() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("nydus-image");
+        std::fs::write(
+            &tool,
+            "#!/bin/sh\ni=0; while [ $i -lt 200000 ]; do i=$((i+1)); done; echo broken >&2; exit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let config = LocalAccelConfig {
+            nydus_image: tool,
+            work_dir: dir.path().to_path_buf(),
+            sched: SchedClass::Idle,
+            nice: 19,
+            sandbox: false,
+        };
+        let before = CpuTask::Merge.seconds();
+        let err = run(&config, &[], &[], "merge", CpuTask::Merge).unwrap_err();
+        let failed = err.downcast_ref::<RunFailed>().unwrap();
+        assert_eq!(failed.status.code(), Some(3));
+        assert_eq!(failed.stderr, "broken\n");
+        assert!(CpuTask::Merge.seconds() > before);
     }
 
     #[test]
