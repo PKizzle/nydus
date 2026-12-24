@@ -1,10 +1,11 @@
-{{- if eq .Values.deploymentMode "hostSystemd" }}
+{{- if or (eq .Values.deploymentMode "hostSystemd") .Values.containerd.install.enable }}
 {{- /*
 helm uninstall: a hook Job runs on one node only, so it does not remove the units itself. It rolls
 the release's own DaemonSet, which already reaches every node, into removal mode
 (HOST_SYSTEMD_ACTION=uninstall, all pods at once) and waits for that rollout; each new pod stops,
-disables and deletes its node's unit and files, then reports Ready. Only then does Helm delete the
-DaemonSet. Pod replacement on upgrades and drains never removes anything.
+disables and deletes its node's unit and files, and removes the containerd config that
+containerd.install wrote, then reports Ready. Only then does Helm delete the DaemonSet. Pod
+replacement on upgrades and drains never removes anything.
 */}}
 {{- $name := printf "%s-uninstall" (include "nydus-snapshotter.fullname" .) }}
 {{- $ds := include "nydus-snapshotter.fullname" . }}

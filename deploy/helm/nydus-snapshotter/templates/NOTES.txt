@@ -15,12 +15,15 @@ nydus-snapshotter ({{ .Chart.AppVersion }}) installed as DaemonSet "{{ include "
    See the chart README "One-time node prep" section for the exact k3s / containerd snippet.
    (Or re-install with --set containerd.install.enable=true --set containerd.install.restartUnit=<unit>.)
 {{- else -}}
-2. The opt-in installer ran. If containerd.install.restartUnit was empty, restart the runtime
-   manually (systemctl restart {{ .Values.containerd.install.runtime }}) for the change to take effect.
+2. The opt-in installer runs on every node. It changes nothing if the node's containerd would not
+   accept the result, so check what it did, and restart the runtime if it says so:
+     kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/instance={{ .Release.Name }} -c containerd-config-installer --tail=-1
 {{- end }}
 
 3. Route a workload through nydus (opt-in):
      spec.runtimeClassName: {{ .Values.runtimeClass.name }}
+   and, for images in nydus format, the pod annotation
+     io.containerd.cri.runtime-handler: {{ .Values.runtimeClass.handler }}
 {{ if .Values.defaultRuntimeClass.enable -}}
    Default runtimeClassName injection is ENABLED via {{ .Values.defaultRuntimeClass.engine }} for
    namespaces labelled {{ .Values.defaultRuntimeClass.namespaceSelectorLabel }}={{ .Values.defaultRuntimeClass.namespaceSelectorValue }}.

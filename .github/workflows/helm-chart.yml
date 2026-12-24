@@ -1,6 +1,7 @@
 # Renders the Helm chart in both deployment modes and runs its hostSystemd installer against a real
 # systemd (a privileged container running systemd as PID 1), with the binaries of the image the
-# chart's appVersion names.
+# chart's appVersion names. The containerd installer runs against real containerd releases and k3s,
+# and images are pulled and started through CRI with the config it wrote.
 name: helm-chart
 
 on:
@@ -21,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Shellcheck
-        run: shellcheck deploy/helm/nydus-snapshotter/files/host-systemd.sh misc/helm/*.sh
+        run: shellcheck deploy/helm/nydus-snapshotter/files/*.sh misc/helm/*.sh
       - name: Lint and render
         run: misc/helm/chart-test.sh
       - name: hostSystemd installer against systemd
@@ -36,3 +37,34 @@ jobs:
             echo "::notice::appVersion image not published yet; testing with $IMAGE"
           fi
           IMAGE="$IMAGE" misc/helm/host-systemd-test.sh
+
+  containerd-config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Config schema versions 2, 3 and 4, and CRI pulls with and without the transfer service.
+          - run: CONTAINERD_VERSION=1.7.30 misc/helm/containerd-config-test.sh
+          - run: CONTAINERD_VERSION=2.0.7 misc/helm/containerd-config-test.sh
+          - run: CONTAINERD_VERSION=2.1.5 misc/helm/containerd-config-test.sh
+          - run: CONTAINERD_VERSION=2.3.3 misc/helm/containerd-config-test.sh
+          - run: MODE=runtime-handler misc/helm/k3s-test.sh
+          - run: MODE=global-default misc/helm/k3s-test.sh
+    name: ${{ matrix.run }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Pull and run through CRI with the chart's config
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RELEASE="v$(yq .appVersion deploy/helm/nydus-snapshotter/Chart.yaml)"
+          # As above: a release PR's appVersion is not published yet.
+          if ! docker manifest inspect "ghcr.io/pkizzle/nydus:$RELEASE" > /dev/null 2>&1 ||
+            ! gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            RELEASE=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+            echo "::notice::appVersion not published yet; testing with $RELEASE"
+          fi
+          export RELEASE
+          ${{ matrix.run }}
