@@ -1230,6 +1230,12 @@ impl DaemonSupervisor {
     /// retries for seconds. The per-image start lock is held throughout, so a
     /// concurrent ensure cannot start a daemon over (and adopt) the mount
     /// being torn down. The failover state is cleared only after the unmount.
+    ///
+    /// A fanotify daemon whose mount is still in use stays, unheld, and the
+    /// next refcount reconciliation tries again: reads through a mount nobody
+    /// serves return unfilled holes. An open file makes the unmount fail; an
+    /// overlay does not (it holds its own clone of the mount), so overlays are
+    /// looked up first.
     async fn teardown_if_unreferenced(&self, image_ref: &str) -> bool {
         let start_lock = self.start_lock(image_ref).await;
         let _guard = start_lock.lock().await;
@@ -1237,6 +1243,19 @@ impl DaemonSupervisor {
             let mut instances = self.instances.write().await;
             match instances.get(image_ref) {
                 Some(inst) if inst.refcount.load(Ordering::SeqCst) == 0 => {
+                    let overlays = if is_fanotify_mount(&inst.mountpoint) {
+                        overlay_refs_of(&inst.mountpoint)
+                    } else {
+                        0
+                    };
+                    if overlays > 0 {
+                        warn!(
+                            image_ref,
+                            overlays,
+                            "no snapshot holds this nydus daemon, but overlays still use its mount; keeping it"
+                        );
+                        return false;
+                    }
                     instances.remove(image_ref)
                 }
                 _ => None,
@@ -1246,15 +1265,25 @@ impl DaemonSupervisor {
             return false;
         };
         let stopping = inst.clone();
-        let stopped = blocking::unblock(move || {
-            let stopped = stop_unreferenced_instance(&stopping);
+        let unmounted = blocking::unblock(move || {
+            unmount_fanotify(&stopping)?;
+            let stopped = stop_instance(&stopping);
             // Close the stopped daemon's cache files: a retained stage keeps no fd open.
             nydus_storage::factory::BLOB_FACTORY.gc(None);
-            stopped
+            Ok::<_, io::Error>(stopped)
         })
         .await;
-        if let Err(e) = stopped {
-            warn!(image_ref, error = %e, "failed to stop nydus daemon cleanly");
+        match unmounted {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(image_ref, error = %e, "failed to stop nydus daemon cleanly"),
+            Err(e) => {
+                warn!(image_ref, error = %e, "cannot unmount the fanotify EROFS mount; keeping its daemon");
+                self.instances
+                    .write()
+                    .await
+                    .insert(image_ref.to_string(), inst);
+                return false;
+            }
         }
         inst.released_at.store(unix_now(), Ordering::SeqCst);
         if let Err(e) = self.persist_instance_record(&inst, false).await {
@@ -5818,16 +5847,26 @@ fn stop_daemon_keep_mount(inst: &DaemonInstance) {
 /// the group fd is still open, because `fanotify_release()` fail-opens every
 /// event still queued when the fd closes.
 fn stop_unreferenced_instance(inst: &DaemonInstance) -> Result<()> {
+    if let Err(e) = unmount_fanotify(inst) {
+        warn!(image_ref = %inst.image_ref, error = %e, "failed to unmount fanotify EROFS mount");
+    }
+    stop_instance(inst)
+}
+
+/// Unmount a fanotify daemon's EROFS mount and take its handler out. If the mount is busy, the
+/// daemon serves it again and this fails. Does nothing for other daemons.
+fn unmount_fanotify(inst: &DaemonInstance) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(controller) = inst
         .daemon
         .as_any()
         .downcast_ref::<nydus_service::ServiceController>()
-        && let Err(e) = controller.unregister_fanotify_handlers()
     {
-        warn!(image_ref = %inst.image_ref, error = %e, "failed to unmount fanotify EROFS mount");
+        return controller.unregister_fanotify_handlers();
     }
-    stop_instance(inst)
+    #[cfg(not(target_os = "linux"))]
+    let _ = inst;
+    Ok(())
 }
 
 fn stop_instance(inst: &DaemonInstance) -> Result<()> {
@@ -7235,6 +7274,83 @@ mod tests {
             "EROFS mount at {} outlived the shutdown of its daemon",
             mountpoint.display()
         );
+    }
+
+    /// A daemon without holders stays while its mount is used, by an overlay or by an open file,
+    /// and serves what was never fetched; its failover state stays too. The reconciler stops it
+    /// once the mount is free. `NYDUS_E2E_ROOT` as for `release_unmounts_fanotify_erofs`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root, Linux >= 6.14 and an ext4 work dir; run misc/fanotify/release-unmount-test.sh"]
+    fn a_released_daemon_serves_its_mount_until_it_is_unused() {
+        let root = PathBuf::from(std::env::var("NYDUS_E2E_ROOT").expect("NYDUS_E2E_ROOT unset"));
+        let bootstrap = root.join("artifact/bootstrap");
+        let backend = root.join("artifact/backend");
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        for by_overlay in [true, false] {
+            let dir = root.join(format!("snapshotter-used-{by_overlay}"));
+            let mut config = SnapshotterConfig::default();
+            config.snapshotter.root = dir.clone();
+            let store = crate::store::SnapshotStore::open(&dir.join("metadata.fjall")).unwrap();
+            let supervisor = Arc::new(DaemonSupervisor::new(config.clone()));
+            let reconciler =
+                crate::recon::Reconciler::new(supervisor.clone(), Arc::new(store), Duration::ZERO)
+                    .with_refcount_recon(Arc::new(crate::overlay::OverlayEngine::new(config)));
+            let image_ref = "e2e.invalid/used/app:1";
+            let mountpoint = runtime
+                .block_on(supervisor.ensure_instance_local(image_ref, &bootstrap, &backend, "k1"))
+                .unwrap()
+                .mountpoint()
+                .to_path_buf();
+            let state = supervisor.failover_state_path(&slug_for(image_ref));
+            fs::write(&state, b"parked").unwrap();
+            let rootfs = dir.join("rootfs");
+            let mut open = if by_overlay {
+                let [upper, work] = ["upper", "work"].map(|d| dir.join(d));
+                for d in [&upper, &work, &rootfs] {
+                    fs::create_dir_all(d).unwrap();
+                }
+                let options = format!(
+                    "lowerdir={},upperdir={},workdir={}",
+                    mountpoint.display(),
+                    upper.display(),
+                    work.display()
+                );
+                nix::mount::mount(
+                    Some("overlay"),
+                    &rootfs,
+                    Some("overlay"),
+                    nix::mount::MsFlags::empty(),
+                    Some(options.as_str()),
+                )
+                .unwrap();
+                None
+            } else {
+                Some(fs::File::open(mountpoint.join("hello.txt")).unwrap())
+            };
+
+            runtime
+                .block_on(supervisor.release(image_ref, "k1"))
+                .unwrap();
+            assert!(is_mounted_at(&mountpoint), "a mount in use was removed");
+            assert!(state.exists(), "the state of a serving daemon was cleared");
+            let mut data = String::new();
+            match &mut open {
+                Some(file) => std::io::Read::read_to_string(file, &mut data).unwrap(),
+                None => fs::File::open(rootfs.join("hello.txt"))
+                    .and_then(|mut file| std::io::Read::read_to_string(&mut file, &mut data))
+                    .unwrap(),
+            };
+            assert!(data.starts_with("RELEASE_OK_"), "the mount is not served");
+
+            if open.take().is_none() {
+                nix::mount::umount(&rootfs).unwrap();
+            }
+            runtime.block_on(reconciler.run_once()).unwrap();
+            assert!(!is_mounted_at(&mountpoint), "an unused mount stayed");
+            assert!(!state.exists());
+            assert!(runtime.block_on(supervisor.active_slugs()).is_empty());
+        }
     }
 
     /// A shutdown without an fd store stops busy fanotify mounts together, well inside a 30 s
