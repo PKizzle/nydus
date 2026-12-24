@@ -858,9 +858,21 @@ jobs:
     - name: Prepare Nydus Container Environment
       run: |
         sudo bash misc/prepare.sh
+    # Embeds the Go converter of nydus-snapshotter (pkg/converter). It only converts an image:
+    # misc/prepare.sh explains why another nerdctl runs it.
+    - name: Install nerdctl v2 for the image conversion
+      env:
+        NERDCTL_VERSION: 2.4.5
+        NERDCTL_SHA256: 95ca9df6e7f87f0ead6408a4394078bc15df10ac3c7dee694ff09fd36a8ea343
+      run: |
+        tarball="nerdctl-${NERDCTL_VERSION}-linux-amd64.tar.gz"
+        curl -fsSLO --retry 5 "https://github.com/containerd/nerdctl/releases/download/v${NERDCTL_VERSION}/${tarball}"
+        echo "${NERDCTL_SHA256}  ${tarball}" | sha256sum -c
+        mkdir nerdctl-v2
+        tar -xzf "$tarball" -C nerdctl-v2 nerdctl
     - name: Snapshotter E2E
       run: |
-        sudo FS_DRIVER=${{ matrix.fs_driver }} bash misc/snapshotter-e2e.sh
+        sudo FS_DRIVER=${{ matrix.fs_driver }} NERDCTL_CONVERT="$PWD/nerdctl-v2/nerdctl" bash misc/snapshotter-e2e.sh
     - name: Dump nydus-snapshotter logs
       if: always()
       run: |
