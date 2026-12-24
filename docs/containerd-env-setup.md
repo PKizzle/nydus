@@ -6,8 +6,9 @@ This document will walk through how to setup a nydus image service to work with 
 
 Get `nydus-image`, `nydusd`, `nydusify`, `nydusctl` and the snapshotter binaries
 (`containerd-nydus`, `nydus-migrate`, `nydus-credential-bridge`) from the
-[release](https://github.com/dragonflyoss/nydus/releases/latest) page — they all
-ship in one tarball now.
+[release](https://github.com/PKizzle/nydus/releases/latest) page — the Linux
+tarball ships them all, and so do the `.deb` and `.rpm` packages, which install them to `/usr/bin`
+together with a systemd unit and `/etc/nydus/config.toml`.
 
 ```bash
 sudo install -D -m 755 nydusd nydus-image nydusify nydusctl /usr/bin
@@ -32,7 +33,7 @@ Note: For private registry repo, please make sure you are authorized to pull and
 sudo nydusify convert --source ubuntu --target localhost:5000/ubuntu-nydus
 ```
 
-For more details about how to build nydus image, please refer to [Nydusify](https://github.com/dragonflyoss/nydus/blob/master/docs/nydusify-rust.md) conversion tool, [Acceld](https://github.com/goharbor/acceleration-service) conversion service or [Nerdctl](https://github.com/containerd/nerdctl/blob/master/docs/nydus.md#build-nydus-image-using-nerdctl-image-convert).
+For more details about how to build nydus image, please refer to [Nydusify](./nydusify-rust.md) conversion tool, [Acceld](https://github.com/goharbor/acceleration-service) conversion service or [Nerdctl](https://github.com/containerd/nerdctl/blob/master/docs/nydus.md#build-nydus-image-using-nerdctl-image-convert).
 
 ## Start Nydus Snapshotter
 
