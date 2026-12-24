@@ -45,6 +45,11 @@ use crate::{RAFS_BATCH_SIZE_TO_GAP_SHIFT, RAFS_DEFAULT_CHUNK_SIZE, StorageError,
 
 const DOWNLOAD_META_RETRY_COUNT: u32 = 5;
 const DOWNLOAD_META_RETRY_DELAY: u64 = 400;
+/// The sum of the waits between the attempts. An attempt on a remote backend also waits between
+/// its own retries, so the load ends once this much time has passed, whatever attempts are left:
+/// a read of an unreachable backend fails only after the load gave up.
+const DOWNLOAD_META_RETRY_BUDGET: Duration =
+    Duration::from_millis(DOWNLOAD_META_RETRY_DELAY * ((1 << DOWNLOAD_META_RETRY_COUNT) - 1));
 const RELOAD_META_COOLDOWN: Duration = Duration::from_secs(5);
 const ENCRYPTION_PAGE_SIZE: usize = 4096;
 
@@ -133,6 +138,7 @@ impl FileCacheMeta {
             let spawned = std::thread::Builder::new()
                 .name("blob-meta-loader".to_string())
                 .spawn(move || {
+                    let started = Instant::now();
                     let mut retry = 0;
                     let mut delayer = Delayer::new(
                         DelayType::BackOff,
@@ -151,6 +157,9 @@ impl FileCacheMeta {
                             }
                             Err(e) => {
                                 info!("temporarily failed to get blob.meta, {}", e);
+                                if started.elapsed() >= DOWNLOAD_META_RETRY_BUDGET {
+                                    break;
+                                }
                                 delayer.delay();
                                 retry += 1;
                             }
