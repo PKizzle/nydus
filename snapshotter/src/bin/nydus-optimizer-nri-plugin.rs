@@ -6,18 +6,14 @@
 //!
 //! Two modes:
 //!
-//! 1. `--nri-listen-socket <path>` runs as a long-lived containerd NRI plugin.
-//!    On `StartContainer` it POSTs to `/api/v1/access-tracer/start` so the
-//!    snapshotter's in-process tracer resets `settle_max` to real container
-//!    start (instead of snapshot `Prepare`). On `StopContainer` it POSTs to
-//!    `/api/v1/access-tracer/settle` so a short-lived container ships its
-//!    profile immediately rather than waiting up to `settle_max` for the
-//!    timer.
+//! 1. Launched by containerd, or with `--nri-runtime-socket`, it is an NRI
+//!    plugin. On `StartContainer` it has the snapshotter's access tracer record
+//!    the files read through the container's root mount; on `StopContainer` it
+//!    has the tracer store the profile at once.
 //!
-//! 2. Without `--nri-listen-socket` it acts as a one-shot CLI that converts
-//!    container access records (collected by an external optimizer/fanotify
-//!    sidecar) into a Nydus prefetch profile and submits it to the
-//!    system-controller's `/api/v1/prefetch/profile` endpoint.
+//! 2. Otherwise it converts container access records, from `--input` or stdin,
+//!    into a prefetch profile and submits it to the system-controller's
+//!    `/api/v1/prefetch/profile` endpoint.
 
 #![deny(warnings)]
 #![warn(clippy::all)]
@@ -25,7 +21,7 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use nydus_snapshotter::nri::{AccessProfileRecord, DEFAULT_SYSCTL_SOCKET, SysctlClient};
-use nydus_snapshotter::nri_ttrpc::{NriTtrpcConfig, serve_optimizer_plugin};
+use nydus_snapshotter::nri_ttrpc::{NriArgs, serve_optimizer_plugin};
 use nydus_snapshotter::prefetch_profile::PrefetchProfile;
 use std::io::Read;
 use std::path::PathBuf;
@@ -49,40 +45,24 @@ struct Args {
     #[arg(long)]
     input: Option<PathBuf>,
 
-    /// Listen on this Unix socket as a native NRI ttrpc Plugin service.
-    /// When set, the binary runs as a long-lived plugin instead of a
-    /// one-shot CLI.
-    #[arg(long)]
-    nri_listen_socket: Option<PathBuf>,
-
-    /// Optional containerd NRI runtime socket to register with.
-    #[arg(long)]
-    nri_runtime_socket: Option<PathBuf>,
-
-    /// NRI plugin name used during registration.
-    #[arg(long, default_value = "nydus-optimizer")]
-    name: String,
-
-    /// NRI plugin invocation index used during registration.
-    #[arg(long, default_value = "80")]
-    idx: String,
+    #[command(flatten)]
+    nri: NriArgs,
 }
 
 fn main() -> Result<()> {
     nydus_utils::panic_policy::abort_on_uncontained_panic();
     let args = Args::parse();
-    if let Some(listen_socket) = args.nri_listen_socket.clone() {
-        return serve_optimizer_plugin(NriTtrpcConfig {
-            listen_socket,
-            runtime_socket: args.nri_runtime_socket.clone(),
-            sysctl_socket: args.sysctl_socket.clone(),
-            plugin_name: args.name.clone(),
-            plugin_idx: args.idx.clone(),
-        });
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+    let sysctl = SysctlClient::new(&args.sysctl_socket);
+    if serve_optimizer_plugin(&args.nri, sysctl.clone())? {
+        return Ok(());
     }
     let input = read_input(args.input.as_ref())?;
     let profile = profile_from_input(&input, args.image.as_deref())?;
-    let response = SysctlClient::new(args.sysctl_socket).put_prefetch_profile(&profile)?;
+    let response = sysctl.put_prefetch_profile(&profile)?;
     println!(
         "submitted optimizer profile for {} image(s): {}",
         response.images, profile.image

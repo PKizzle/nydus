@@ -15,12 +15,16 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::prefetch_profile::PrefetchProfile;
 
 pub const DEFAULT_SYSCTL_SOCKET: &str = "/run/containerd-nydus/containerd-nydus-api.sock";
 pub const NYDUS_PREFETCH_ANNOTATION: &str = "containerd.io/nydus-prefetch";
+
+/// containerd holds a container start until the plugin answers and disconnects a plugin that takes
+/// longer than its `plugin_request_timeout` (2 s by default).
+const SYSCTL_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Prefetch hints delivered by an NRI plugin when a pod sandbox starts.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -58,6 +62,22 @@ pub fn prefetch_hint_from_annotations(
     let prefetch = annotations.get(NYDUS_PREFETCH_ANNOTATION)?;
     let hint = PrefetchHint::from_newline_list(image, prefetch);
     (!hint.files.is_empty()).then_some(hint)
+}
+
+/// Parse a JSON array of `{"image": ..., "prefetch": "<newline-separated files>"}`.
+pub fn prefetch_hints_from_json(json: &str) -> Result<Vec<PrefetchHint>> {
+    let entries: Vec<ImagePrefetch> =
+        serde_json::from_str(json).context("invalid prefetch annotation")?;
+    Ok(entries
+        .iter()
+        .map(|entry| PrefetchHint::from_newline_list(&entry.image, &entry.prefetch))
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct ImagePrefetch {
+    image: String,
+    prefetch: String,
 }
 
 /// One optimizer access-profile event collected by an NRI optimizer plugin.
@@ -124,11 +144,8 @@ impl SysctlClient {
 
     /// POST `/api/v1/access-tracer/start { image, pid? }` — reset the
     /// `settle_max`/idle baseline for `image`. When `pid` is set the
-    /// snapshotter additionally marks `/proc/<pid>/root` with
-    /// `FAN_MARK_MOUNT`, which is the only attach path that actually
-    /// captures container reads (the Prepare-time attach on the lower
-    /// snapshot dir doesn't see them — overlay resolves paths in the
-    /// container's namespace).
+    /// snapshotter additionally records what is read through the root mount
+    /// of that process.
     pub fn post_access_tracer_start(
         &self,
         image: &str,
@@ -217,6 +234,12 @@ fn send_http_over_unix(socket: &Path, headers: &[u8], body: &[u8]) -> Result<Vec
             socket.display()
         )
     })?;
+    stream
+        .set_read_timeout(Some(SYSCTL_TIMEOUT))
+        .context("failed to set the sysctl read timeout")?;
+    stream
+        .set_write_timeout(Some(SYSCTL_TIMEOUT))
+        .context("failed to set the sysctl write timeout")?;
     stream
         .write_all(headers)
         .context("failed to write sysctl request headers")?;
