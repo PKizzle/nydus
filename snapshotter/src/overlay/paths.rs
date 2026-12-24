@@ -46,6 +46,22 @@ pub fn snapshot_dir_name(key: &str) -> String {
     }
 }
 
+/// Whether `name` has the form [`snapshot_dir_name`] gives a non-empty key. A
+/// legacy numeric snapshot directory does not.
+pub(super) fn is_snapshot_dir_name(name: &str) -> bool {
+    name.split_once('-').is_some_and(|(hash, _)| {
+        hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Prefix of a directory in `snapshots/` whose snapshot is removed and whose
+/// tree is still to be deleted.
+pub(super) const REMOVED_PREFIX: &str = "rm-";
+
+/// Prefix of a directory in `snapshots/` that has content but no record and
+/// was in the way of a new snapshot.
+pub(super) const ASIDE_PREFIX: &str = "old-";
+
 /// Flat farm of short symlinks used only inside `lowerdir=` mount options,
 /// mirroring Docker overlay2's `l/` directory. The snapshot dir names above
 /// run ~65 chars and cost ~69 bytes per layer in the option string even after
@@ -191,6 +207,10 @@ mod tests {
     fn snapshot_dir_name_is_stable_and_filesystem_safe() {
         assert_eq!(snapshot_dir_name("abc"), snapshot_dir_name("abc"));
         let name = snapshot_dir_name("k8s.io/ns/key/sha256:abc");
+        assert!(is_snapshot_dir_name(&name));
+        assert!(!is_snapshot_dir_name("1234567890123456"));
+        assert!(!is_snapshot_dir_name(&format!("{REMOVED_PREFIX}{name}")));
+        assert!(!is_snapshot_dir_name(&format!("{ASIDE_PREFIX}0-{name}")));
         assert!(
             name.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
