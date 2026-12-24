@@ -80,7 +80,7 @@ docker_pull_retry() {
 }
 
 if [ -z "${FIXTURES_STAGED:-}" ]; then
-    docker ps --format '{{.Names}}' | grep -q '^e2e-registry$' || {
+    grep -q '^e2e-registry$' <<<"$(docker ps --format '{{.Names}}')" || {
         docker_pull_retry registry:2
         docker run -d --name e2e-registry -p ${REGISTRY_PORT}:5000 registry:2
     }
@@ -93,8 +93,10 @@ timeout 60 sh -c "until curl -sf http://localhost:${REGISTRY_PORT}/v2/; do sleep
 
 # --- 3. plain-OCI path: Prepare/Commit/Mounts loop without any daemon ------
 output=$(timeout 300 $NERDCTL run --rm --net=none "$FIXTURE" sh -c 'echo E2E_OK && cat /etc/alpine-release')
-echo "$output" | grep -q "E2E_OK"
-echo "$output" | grep -q "^3\.20"
+# A here-string, not a pipe: `grep -q` exits at the first match, and the writer's
+# SIGPIPE would fail the script under pipefail.
+grep -q "E2E_OK" <<<"$output"
+grep -q "^3\.20" <<<"$output"
 timeout 300 $NERDCTL run --rm --net=none "$FIXTURE" sh -c "$CHECKSUMS" > "$WORK_DIR/oci.sha256"
 test "$(wc -l < "$WORK_DIR/oci.sha256")" -gt 10
 
@@ -116,15 +118,15 @@ for flag in nosuid nodev; do
         exit 1
     fi
 done
-output=$(timeout 60 $NERDCTL exec "$container" cat /etc/alpine-release)
-echo "$output" | grep -q "^3\.20"
+# Judged by the exit status: `nerdctl exec` can lose the output of a short command.
+timeout 60 $NERDCTL exec "$container" grep -q "^3\.20" /etc/alpine-release
 timeout 300 $NERDCTL exec "$container" sh -c "$CHECKSUMS" > "$WORK_DIR/nydus.sha256"
 diff "$WORK_DIR/oci.sha256" "$WORK_DIR/nydus.sha256"
 $NERDCTL rm -f "$container"
 
 # The nydus image must have gone through a daemon mount, not the plain
 # overlay path: the supervisor's records list it.
-curl -sf --unix-socket "$SYSCTL_SOCKET" http://localhost/api/v1/daemons/records | grep -q "alpine"
+grep -q "alpine" <<<"$(curl -sf --unix-socket "$SYSCTL_SOCKET" http://localhost/api/v1/daemons/records)"
 
 # --- 5. auto-accel: node-local conversion, then served by a daemon ---------
 if [ -n "${AUTO_ACCEL_FIXTURE:-}" ]; then
@@ -148,8 +150,7 @@ if [ -n "${AUTO_ACCEL_FIXTURE:-}" ]; then
     timeout 300 $NERDCTL exec "$second" sh -c "$CHECKSUMS" > "$WORK_DIR/accel.sha256"
     diff "$WORK_DIR/overlay.sha256" "$WORK_DIR/accel.sha256"
     $NERDCTL rm -f "$first" "$second"
-    # The sidecar outlives its containers. Output is captured before grep
-    # reads it: a `grep -q` that exits early would SIGPIPE ctr under pipefail.
+    # The sidecar outlives its containers.
     grep -Eq "$sidecar" <<<"$($CTR content ls)"
     # The reconciler's sidecar sweep pins a sidecar Image record that lacks
     # CRI's pin label through containerd's Images.Update (the config sets
@@ -164,9 +165,9 @@ if [ -n "${AUTO_ACCEL_FIXTURE:-}" ]; then
     containerd_pid=$(pidof containerd)
     test -n "$containerd_pid"
     containerd_start=$(awk '{ print $22 }' "/proc/$containerd_pid/stat")
-    $CTR images label "$record" io.cri-containerd.pinned=
-    listed=$(grep -F "$record" <<<"$($CTR images ls)")
-    if [[ $listed == *io.cri-containerd.pinned=* ]]; then
+    # Prints the labels its own update left; a later listing may already show the next pin.
+    labels=$($CTR images label "$record" io.cri-containerd.pinned=)
+    if [[ $labels == *io.cri-containerd.pinned=* ]]; then
         echo "the pin label was not stripped from $record" >&2
         exit 1
     fi
