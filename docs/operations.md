@@ -263,9 +263,10 @@ blocking work of gRPC calls.
 | `snapshots` | unpacked layers: the sizes reported to containerd (file lengths, not allocated blocks) of the committed snapshots it has asked about. Writable layers are not included |
 
 The reconciler measures the disk categories on its slow pass, so once at startup and then every
-`[snapshotter.cache] gc_period`; a scrape reads no directory for them. A category that a pass
-cannot measure keeps its last value, and one that does not apply (`sidecars` and `conversions`
-without auto-accel) is absent.
+`[snapshotter.cache] gc_period`; a scrape reads no directory for them. A category that a pass cannot
+measure keeps its last value, and one that does not apply (`sidecars` and `conversions` without
+auto-accel) is absent. After a node boot `sidecars` can be missing until the second slow pass,
+because the first one runs before containerd answers.
 
 ## Stage retention
 

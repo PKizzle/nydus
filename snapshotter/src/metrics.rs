@@ -944,8 +944,7 @@ fn render_resident_memory(out: &mut String, status: &Path) {
 }
 
 /// Memory charged to the snapshotter's own cgroup `dir`, which `memory.high` limits as a whole,
-/// and how often that limit was hit. Files that do not exist (cgroup v1, the root cgroup) are
-/// skipped.
+/// and how often that limit was hit. Files that do not exist (cgroup v1) are skipped.
 #[cfg(any(target_os = "linux", test))]
 fn render_cgroup_memory(out: &mut String, dir: &Path) {
     if let Ok(stat) = std::fs::read_to_string(dir.join("memory.stat")) {
