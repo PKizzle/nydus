@@ -5,8 +5,10 @@
 //! Stable on-disk path helpers for snapshot metadata and overlay directories.
 
 use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
@@ -150,25 +152,34 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     })
 }
 
-pub(super) fn dir_usage(path: &Path) -> Result<(i64, i64)> {
-    if !path.exists() {
-        return Ok((0, 0));
+/// `(size, inodes)` of the tree at `path` as containerd's overlayfs snapshotter
+/// counts them: allocated blocks, each inode once. A container may be writing to
+/// the tree, so entries that vanish during the walk are left out.
+pub(super) fn dir_usage(path: &Path) -> io::Result<(i64, i64)> {
+    fn walk(path: &Path, seen: &mut HashSet<(u64, u64)>) -> io::Result<i64> {
+        let metadata = fs::symlink_metadata(path)?;
+        let mut size = 0;
+        if seen.insert((metadata.dev(), metadata.ino())) {
+            // `st_blocks` counts 512-byte units on every filesystem.
+            size = metadata.blocks() as i64 * 512;
+        }
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path)? {
+                size += or_vanished(walk(&entry?.path(), seen))?;
+            }
+        }
+        Ok(size)
     }
-
-    let metadata = fs::symlink_metadata(path)?;
-    let mut size = metadata.len() as i64;
-    let mut inodes = 1i64;
-
-    if metadata.is_dir() {
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            let (entry_size, entry_inodes) = dir_usage(&entry.path())?;
-            size += entry_size;
-            inodes += entry_inodes;
+    fn or_vanished(size: io::Result<i64>) -> io::Result<i64> {
+        match size {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+            size => size,
         }
     }
 
-    Ok((size, inodes))
+    let mut seen = HashSet::new();
+    let size = or_vanished(walk(path, &mut seen))?;
+    Ok((size, seen.len() as i64))
 }
 
 #[cfg(test)]
@@ -250,5 +261,31 @@ mod tests {
         let (size, inodes) = dir_usage(dir.path()).unwrap();
         assert!(size >= 5);
         assert!(inodes >= 2);
+    }
+
+    #[test]
+    fn dir_usage_survives_entries_that_vanish() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("fs");
+        fs::create_dir(&root).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..500 {
+                    for name in ["a", "b", "c"] {
+                        fs::create_dir_all(root.join(name).join("sub")).unwrap();
+                    }
+                    for name in ["a", "b", "c"] {
+                        fs::remove_dir_all(root.join(name)).unwrap();
+                    }
+                }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                dir_usage(&root).unwrap();
+            }
+        });
+        assert_eq!(dir_usage(&root).unwrap().1, 1);
+        assert_eq!(dir_usage(&dir.path().join("absent")).unwrap(), (0, 0));
     }
 }
