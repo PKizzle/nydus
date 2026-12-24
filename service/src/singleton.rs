@@ -321,9 +321,9 @@ impl ServiceController {
     /// zeros. So a busy mount is retried rather than warned about once, and the queue is
     /// drained between attempts so whoever is holding the mount can make progress and let go.
     ///
-    /// A failed unmount is reported to the caller instead of being swallowed, but the handler is
-    /// still removed: its workers have already been stopped and cannot be restarted, so keeping a
-    /// dead entry in the map would be worse than reporting the leaked mount.
+    /// If the unmount fails, the handler stays registered and serves the mount again, so the
+    /// caller can retry later: without a handler, reads through the mount would return unfilled
+    /// holes, and the page cache would keep their zeros for the image's next user.
     pub fn unregister_fanotify_handler(&self, image_id: &str) -> std::io::Result<()> {
         info!("Unregister fanotify handler for image {}", image_id);
         let mut handlers = self.fanotify.lock().unwrap();
@@ -336,18 +336,16 @@ impl ServiceController {
             // Unmount the EROFS filesystem
             let mountpoint = fanotify.mountpoint().to_path_buf();
             result = Self::umount_fanotify_erofs(&fanotify, &mountpoint);
+            if result.is_err() {
+                self.resume_fanotify_handlers(vec![(image_id.to_string(), fanotify)]);
+                return result;
+            }
             // A copy of the group fd may outlive the handler (systemd's fd store), and a marked
             // group nobody reads blocks every reader of the cache files, the next daemon's
-            // included. If the mount is still up, its marks must stay.
-            if result.is_ok() {
-                fanotify.release_marks();
-            }
-            // After the unmount, so no reader waits for the flush; if the mount is still up,
-            // whatever it queued meanwhile is denied before the handler drops.
+            // included.
+            fanotify.release_marks();
+            // After the unmount, so no reader waits for the flush.
             fanotify.seal();
-            if result.is_err() {
-                fanotify.drain_deny_pending();
-            }
             // Only now may the handler — and the group fd it owns — drop; `stop()` joined its
             // workers. Then release its cache managers: the blob factory keys them by
             // config, so an idle one would otherwise keep its cache files open after the
@@ -413,9 +411,9 @@ impl ServiceController {
                 return Ok(());
             }
             let err = std::io::Error::last_os_error();
-            // EINVAL means it is not a mountpoint any more — someone else already
-            // unmounted it, which is the outcome we wanted.
-            if err.raw_os_error() == Some(libc::EINVAL) {
+            // EINVAL means it is not a mountpoint any more, ENOENT that the directory is gone
+            // too — someone else already unmounted it, which is the outcome we wanted.
+            if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) {
                 return Ok(());
             }
             if err.raw_os_error() != Some(libc::EBUSY) || attempt == UMOUNT_MAX_ATTEMPTS {
@@ -849,6 +847,9 @@ mod tests {
         assert_ne!(marked_files(&parked), 0, "a live mount lost its marks");
         umount(&mnt);
         drop((busy, parked));
+        // An unmounted mount whose directory is gone as well counts as unmounted.
+        std::fs::remove_dir(&mnt).unwrap();
+        controller.unregister_fanotify_handler("img").unwrap();
 
         let parked = register();
         controller.unregister_fanotify_handler("img").unwrap();

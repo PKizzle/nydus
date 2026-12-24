@@ -237,6 +237,9 @@ impl Reconciler {
         // 1. Recover failed daemon instances.
         note("recover daemons", self.supervisor.recover().await.map(drop));
 
+        // 1b. Stop the unheld daemons whose mount is no longer in use.
+        self.supervisor.retry_kept_daemons().await;
+
         // 2. Check for orphan overlay mounts under the snapshots root.
         note("orphan mounts", self.check_orphan_mounts().await);
 
