@@ -2619,6 +2619,202 @@ mod tests {
         assert_eq!(holders().await, 0);
     }
 
+    async fn holders_of(snapshotter: &NydusSnapshotter, image_ref: &str) -> usize {
+        snapshotter
+            .supervisor
+            .daemon_record(image_ref)
+            .await
+            .map_or(0, |record| record.holders)
+    }
+
+    /// A reconciler that runs its slow steps, refcounts included, on every pass.
+    fn refcount_reconciler(snapshotter: &NydusSnapshotter) -> Reconciler {
+        Reconciler::new(
+            snapshotter.supervisor.clone(),
+            snapshotter.store.clone(),
+            std::time::Duration::ZERO,
+        )
+        .with_refcount_recon(Arc::new(snapshotter.overlay.clone()))
+    }
+
+    /// A `Prepare` whose client gives up is dropped at an await. Dropped between
+    /// taking its daemon reference and stamping the snapshot, it leaves a holder
+    /// `remove()` cannot find: the reconciler keeps it while the snapshot exists
+    /// and drops it, stopping the daemon, once the snapshot is gone.
+    #[compio::test]
+    async fn a_prepare_cancelled_before_its_stamp_does_not_pin_the_daemon() {
+        use crate::auto_zran::{
+            AUTO_ACCEL_MANIFEST_VERSION, AutoAccelDescriptor, AutoAccelManifest, OciConfigRootfs,
+            auto_accel_image_name,
+        };
+        use crate::test_containerd::{FakeContainerd, config, image, serve};
+        const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+
+        let digest = |n: u32| format!("sha256:{n:064x}");
+        let (manifest, image_config, layer, chain) = (digest(1), digest(2), digest(3), digest(4));
+        let (sidecar, sidecar_config, bootstrap) = (digest(5), digest(6), digest(7));
+        let image_ref = "reg/app:1";
+        let accel = AutoAccelManifest {
+            version: AUTO_ACCEL_MANIFEST_VERSION,
+            subject_manifest_digest: manifest.clone(),
+            image_ref: image_ref.to_string(),
+            bootstrap: AutoAccelDescriptor {
+                digest: bootstrap.clone(),
+                size: 1,
+            },
+            zran_indexes: Vec::new(),
+            prefetch_blob: None,
+            architecture: "amd64".to_string(),
+            os: "linux".to_string(),
+            rootfs: OciConfigRootfs {
+                kind: "layers".to_string(),
+                diff_ids: Vec::new(),
+            },
+        };
+        let json = |value: serde_json::Value| Ok(value.to_string().into_bytes());
+        let fake = FakeContainerd {
+            images: vec![
+                image(image_ref, MANIFEST, &manifest),
+                image(&auto_accel_image_name(&manifest), MANIFEST, &sidecar),
+            ],
+            blobs: HashMap::from([
+                (
+                    manifest.clone(),
+                    json(serde_json::json!({
+                        "config": { "digest": image_config },
+                        "layers": [{
+                            "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                            "digest": layer,
+                        }],
+                    })),
+                ),
+                (
+                    image_config.clone(),
+                    json(
+                        serde_json::json!({ "rootfs": { "type": "layers", "diff_ids": [chain] } }),
+                    ),
+                ),
+                (
+                    sidecar.clone(),
+                    json(serde_json::json!({ "config": { "digest": sidecar_config } })),
+                ),
+                (
+                    sidecar_config.clone(),
+                    Ok(serde_json::to_vec(&accel).unwrap()),
+                ),
+            ]),
+            ..Default::default()
+        };
+
+        let dir = tempdir().unwrap();
+        let socket = dir.path().join("containerd.sock");
+        serve(&socket, fake);
+        let client =
+            crate::content_store::ContentStoreClient::new(&config(&socket, dir.path())).unwrap();
+        std::fs::create_dir_all(dir.path().join("blobs/sha256")).unwrap();
+        for blob in [&layer, &bootstrap] {
+            std::fs::write(client.blob_path(blob).unwrap(), b"blob").unwrap();
+        }
+        let lookup = Arc::new(crate::containerd_lookup::ContainerdLookup::new(
+            client.clone(),
+        ));
+        let mut snapshotter = claims_snapshotter(dir.path(), &lookup);
+        snapshotter.containerd_content_root = Some(dir.path().to_path_buf());
+        snapshotter.auto_accel_discovery =
+            Some(crate::auto_accel_sidecar::AutoAccelDiscovery::new(
+                client,
+                dir.path(),
+                &Default::default(),
+            ));
+        let store = snapshotter.store.as_ref();
+        let parent = format!("k8s.io/2/{chain}");
+        snapshotter
+            .overlay
+            .prepare(store, "k8s.io/1/x", "", &HashMap::new())
+            .unwrap();
+        snapshotter
+            .overlay
+            .commit(store, &parent, "k8s.io/1/x", &HashMap::new())
+            .unwrap();
+        let slug = crate::auto_accel_sidecar::slug_for_digest(&manifest).unwrap();
+        snapshotter
+            .supervisor
+            .insert_test_instance_serving(
+                image_ref,
+                dir.path().join("daemons/app/mnt"),
+                &dir.path()
+                    .join("auto-accel")
+                    .join(slug)
+                    .join("stage/bootstrap"),
+            )
+            .await;
+
+        let key = "k8s.io/3/c";
+        let mut prepare = snapshotter.prepare(key.into(), parent, HashMap::new());
+        while holders_of(&snapshotter, image_ref).await == 0 {
+            let polled = futures::poll!(&mut prepare);
+            assert!(polled.is_pending(), "not cancelled: {polled:?}");
+            compio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        drop(prepare);
+        assert!(stamp_of(&store.stat(key).unwrap().labels).is_none());
+
+        let reconciler = refcount_reconciler(&snapshotter);
+        reconciler.run_once().await.unwrap();
+        assert_eq!(
+            holders_of(&snapshotter, image_ref).await,
+            1,
+            "a snapshot that exists keeps its daemon"
+        );
+        snapshotter.remove(key.into()).await.unwrap();
+        reconciler.run_once().await.unwrap();
+        assert_eq!(
+            holders_of(&snapshotter, image_ref).await,
+            0,
+            "the cancelled prepare still pins the daemon"
+        );
+    }
+
+    /// A `Remove` dropped after its row went and before it released the daemon
+    /// leaves the same kind of holder; a retry finds no row and releases nothing.
+    #[compio::test]
+    async fn a_remove_cancelled_before_its_release_does_not_pin_the_daemon() {
+        let dir = tempdir().unwrap();
+        let lookup = Arc::new(crate::containerd_lookup::ContainerdLookup::new_cli_only());
+        let snapshotter = claims_snapshotter(dir.path(), &lookup);
+        let (meta, bootstrap) = commit_nydus_chain(&snapshotter);
+        let chain = parent_chain_digest(&meta).unwrap();
+        lookup.seed("k8s.io", "sha256:t1", &["reg/app:v1"], 1, &[chain]);
+        snapshotter
+            .supervisor
+            .insert_test_instance_serving(
+                "reg/app:v1",
+                dir.path().join("daemons/app/mnt"),
+                &bootstrap,
+            )
+            .await;
+        let key = "k8s.io/4/c1";
+        snapshotter
+            .prepare(key.into(), meta, HashMap::new())
+            .await
+            .unwrap();
+
+        let mut remove = snapshotter.remove(key.into());
+        assert!(futures::poll!(&mut remove).is_pending());
+        while snapshotter.store.stat(key).is_ok() {
+            compio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        drop(remove);
+        assert_eq!(holders_of(&snapshotter, "reg/app:v1").await, 1);
+
+        refcount_reconciler(&snapshotter).run_once().await.unwrap();
+        assert_eq!(
+            holders_of(&snapshotter, "reg/app:v1").await,
+            0,
+            "the cancelled remove still pins the daemon"
+        );
+    }
+
     /// An unpack prepare (containerd applying a layer) gets the plain overlay
     /// of its parent chain, never a daemon, whatever its labels name.
     #[compio::test]
