@@ -332,6 +332,29 @@ jobs:
             done
           done
 
+  convert-prefetch:
+    runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
+    needs: [nydusify-build, nydus-build]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+      - name: Download Nydus
+        uses: actions/download-artifact@v7
+        with:
+          name: nydus-artifact
+          path: /usr/local/bin
+      - name: Download Nydusify
+        uses: actions/download-artifact@v7
+        with:
+          name: nydusify-artifact
+          path: /usr/local/bin
+      - name: Convert with a prefetch list and read the listed files back
+        run: |
+          sudo chmod +x /usr/local/bin/nydus*
+          sudo docker run -d --restart=always -p 5000:5000 registry
+          # A file, a directory and a file below it.
+          sudo misc/nydusify-prefetch-test.sh nginx:latest /usr/sbin/nginx /etc/nginx /etc/nginx/nginx.conf
+
   convert-multiarch:
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
     needs: [nydusify-build, nydus-build]
