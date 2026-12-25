@@ -9,7 +9,7 @@
 #   SERVICE_TEST_BIN       `cargo test -p nydus-service --lib --no-run` binary; unset runs the
 #                          service tests through cargo instead
 #   STORAGE_TEST_BIN       likewise for nydus-storage
-#   IMG                    ext4 image file to create (must not live on tmpfs in a small VM)
+#   IMG                    ext4 image file to create; the suites fill about 1.3 GiB of it
 #   MMAP_CAT               optional static build of mmap-cat.c, for dead-chunk-test's mmap reads
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
