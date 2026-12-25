@@ -252,6 +252,24 @@ The gauges appear once a retention pass has run. `GET /api/v1/daemons` lists the
 of retained (and evicted) stages with `live: false`; `updated_at` is the stop time, and
 `released_at` the time of the release, and `start_gap` the image's learned start gap in seconds.
 
+## Snapshot directories without a record
+
+A crash in the middle of a commit or removal can leave a directory in `<root>/snapshots/` that no
+snapshot record names. What happens to it depends on what is known about it:
+
+- An `rm-*` directory belongs to a removed snapshot. The reconciler deletes it on its next pass.
+- An empty one, as every nydus data layer has, is replaced when its layer is pulled again.
+- One with content is deleted after the next reboot of the node. Until then a mount may still use
+  it, and no mount table lists lazily detached mounts. The snapshotter stores the kernel's boot ID
+  in `<root>/boot-id` to recognise its first start after a reboot. If a snapshot of the same name
+  is created before that, the leftover is renamed to `old-*`.
+- If the snapshot store is empty at that start, nothing is deleted: the store may have been lost.
+- While some snapshot record has no directory, all of those with content are kept: an interrupted
+  commit leaves a snapshot's only copy under another name. containerd removes such a snapshot in
+  its garbage collection.
+
+Deleting a directory by hand is safe only if no container started since the last boot uses it.
+
 ## Fanotify responses
 
 Every pre-content event a fanotify daemon answers is counted, on both `/metrics` endpoints:
