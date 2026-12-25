@@ -30,6 +30,19 @@ fn refuse(matches: &ArgMatches, options: &[(&str, Option<&str>, &str)]) -> Resul
     Ok(())
 }
 
+/// Fails if the image given to a command for RAFS images is a v3 one.
+pub(crate) fn refuse_image(command: &str, matches: &ArgMatches) -> Result<()> {
+    for arg in ["bootstrap", "BOOTSTRAP", "blob"] {
+        // A file that cannot be read is reported by the command itself.
+        if let Ok(Some(path)) = matches.try_get_one::<String>(arg)
+            && v3::is_v3(Path::new(path)).unwrap_or(false)
+        {
+            bail!("{path} is an image in the v3 format, which `{command}` does not support");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn create(matches: &ArgMatches, build_info: &BuildTimeInfo) -> Result<()> {
     refuse(
         matches,

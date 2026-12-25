@@ -1061,6 +1061,11 @@ fn main() -> Result<()> {
     register_tracer!(TraceClass::Timing, TimingTracerClass);
     register_tracer!(TraceClass::Event, EventTracerClass);
 
+    if let Some((command @ ("inspect" | "stat" | "compact" | "unpack" | "export"), matches)) =
+        cmd.subcommand()
+    {
+        v3::refuse_image(command, matches)?;
+    }
     if let Some(matches) = cmd.subcommand_matches("create") {
         let result = Command::create(matches, &build_info);
         if let Err(ref err) = result
