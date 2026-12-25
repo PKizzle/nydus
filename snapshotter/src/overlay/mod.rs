@@ -265,6 +265,12 @@ impl OverlayEngine {
     }
 
     /// Commit an active snapshot into a read-only snapshot.
+    ///
+    /// A nydus bootstrap is on the disk before the record is: a record that
+    /// survives a power cut without it would name an image no daemon can
+    /// serve. Other layers get no such guarantee, as with containerd's own
+    /// snapshotters. The sync can take long on a slow disk, so call this off
+    /// the reactor for a layer that may hold a bootstrap.
     pub fn commit(
         &self,
         store: &SnapshotStore,
@@ -273,6 +279,18 @@ impl OverlayEngine {
         labels: &HashMap<String, String>,
     ) -> Result<()> {
         debug!(name, key, "commit snapshot");
+        let bootstrap = self.holds_bootstrap(key);
+        if bootstrap {
+            let image = self.fs_dir(key).join("image");
+            for path in [
+                &image.join("image.boot"),
+                &image,
+                &self.fs_dir(key),
+                &self.snapshot_dir(key),
+            ] {
+                sync_path(path)?;
+            }
+        }
         let _guard = self.dir_lock.lock().unwrap();
         let info = store.stat(key)?;
         if info.kind != SnapshotKind::Active.as_str() {
@@ -300,12 +318,16 @@ impl OverlayEngine {
             )
         })?;
 
-        if let Err(e) = store.commit(name, key, labels) {
-            let _ = fs::rename(&dst, &src);
-            return Err(e);
-        }
-
-        Ok(())
+        let synced = if bootstrap {
+            sync_path(&self.snapshots_root())
+        } else {
+            Ok(())
+        };
+        synced
+            .and_then(|()| store.commit(name, key, labels))
+            .inspect_err(|_| {
+                let _ = fs::rename(&dst, &src);
+            })
     }
 
     /// Remove a snapshot.
@@ -872,6 +894,13 @@ impl OverlayEngine {
     }
 }
 
+/// Wait until the file or directory `path` is on the disk.
+fn sync_path(path: &Path) -> Result<()> {
+    fs::File::open(path)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("failed to sync {}", path.display()))
+}
+
 /// Delete `dir` with everything in it; an absent one is fine.
 fn remove_tree(dir: &Path) -> io::Result<()> {
     match fs::remove_dir_all(dir) {
@@ -1111,6 +1140,29 @@ mod tests {
         fs::write(engine.fs_dir(&active).join("file"), b"content").unwrap();
         engine
             .commit(store, name, &active, &HashMap::new())
+            .unwrap();
+    }
+
+    /// Commits `NYDUS_E2E_ROOT/bootstrap` as a nydus bootstrap layer below `NYDUS_E2E_ROOT/fs`,
+    /// for the script to compare after a power cut.
+    #[test]
+    #[ignore = "needs root and an ext4 to shut down; run misc/fanotify/power-cut-test.sh"]
+    fn commit_a_bootstrap_layer() {
+        let root = PathBuf::from(std::env::var_os("NYDUS_E2E_ROOT").unwrap());
+        let (engine, store) = test_engine(&root.join("fs"));
+        engine
+            .prepare(&store, "active", "", &HashMap::new())
+            .unwrap();
+        let image = engine.fs_dir("active").join("image");
+        fs::create_dir(&image).unwrap();
+        // Not `fs::copy`, which may share extents already on the disk.
+        fs::write(
+            image.join("image.boot"),
+            fs::read(root.join("bootstrap")).unwrap(),
+        )
+        .unwrap();
+        engine
+            .commit(&store, "layer", "active", &HashMap::new())
             .unwrap();
     }
 
