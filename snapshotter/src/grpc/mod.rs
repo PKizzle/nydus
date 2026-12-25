@@ -1398,12 +1398,13 @@ impl snapshots::Snapshotter for NydusSnapshotter {
         let timer = self.metrics.start_snapshot_operation("commit");
         let result = async {
             info!(name, key, ?labels, "commit snapshot");
-            let store = self.store.as_ref();
             // Commit consumes the active key, so no remove(key) will ever
             // release what it held.
             let holds = self.daemon_holds(&key);
-            self.overlay
-                .commit(store, &name, &key, &labels)
+            let (overlay, store) = (self.overlay.clone(), Arc::clone(&self.store));
+            let (commit_name, commit_key) = (name.clone(), key.clone());
+            blocking::unblock(move || overlay.commit(&store, &commit_name, &commit_key, &labels))
+                .await
                 .map_err(|e| {
                     warn!(name, key, error = %e, "commit snapshot failed");
                     grpc_error(&e)

@@ -126,8 +126,9 @@ case "${1:-run}" in
     case "${HOST_SYSTEMD_ACTION:-install}" in
       install)
         install
-        # kubectl logs shows the host unit's journal.
-        exec nsenter -t 1 -m -u -i -n -p -- journalctl --unit="$UNIT" --follow --lines=100 --output=cat
+        # kubectl logs shows the host unit's journal. Not exec'd: the pod's exec probes join the
+        # namespaces of its main process, and this script is not in the host's.
+        host journalctl --unit="$UNIT" --follow --lines=100 --output=cat
         ;;
       uninstall)
         uninstall

@@ -2838,7 +2838,7 @@ impl DaemonSupervisor {
             None::<&Path>,
             false,
             true,
-            FailoverPolicy::Flush,
+            FailoverPolicy::Resend,
             Some(mount_cmd),
             bti,
         )
@@ -3440,7 +3440,7 @@ impl DaemonSupervisor {
             Some(api_sock.as_path()),
             true,
             true,
-            FailoverPolicy::Flush,
+            FailoverPolicy::Resend,
             Some(mount_cmd),
             bti,
         )

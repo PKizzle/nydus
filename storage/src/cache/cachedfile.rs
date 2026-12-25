@@ -1714,17 +1714,25 @@ impl BlobObject for FileCacheEntry {
         // and allowing the read would serve its hole. Unreferenced chunks stay unfilled, inside
         // the request too: a large page or a readahead window spans them next to referenced
         // ones, and no file data is read from them (`is_unreferenced`).
-        if let Some(c) = chunks.iter().find(|c| {
+        let mut requested = chunks.iter().filter(|c| {
             c.uncompressed_offset() < end
                 && c.uncompressed_end() > offset
-                && self.expected_chunk_digest(c.as_ref()).is_none()
                 && !self.is_unreferenced(c.as_ref())
-        }) {
+        });
+        if let Some(c) = requested
+            .clone()
+            .find(|c| self.expected_chunk_digest(c.as_ref()).is_none())
+        {
             return Err(StorageError::InvalidData(format!(
                 "blob {} chunk {} has no digest to validate it against",
                 self.blob_id,
                 c.id()
             )));
+        }
+        // The chunks behind the request only widen a fetch it needs anyway: a reader of cached
+        // data must neither wait for them nor fail with them.
+        if requested.all(|c| matches!(self.chunk_map.is_ready(c.as_ref()), Ok(true))) {
+            return Ok(FillOutcome::Ready);
         }
         if let Some(meta) = self.get_blob_meta_info()? {
             chunks = self.strip_ready_chunks(meta, None, chunks);

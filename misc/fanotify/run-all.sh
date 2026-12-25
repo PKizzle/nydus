@@ -9,7 +9,7 @@
 #   SERVICE_TEST_BIN       `cargo test -p nydus-service --lib --no-run` binary; unset runs the
 #                          service tests through cargo instead
 #   STORAGE_TEST_BIN       likewise for nydus-storage
-#   IMG                    ext4 image file to create (must not live on tmpfs in a small VM)
+#   IMG                    ext4 image file to create; the suites fill about 1.3 GiB of it
 #   MMAP_CAT               optional static build of mmap-cat.c, for dead-chunk-test's mmap reads
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -60,8 +60,10 @@ run cancelled-prepare-test "==== CANCELLED PREPARE: PASS ===="
 run release-unmount-test "==== RELEASE-UNMOUNT: PASS ===="
 run auto-accel-restart-test "==== AUTO-ACCEL RESTART: PASS ===="
 run takeover-test "==== FANOTIFY TAKEOVER: PASS ===="
+run fuse-takeover-test "==== FUSE TAKEOVER: PASS ===="
 run mount-health-probe-test "==== MOUNT-HEALTH PROBE: PASS ===="
 run release-prefetch-test "==== RELEASE STOPS PREFETCH: PASS ===="
+run power-cut-test "==== POWER CUT: PASS ===="
 run precontent-cases "==== FANOTIFY PRE-CONTENT CASES: PASS ===="
 run export-block-test "==== EXPORT BLOCK (4096): PASS"
 BATCH_SIZE=0x100000 run export-block-test "==== EXPORT BLOCK (4096): PASS"
