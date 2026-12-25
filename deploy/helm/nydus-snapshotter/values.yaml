@@ -80,6 +80,8 @@ daemonset:
       memory: 1Gi
   # Extra env for the container (e.g. RUST_LOG). In hostSystemd mode entries with a plain
   # `value` become Environment= lines of the host unit; valueFrom is not supported there.
+  # MIMALLOC_ALLOW_THP and MIMALLOC_PURGE_DELAY are 0 unless set here: freed memory goes back to
+  # the kernel at once instead of staying with each image's threads.
   env: []
   # Exec probes via `containerd-nydus healthcheck` over the sysctl UDS.
   # Requires [snapshotter.sysctl] enable = true (the default); if extraToml

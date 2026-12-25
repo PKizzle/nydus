@@ -36,6 +36,10 @@ expect "Bidirectional mounts" pod.yaml \
 expect "init container removes a hostSystemd unit" pod.yaml \
   "$POD | .initContainers[0].command | join(\" \")" "/bin/sh /host-systemd/host-systemd.sh uninstall"
 expect "no uninstall hook" pod.yaml '[select(.metadata.annotations["helm.sh/hook"] == "pre-delete")] | length' 0
+ENV="[$POD | .containers[0].env[] | .name + \"=\" + .value] | join(\",\")"
+expect "freed memory goes back to the kernel" pod.yaml "$ENV" "MIMALLOC_ALLOW_THP=0,MIMALLOC_PURGE_DELAY=0"
+render pod-env.yaml --set 'daemonset.env[0].name=MIMALLOC_PURGE_DELAY' --set-string 'daemonset.env[0].value=50'
+expect "daemonset.env replaces a default" pod-env.yaml "$ENV" "MIMALLOC_ALLOW_THP=0,MIMALLOC_PURGE_DELAY=50"
 render pod-nohostpid.yaml --set daemonset.hostPID=false
 expect "hostPID=false: no init container" pod-nohostpid.yaml "$POD | .initContainers | length" 0
 expect "hostPID=false: no host-systemd ConfigMap" pod-nohostpid.yaml "[$CM] | length" 0
@@ -70,7 +74,7 @@ expect "readiness probes the host unit" host.yaml \
 expect "rolls on unit changes" host.yaml \
   "$DS | .spec.template.metadata.annotations | has(\"checksum/host-systemd\")" true
 for line in Type=notify FileDescriptorStoreMax=512 FileDescriptorStorePreserve=restart Restart=always \
-  KillMode=process 'Environment=\"RUST_LOG=debug\"' MemoryMax=2G \
+  KillMode=process 'Environment=\"RUST_LOG=debug\"' Environment=MIMALLOC_PURGE_DELAY=0 MemoryMax=2G \
   'ExecStart=/usr/local/bin/containerd-nydus --config /etc/nydus/config.toml --log-level=info'; do
   expect "unit has $line" host.yaml "$UNIT | split(\"\\n\") | any_c(. == \"$line\")" true
 done

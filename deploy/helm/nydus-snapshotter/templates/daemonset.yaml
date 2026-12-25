@@ -174,10 +174,18 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 3
           {{- end }}
-          {{- with .Values.daemonset.env }}
           env:
+            {{- /* Without these, the idle threads of every image keep the buffers of their last fetches. */}}
+            {{- $names := list }}
+            {{- range .Values.daemonset.env }}{{ $names = append $names .name }}{{ end }}
+            {{- range list "MIMALLOC_ALLOW_THP" "MIMALLOC_PURGE_DELAY" }}
+            {{- if not (has . $names) }}
+            - { name: {{ . }}, value: "0" }
+            {{- end }}
+            {{- end }}
+            {{- with .Values.daemonset.env }}
             {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- end }}
           resources:
             {{- toYaml .Values.daemonset.resources | nindent 12 }}
           volumeMounts:
