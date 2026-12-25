@@ -21,7 +21,7 @@
 //! is read: chunk digests and extents come from the source bootstrap's chunk table.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -32,8 +32,7 @@ use nydus_rafs::metadata::{RafsSuper, RafsVersion};
 use nydus_utils::crypt;
 
 use super::{
-    ArtifactStorage, BlobContext, BlobManager, Bootstrap, BootstrapContext, BuildContext,
-    ChunkSource, Tree,
+    BlobContext, BlobManager, Bootstrap, BootstrapContext, BuildContext, ChunkSource, Tree,
 };
 
 /// What [`build_node_view`] wrote.
@@ -74,22 +73,33 @@ pub fn build_node_view(source: &Path, target: &Path, config: Arc<ConfigV2>) -> R
     // without any; the second adds them, which moves inodes but no chunk. The view is not
     // checked here: whoever mounts it runs `kernel_layout::check_node_view` on its own copy,
     // which recomputes the fingerprints from the final layout and refuses any other.
-    dump_view(&rs, target, &HashMap::new())?;
+    let tree = dump_view(&rs, Tree::from_bootstrap(&rs, &mut ())?, target)?;
     let (regular_files, fingerprints) = node_fingerprints(target, config)?;
-    dump_view(&rs, target, &fingerprints)?;
+    let mut fingerprinted = 0;
+    tree.walk_dfs_pre(&mut |t| {
+        let mut node = t.borrow_mut_node();
+        // The dump left each node with its inode number in the view.
+        if node.is_reg()
+            && let Some(fingerprint) = fingerprints.get(&node.inode.ino())
+        {
+            Arc::make_mut(&mut node.info)
+                .xattrs
+                .set_ishare_fingerprint(fingerprint.to_vec());
+            fingerprinted += 1;
+        }
+        Ok(())
+    })?;
+    drop(fingerprints);
+    dump_view(&rs, tree, target)?;
     Ok(NodeView {
         regular_files,
-        fingerprinted: fingerprints.len(),
+        fingerprinted,
     })
 }
 
-/// Dump the source's tree as a 4 KiB-block v6 bootstrap at `target`, with the blob table and
-/// blob ids of the source, giving each path in `fingerprints` its fingerprint.
-fn dump_view(
-    rs: &RafsSuper,
-    target: &Path,
-    fingerprints: &HashMap<PathBuf, [u8; 32]>,
-) -> Result<()> {
+/// Dump `tree`, loaded from the source `rs`, as a 4 KiB-block v6 bootstrap at `target`, with the
+/// blob table and blob ids of the source. Returns the tree as laid out.
+fn dump_view(rs: &RafsSuper, tree: Tree, target: &Path) -> Result<Tree> {
     let mut ctx = BuildContext {
         fs_version: RafsVersion::V6,
         compressor: rs.meta.get_compressor(),
@@ -109,38 +119,26 @@ fn dump_view(
         blob_mgr.add_blob(blob_ctx);
     }
 
-    let tree = Tree::from_bootstrap(rs, &mut ())?;
-    for (path, fingerprint) in fingerprints {
-        let node = tree
-            .get_node(path)
-            .with_context(|| format!("{} is not in the source tree", path.display()))?;
-        Arc::make_mut(&mut node.borrow_mut_node().info)
-            .xattrs
-            .set_ishare_fingerprint(fingerprint.to_vec());
-    }
-
-    let storage = ArtifactStorage::SingleFile(target.to_path_buf());
-    let mut bootstrap_ctx =
-        BootstrapContext::new(Some(storage.clone()), false, ctx.v6_block_size())?;
+    // Laid out in memory: the dump seeks for every inode, which costs a file several system calls.
+    let mut bootstrap_ctx = BootstrapContext::new(None, false, ctx.v6_block_size())?;
     let mut bootstrap = Bootstrap::new(tree)?;
     bootstrap.build(&mut ctx, &mut bootstrap_ctx)?;
     let blob_table = blob_mgr.to_blob_table(&ctx)?;
+    let failed = || format!("failed to dump the node view to {}", target.display());
     bootstrap
-        .dump(
-            &mut ctx,
-            &mut Some(storage),
-            &mut bootstrap_ctx,
-            &blob_table,
-        )
-        .with_context(|| format!("failed to dump the node view to {}", target.display()))
+        .dump(&mut ctx, &mut None, &mut bootstrap_ctx, &blob_table)
+        .with_context(failed)?;
+    std::fs::write(target, bootstrap_ctx.writer.as_bytes()?).with_context(failed)?;
+    Ok(bootstrap.tree)
 }
 
-/// The number of regular file paths of the bootstrap at `path`, and the fingerprint of each one
-/// the kernel reads exactly through its chunk-table chunks, computed from those chunks.
+/// The number of regular file paths of the bootstrap at `path`, and by inode number the
+/// fingerprint of each file the kernel reads exactly through its chunk-table chunks, computed
+/// from those chunks.
 fn node_fingerprints(
     path: &Path,
     config: Arc<ConfigV2>,
-) -> Result<(usize, HashMap<PathBuf, [u8; 32]>)> {
+) -> Result<(usize, HashMap<u64, [u8; 32]>)> {
     let (rs, _) = RafsSuper::load_from_file(path, config, false)
         .with_context(|| format!("failed to load the node view {}", path.display()))?;
     Ok(kernel_layout::node_fingerprints(&rs, path)?)
@@ -149,6 +147,7 @@ fn node_fingerprints(
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::FileExt;
+    use std::path::PathBuf;
 
     use nydus_rafs::metadata::kernel_layout::check_kernel_layout;
     use nydus_rafs::metadata::layout::v6::{
@@ -163,12 +162,23 @@ mod tests {
     /// Build one RAFS v6 layer with `block_size` blocks from `files` (path, content) into `out`
     /// and return its bootstrap, named by the blob id merge gives it.
     fn layer(files: &[(&str, &[u8])], out: &Path, block_size: u64) -> PathBuf {
+        layer_with(files, out, block_size, |_| ())
+    }
+
+    /// [`layer`], with `extend` called on the source directory before it is built.
+    fn layer_with(
+        files: &[(&str, &[u8])],
+        out: &Path,
+        block_size: u64,
+        extend: impl FnOnce(&Path),
+    ) -> PathBuf {
         let source = TempDir::new().unwrap();
         for (path, content) in files {
             let p = source.path().join(path);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, content).unwrap();
         }
+        extend(source.path());
         let bootstrap = out.join("cd".repeat(32));
         let mut ctx = BuildContext {
             fs_version: RafsVersion::V6,
@@ -207,7 +217,14 @@ mod tests {
 
     /// Fingerprints of the view at `path`, by path, as the kernel layout check admits them.
     fn fingerprints(path: &Path) -> HashMap<PathBuf, [u8; 32]> {
-        node_fingerprints(path, crate::test_config()).unwrap().1
+        let by_ino = node_fingerprints(path, crate::test_config()).unwrap().1;
+        let rs = load(path);
+        check_kernel_layout(&rs, path)
+            .unwrap()
+            .files
+            .into_iter()
+            .filter_map(|f| Some((f.path, *by_ino.get(&f.ino)?)))
+            .collect()
     }
 
     /// Every fingerprint value stored in the bootstrap at `path`: the 32-byte values of
@@ -292,6 +309,35 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// The second dump of a tree equals the first dump of a freshly loaded one: nothing the first
+    /// layout left in the nodes shows in the view.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
+    fn a_tree_can_be_dumped_twice() {
+        let dir = TempDir::new().unwrap();
+        // More directory entries than one block holds, in nested directories.
+        let names: Vec<String> = (0..300).map(|i| format!("d/{i:03}/file-{i}")).collect();
+        let mut files: Vec<(&str, &[u8])> =
+            names.iter().map(|n| (&n[..], &[1u8; 5000][..])).collect();
+        files.push(("top", &[2u8; 9000]));
+        let source = layer_with(&files, dir.path(), 4096, |root| {
+            std::fs::hard_link(root.join("top"), root.join("d/link")).unwrap();
+            std::os::unix::fs::symlink("../top", root.join("d/symlink")).unwrap();
+        });
+        let rs = load(&source);
+        let target = dir.path().join("view");
+        let tree = Tree::from_bootstrap(&rs, &mut ()).unwrap();
+        let tree = dump_view(&rs, tree, &target).unwrap();
+        let first = std::fs::read(&target).unwrap();
+        dump_view(&rs, tree, &target).unwrap();
+        assert!(std::fs::read(&target).unwrap() == first);
+
+        let (view, summary, _t) = view_of(&source);
+        assert_eq!((summary.regular_files, summary.fingerprinted), (302, 302));
+        let fps = fingerprints(&view);
+        assert_eq!(fps[Path::new("/top")], fps[Path::new("/d/link")]);
     }
 
     /// The scheme names the digest algorithm: equal digests under different algorithms differ.

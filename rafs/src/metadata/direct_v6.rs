@@ -2444,6 +2444,11 @@ mod tests {
             matches!(&err, RafsError::InvalidMetadata(m) if m.contains("reachable twice")),
             "{err}"
         );
+        let err = crate::metadata::kernel_layout::check_kernel_layout(&sb, file.as_path());
+        assert!(
+            matches!(&err, Err(RafsError::InvalidMetadata(m)) if m.contains("reachable twice")),
+            "{err:?}"
+        );
     }
 
     /// A directory claiming more dirent blocks than the bootstrap holds is rejected, here when

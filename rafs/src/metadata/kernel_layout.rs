@@ -20,7 +20,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nydus_storage::device::{BlobChunkInfo, BlobFeatures, ChunkDigestEntry};
+use nydus_storage::device::{BlobChunkInfo, BlobFeatures, BlobInfo, ChunkDigestEntry};
 
 use super::direct_v6::OndiskInodeWrapper;
 use super::layout::v5::RafsV5ChunkInfo;
@@ -152,146 +152,289 @@ pub fn chunk_digest_tables(rs: &RafsSuper) -> RafsResult<Vec<Vec<Option<ChunkDig
     Ok(tables)
 }
 
-/// Check, for every regular file of the RAFS v6 image `rs` loaded from `bootstrap`, that the
-/// kernel reads exactly the chunk-table chunks the fill path validates.
-pub fn check_kernel_layout(rs: &RafsSuper, bootstrap: &Path) -> RafsResult<KernelLayoutReport> {
-    if !rs.meta.is_v6() {
-        return Err(RafsError::Unsupported);
-    }
-    let mut report = KernelLayoutReport::default();
-    let blobs = rs.superblock.get_blob_infos();
-    let chunk_size = rs.meta.chunk_size as u64;
+/// The facts about an image its files are checked against.
+struct LayoutCheck<'a> {
+    rs: &'a RafsSuper,
+    blobs: Vec<Arc<BlobInfo>>,
+    devslots: Vec<RafsV6Device>,
+    device_id_mask: u16,
+    /// Blob index and chunk index of every chunk overlapping another one.
+    overlapping: HashSet<(u32, u32)>,
+    /// See [`KernelLayoutReport::image_errors`].
+    image_errors: Vec<String>,
+}
 
-    let file = File::open(bootstrap)?;
-    let mut devslots = vec![RafsV6Device::new(); rs.meta.blob_device_table_count as usize];
-    for (i, slot) in devslots.iter_mut().enumerate() {
-        let offset = rs.meta.blob_device_table_offset + (i * size_of::<RafsV6Device>()) as u64;
-        file.read_exact_at(slot.as_mut(), offset)?;
-    }
-    if devslots.len() != blobs.len() {
-        report.image_errors.push(format!(
-            "device table has {} slots for {} blobs",
-            devslots.len(),
-            blobs.len()
-        ));
-    }
-    for (i, (slot, blob)) in devslots.iter().zip(&blobs).enumerate() {
-        if slot.blob_id() != blob.blob_id().as_bytes() {
-            report.image_errors.push(format!(
-                "device {} is {}, blob {i} is {}",
-                i + 1,
-                String::from_utf8_lossy(slot.blob_id()),
-                blob.blob_id()
+impl<'a> LayoutCheck<'a> {
+    fn new(rs: &'a RafsSuper, bootstrap: &Path) -> RafsResult<Self> {
+        if !rs.meta.is_v6() {
+            return Err(RafsError::Unsupported);
+        }
+        let mut image_errors = Vec::new();
+        let blobs = rs.superblock.get_blob_infos();
+
+        let file = File::open(bootstrap)?;
+        let mut devslots = vec![RafsV6Device::new(); rs.meta.blob_device_table_count as usize];
+        for (i, slot) in devslots.iter_mut().enumerate() {
+            let offset = rs.meta.blob_device_table_offset + (i * size_of::<RafsV6Device>()) as u64;
+            file.read_exact_at(slot.as_mut(), offset)?;
+        }
+        if devslots.len() != blobs.len() {
+            image_errors.push(format!(
+                "device table has {} slots for {} blobs",
+                devslots.len(),
+                blobs.len()
             ));
         }
-    }
-    // The kernel keeps only these bits of a chunk's device id, which drops the ci index bits
-    // RAFS packs above the blob index.
-    let device_id_mask = ((devslots.len() + 1).next_power_of_two() - 1) as u16;
+        for (i, (slot, blob)) in devslots.iter().zip(&blobs).enumerate() {
+            if slot.blob_id() != blob.blob_id().as_bytes() {
+                image_errors.push(format!(
+                    "device {} is {}, blob {i} is {}",
+                    i + 1,
+                    String::from_utf8_lossy(slot.blob_id()),
+                    blob.blob_id()
+                ));
+            }
+        }
+        // The kernel keeps only these bits of a chunk's device id, which drops the ci index bits
+        // RAFS packs above the blob index.
+        let device_id_mask = ((devslots.len() + 1).next_power_of_two() - 1) as u16;
 
-    let mut extents: HashMap<u32, Vec<(u64, u64, u32)>> = HashMap::new();
-    for chunk in chunk_table(rs)? {
-        let start = chunk.uncompressed_offset();
-        extents.entry(chunk.blob_index()).or_default().push((
-            start,
-            start + chunk.uncompressed_size() as u64,
-            chunk.id(),
-        ));
-    }
-    let mut overlapping: HashSet<(u32, u32)> = HashSet::new();
-    for (blob, chunks) in &mut extents {
-        // The chunk table lists a chunk once per reference; only distinct entries can overlap.
-        chunks.sort_unstable();
-        chunks.dedup();
-        // Two chunks that start at the same offset collide even if one of them is empty: the
-        // fill path resolves an offset to one chunk only, and validates that one's digest.
-        let mut prev: Option<(u64, u64, u32)> = None;
-        for &(start, end, ci) in chunks.iter() {
-            if let Some((prev_start, prev_end, prev_ci)) = prev
-                && (start < prev_end || start == prev_start)
-            {
-                overlapping.insert((*blob, prev_ci));
-                overlapping.insert((*blob, ci));
-            }
-            if prev.is_none_or(|(_, prev_end, _)| end >= prev_end) {
-                prev = Some((start, end, ci));
-            }
+        let mut extents: HashMap<u32, Vec<(u64, u64, u32)>> = HashMap::new();
+        for chunk in chunk_table(rs)? {
+            let start = chunk.uncompressed_offset();
+            extents.entry(chunk.blob_index()).or_default().push((
+                start,
+                start + chunk.uncompressed_size() as u64,
+                chunk.id(),
+            ));
         }
-    }
-
-    let root = rs.get_extended_inode(rs.superblock.root_ino(), false)?;
-    let mut pending = vec![(PathBuf::from("/"), root)];
-    while let Some((path, inode)) = pending.pop() {
-        if inode.is_dir() {
-            for idx in 0..inode.get_child_count() {
-                let child = inode.get_child_by_index(idx)?;
-                pending.push((path.join(child.name()), child));
-            }
-            continue;
-        }
-        if !inode.is_reg() {
-            continue;
-        }
-        let Some(ondisk) = inode.as_any().downcast_ref::<OndiskInodeWrapper>() else {
-            continue;
-        };
-        let mut violations = Vec::new();
-        let size = inode.size();
-        let (layout, union) = ondisk.data_layout();
-        let format = union as u16;
-        let kernel_bits = rs.meta.blkszbits as u32 + (format & EROFS_CHUNK_FORMAT_SIZE_MASK) as u32;
-        if size == 0 {
-            // Nothing to read, whatever the layout.
-        } else if layout != EROFS_INODE_CHUNK_BASED {
-            violations.push(LayoutViolation::NotChunkBased(layout));
-        } else if format & EROFS_CHUNK_FORMAT_INDEXES_FLAG == 0
-            || kernel_bits >= 64
-            || (1u64 << kernel_bits) < chunk_size
-        {
-            violations.push(LayoutViolation::ChunkFormat(format));
-        } else {
-            for idx in 0..inode.get_chunk_count() {
-                if let Err(v) = check_chunk(
-                    rs,
-                    ondisk,
-                    idx,
-                    kernel_bits,
-                    &devslots,
-                    device_id_mask,
-                    &overlapping,
-                ) {
-                    violations.push(v);
+        let mut overlapping: HashSet<(u32, u32)> = HashSet::new();
+        for (blob, chunks) in &mut extents {
+            // The chunk table lists a chunk once per reference; only distinct entries can overlap.
+            chunks.sort_unstable();
+            chunks.dedup();
+            // Two chunks that start at the same offset collide even if one of them is empty: the
+            // fill path resolves an offset to one chunk only, and validates that one's digest.
+            let mut prev: Option<(u64, u64, u32)> = None;
+            for &(start, end, ci) in chunks.iter() {
+                if let Some((prev_start, prev_end, prev_ci)) = prev
+                    && (start < prev_end || start == prev_start)
+                {
+                    overlapping.insert((*blob, prev_ci));
+                    overlapping.insert((*blob, ci));
+                }
+                if prev.is_none_or(|(_, prev_end, _)| end >= prev_end) {
+                    prev = Some((start, end, ci));
                 }
             }
         }
-        report.files.push(FileLayout {
-            ino: inode.ino(),
-            path,
-            violations,
-        });
+
+        Ok(LayoutCheck {
+            rs,
+            blobs,
+            devslots,
+            device_id_mask,
+            overlapping,
+            image_errors,
+        })
     }
-    Ok(report)
+
+    /// The size and digest of each chunk of the regular file `inode`, in file order, or every
+    /// way the kernel's reading of it departs from them. Depends on the inode alone, so all
+    /// paths of a hardlinked file get the same answer.
+    fn file_chunks(
+        &self,
+        inode: &OndiskInodeWrapper,
+    ) -> Result<Vec<(u32, [u8; 32])>, Vec<LayoutViolation>> {
+        if inode.size() == 0 {
+            // Nothing to read, whatever the layout.
+            return Ok(Vec::new());
+        }
+        let (layout, union) = inode.data_layout();
+        let format = union as u16;
+        let kernel_bits =
+            self.rs.meta.blkszbits as u32 + (format & EROFS_CHUNK_FORMAT_SIZE_MASK) as u32;
+        if layout != EROFS_INODE_CHUNK_BASED {
+            return Err(vec![LayoutViolation::NotChunkBased(layout)]);
+        }
+        if format & EROFS_CHUNK_FORMAT_INDEXES_FLAG == 0
+            || kernel_bits >= 64
+            || (1u64 << kernel_bits) < self.rs.meta.chunk_size as u64
+        {
+            return Err(vec![LayoutViolation::ChunkFormat(format)]);
+        }
+        let mut chunks = Vec::new();
+        let mut violations = Vec::new();
+        for idx in 0..inode.get_chunk_count() {
+            match self.check_chunk(inode, idx, kernel_bits) {
+                Ok(chunk) => chunks.push((chunk.uncompressed_size(), chunk.chunk_id().data)),
+                Err(v) => violations.push(v),
+            }
+        }
+        if violations.is_empty() {
+            Ok(chunks)
+        } else {
+            Err(violations)
+        }
+    }
+
+    /// RAFS chunk `idx` of `inode`, checked to be read by the kernel exactly where the fill path
+    /// writes it.
+    fn check_chunk(
+        &self,
+        inode: &OndiskInodeWrapper,
+        idx: u32,
+        kernel_bits: u32,
+    ) -> Result<Arc<dyn BlobChunkInfo>, LayoutViolation> {
+        let block_size = 1u64 << self.rs.meta.blkszbits;
+        let chunk_size = self.rs.meta.chunk_size as u64;
+        let unknown = LayoutViolation::UnknownChunk { chunk: idx };
+        let chunk = inode.get_chunk_info(idx).map_err(|_| unknown.clone())?;
+        let blob = chunk.blob_index();
+        if self
+            .blobs
+            .get(blob as usize)
+            .is_some_and(|b| b.has_feature(BlobFeatures::EXTERNAL))
+        {
+            return Err(LayoutViolation::ExternalBlob { chunk: idx, blob });
+        }
+        let file_offset = idx as u64 * chunk_size;
+        let expected = chunk_size.min(inode.size() - file_offset);
+        if chunk.uncompressed_size() as u64 != expected {
+            return Err(LayoutViolation::ChunkSize {
+                chunk: idx,
+                size: chunk.uncompressed_size(),
+                expected,
+            });
+        }
+        // The kernel chunk covering this RAFS chunk; the same one unless the builder merged a
+        // contiguous file into one kernel chunk.
+        let kernel_idx = (file_offset >> kernel_bits) as u32;
+        let addr = inode
+            .get_chunk_addr(kernel_idx)
+            .map_err(|_| unknown.clone())?;
+        let device = addr.device_id() & self.device_id_mask;
+        if device as u32 != blob + 1 {
+            return Err(LayoutViolation::DeviceId {
+                chunk: idx,
+                device,
+                blob,
+            });
+        }
+        if addr.block_addr() == EROFS_NULL_ADDR {
+            return Err(LayoutViolation::Hole { chunk: idx });
+        }
+        let kernel = addr.block_addr() as u64 * block_size
+            + (file_offset - ((kernel_idx as u64) << kernel_bits));
+        if kernel != chunk.uncompressed_offset() {
+            return Err(LayoutViolation::BlockAddr {
+                chunk: idx,
+                kernel,
+                uncompressed: chunk.uncompressed_offset(),
+            });
+        }
+        let slot = self
+            .devslots
+            .get(blob as usize)
+            .ok_or(LayoutViolation::MissingDevice { chunk: idx, blob })?;
+        let end = (kernel + expected).div_ceil(block_size);
+        if end > slot.blocks() as u64 {
+            return Err(LayoutViolation::PastDevice {
+                chunk: idx,
+                end,
+                blocks: slot.blocks() as u64,
+            });
+        }
+        if self.overlapping.contains(&(blob, chunk.id())) {
+            return Err(LayoutViolation::Overlap { chunk: idx, blob });
+        }
+        Ok(chunk)
+    }
+
+    /// The page cache sharing fingerprint of `inode`, see [`node_fingerprints`].
+    fn fingerprint(&self, inode: &OndiskInodeWrapper) -> Option<[u8; 32]> {
+        if !inode.is_reg() {
+            return None;
+        }
+        let chunks = self.file_chunks(inode).ok()?;
+        ishare_fingerprint(self.rs.meta.get_digester(), inode.size(), chunks)
+    }
+
+    /// The check to fingerprint files with: `None` when no file of the image may have a
+    /// fingerprint because a blob's digest algorithm differs from the image's. Fails on an image
+    /// with [`image_errors`](KernelLayoutReport::image_errors).
+    fn for_fingerprints(rs: &'a RafsSuper, bootstrap: &Path) -> RafsResult<Option<Self>> {
+        let check = Self::new(rs, bootstrap)?;
+        if !check.image_errors.is_empty() {
+            return Err(RafsError::InvalidMetadata(format!(
+                "the image fails the kernel layout check: {}",
+                check.image_errors.join("; ")
+            )));
+        }
+        let digester = rs.meta.get_digester();
+        if let Some(blob) = check.blobs.iter().find(|b| b.digester() != digester) {
+            warn!(
+                "blob {} uses digest {}, the image {}; not fingerprinting any file",
+                blob.blob_id(),
+                blob.digester(),
+                digester
+            );
+            return Ok(None);
+        }
+        Ok(Some(check))
+    }
 }
 
-/// The files of `report` whose inode passes the check on every one of its paths: hardlinks
-/// share an inode, so one violating path rules out all of them.
-fn fit_files(report: &KernelLayoutReport) -> impl Iterator<Item = &FileLayout> {
-    let unfit: HashSet<u64> = report
-        .files
-        .iter()
-        .filter(|f| !f.violations.is_empty())
-        .map(|f| f.ino)
-        .collect();
-    report.files.iter().filter(move |f| !unfit.contains(&f.ino))
+/// Call `visit` for every path of the RAFS v6 image `rs`, directories included.
+fn walk_paths(
+    rs: &RafsSuper,
+    visit: &mut dyn FnMut(PathBuf, &OndiskInodeWrapper) -> RafsResult<()>,
+) -> RafsResult<()> {
+    let root = rs.get_extended_inode(rs.superblock.root_ino(), false)?;
+    // A bootstrap is untrusted input: a directory reachable twice would loop forever.
+    let mut seen_dirs = HashSet::new();
+    let mut pending = vec![(PathBuf::from("/"), root)];
+    while let Some((path, inode)) = pending.pop() {
+        if inode.is_dir() {
+            if !seen_dirs.insert(inode.ino()) {
+                return Err(RafsError::InvalidMetadata(format!(
+                    "{}: directory inode {} is reachable twice",
+                    path.display(),
+                    inode.ino()
+                )));
+            }
+            for child in inode.get_children()? {
+                pending.push((path.join(child.name()), child));
+            }
+        }
+        let ondisk = inode
+            .as_any()
+            .downcast_ref::<OndiskInodeWrapper>()
+            .ok_or(RafsError::Unsupported)?;
+        visit(path, ondisk)?;
+    }
+    Ok(())
 }
 
-/// The inode at `path` (absolute, from the root) of `rs`.
-fn inode_at(rs: &RafsSuper, path: &Path) -> RafsResult<Arc<dyn RafsInodeExt>> {
-    let mut inode = rs.get_extended_inode(rs.superblock.root_ino(), false)?;
-    for name in path.iter().skip(1) {
-        inode = inode.get_child_by_name(name)?;
-    }
-    Ok(inode)
+/// Check, for every regular file of the RAFS v6 image `rs` loaded from `bootstrap`, that the
+/// kernel reads exactly the chunk-table chunks the fill path validates.
+pub fn check_kernel_layout(rs: &RafsSuper, bootstrap: &Path) -> RafsResult<KernelLayoutReport> {
+    let check = LayoutCheck::new(rs, bootstrap)?;
+    let mut files = Vec::new();
+    walk_paths(rs, &mut |path, inode| {
+        if inode.is_reg() {
+            files.push(FileLayout {
+                ino: inode.ino(),
+                path,
+                violations: check.file_chunks(inode).err().unwrap_or_default(),
+            });
+        }
+        Ok(())
+    })?;
+    Ok(KernelLayoutReport {
+        image_errors: check.image_errors,
+        files,
+    })
 }
 
 /// What a node view written by `nydus_builder::build_node_view` is, byte for byte, for the same
@@ -300,9 +443,9 @@ fn inode_at(rs: &RafsSuper, path: &Path) -> RafsResult<Arc<dyn RafsInodeExt>> {
 /// `node_view_golden` test pins the view of a fixture to this value and fails until it is.
 pub const NODE_VIEW_FORMAT: u32 = 1;
 
-/// The number of regular file paths of the RAFS v6 image `rs` loaded from `bootstrap`, and the
-/// page cache sharing fingerprint of each one the kernel reads exactly through its chunk-table
-/// chunks ([`check_kernel_layout`]), computed from those chunks with
+/// The number of regular file paths of the RAFS v6 image `rs` loaded from `bootstrap`, and, by
+/// inode number, the page cache sharing fingerprint of each file the kernel reads exactly through
+/// its chunk-table chunks ([`check_kernel_layout`]), computed from those chunks with
 /// [`ishare_fingerprint`]. None at all when a blob's digest algorithm differs from the
 /// image's: fills are validated with the blob's, which the fingerprint must name.
 ///
@@ -310,44 +453,18 @@ pub const NODE_VIEW_FORMAT: u32 = 1;
 pub fn node_fingerprints(
     rs: &RafsSuper,
     bootstrap: &Path,
-) -> RafsResult<(usize, HashMap<PathBuf, [u8; 32]>)> {
-    let report = check_kernel_layout(rs, bootstrap)?;
-    if !report.image_errors.is_empty() {
-        return Err(RafsError::InvalidMetadata(format!(
-            "the image fails the kernel layout check: {}",
-            report.image_errors.join("; ")
-        )));
-    }
+) -> RafsResult<(usize, HashMap<u64, [u8; 32]>)> {
+    let check = LayoutCheck::for_fingerprints(rs, bootstrap)?;
+    let mut files = 0;
     let mut fingerprints = HashMap::new();
-    let digester = rs.meta.get_digester();
-    if let Some(blob) = rs
-        .superblock
-        .get_blob_infos()
-        .iter()
-        .find(|b| b.digester() != digester)
-    {
-        warn!(
-            "blob {} uses digest {}, the image {}; not fingerprinting any file",
-            blob.blob_id(),
-            blob.digester(),
-            digester
-        );
-        return Ok((report.files.len(), fingerprints));
-    }
-    for file in fit_files(&report) {
-        let inode = inode_at(rs, &file.path)?;
-        let chunks = (0..inode.get_chunk_count())
-            .map(|i| {
-                inode
-                    .get_chunk_info(i)
-                    .map(|c| (c.uncompressed_size(), c.chunk_id().data))
-            })
-            .collect::<RafsResult<Vec<_>>>()?;
-        if let Some(fingerprint) = ishare_fingerprint(digester, inode.size(), chunks) {
-            fingerprints.insert(file.path.clone(), fingerprint);
+    walk_paths(rs, &mut |_, inode| {
+        files += inode.is_reg() as usize;
+        if let Some(fingerprint) = check.as_ref().and_then(|c| c.fingerprint(inode)) {
+            fingerprints.insert(inode.ino(), fingerprint);
         }
-    }
-    Ok((report.files.len(), fingerprints))
+        Ok(())
+    })?;
+    Ok((files, fingerprints))
 }
 
 /// Check that the fingerprints the kernel finds in the RAFS v6 image `rs` loaded from
@@ -362,7 +479,7 @@ pub fn node_fingerprints(
 /// [`NODE_VIEW_FORMAT`] bump.
 pub fn check_node_view(rs: &RafsSuper, bootstrap: &Path) -> RafsResult<usize> {
     let mismatch = |what: String| Err(RafsError::InvalidMetadata(what));
-    let (_, want) = node_fingerprints(rs, bootstrap)?;
+    let check = LayoutCheck::for_fingerprints(rs, bootstrap)?;
     let file = File::open(bootstrap)?;
     let mut sb = RafsV6SuperBlock::new();
     file.read_exact_at(sb.as_mut(), EROFS_SUPER_OFFSET as u64)?;
@@ -388,108 +505,25 @@ pub fn check_node_view(rs: &RafsSuper, bootstrap: &Path) -> RafsResult<usize> {
         {
             return mismatch("the fingerprint prefix is not the RAFS one".to_string());
         }
-    } else if !want.is_empty() {
-        return mismatch("the image declares no fingerprints".to_string());
     }
 
-    let root = rs.get_extended_inode(rs.superblock.root_ino(), false)?;
-    let mut pending = vec![(PathBuf::from("/"), root)];
-    while let Some((path, inode)) = pending.pop() {
-        if inode.is_dir() {
-            for idx in 0..inode.get_child_count() {
-                let child = inode.get_child_by_index(idx)?;
-                pending.push((path.join(child.name()), child));
-            }
-        }
-        let ondisk = inode
-            .as_any()
-            .downcast_ref::<OndiskInodeWrapper>()
-            .ok_or(RafsError::Unsupported)?;
-        let stored = ondisk.ishare_fingerprint()?;
-        let expected = want.get(&path).map(|f| f.to_vec());
-        if stored != expected {
-            return mismatch(format!(
+    let mut fingerprinted = 0;
+    walk_paths(rs, &mut |path, inode| {
+        let stored = inode.ishare_fingerprint()?;
+        let expected = check.as_ref().and_then(|c| c.fingerprint(inode));
+        if stored.as_deref() != expected.as_ref().map(|f| f.as_slice()) {
+            return Err(RafsError::InvalidMetadata(format!(
                 "{}: stored fingerprint {stored:02x?}, computed {expected:02x?}",
                 path.display()
-            ));
+            )));
         }
+        fingerprinted += expected.is_some() as usize;
+        Ok(())
+    })?;
+    if fingerprinted > 0 && !prefixes {
+        return mismatch("the image declares no fingerprints".to_string());
     }
-    Ok(want.len())
-}
-
-/// Check that the kernel reads RAFS chunk `idx` of `inode` exactly where the fill path writes it.
-fn check_chunk(
-    rs: &RafsSuper,
-    inode: &OndiskInodeWrapper,
-    idx: u32,
-    kernel_bits: u32,
-    devslots: &[RafsV6Device],
-    device_id_mask: u16,
-    overlapping: &HashSet<(u32, u32)>,
-) -> Result<(), LayoutViolation> {
-    let block_size = 1u64 << rs.meta.blkszbits;
-    let chunk_size = rs.meta.chunk_size as u64;
-    let unknown = LayoutViolation::UnknownChunk { chunk: idx };
-    let chunk = inode.get_chunk_info(idx).map_err(|_| unknown.clone())?;
-    let blob = chunk.blob_index();
-    if rs
-        .superblock
-        .get_blob_infos()
-        .get(blob as usize)
-        .is_some_and(|b| b.has_feature(BlobFeatures::EXTERNAL))
-    {
-        return Err(LayoutViolation::ExternalBlob { chunk: idx, blob });
-    }
-    let file_offset = idx as u64 * chunk_size;
-    let expected = chunk_size.min(inode.size() - file_offset);
-    if chunk.uncompressed_size() as u64 != expected {
-        return Err(LayoutViolation::ChunkSize {
-            chunk: idx,
-            size: chunk.uncompressed_size(),
-            expected,
-        });
-    }
-    // The kernel chunk covering this RAFS chunk; the same one unless the builder merged a
-    // contiguous file into one kernel chunk.
-    let kernel_idx = (file_offset >> kernel_bits) as u32;
-    let addr = inode
-        .get_chunk_addr(kernel_idx)
-        .map_err(|_| unknown.clone())?;
-    let device = addr.device_id() & device_id_mask;
-    if device as u32 != blob + 1 {
-        return Err(LayoutViolation::DeviceId {
-            chunk: idx,
-            device,
-            blob,
-        });
-    }
-    if addr.block_addr() == EROFS_NULL_ADDR {
-        return Err(LayoutViolation::Hole { chunk: idx });
-    }
-    let kernel = addr.block_addr() as u64 * block_size
-        + (file_offset - ((kernel_idx as u64) << kernel_bits));
-    if kernel != chunk.uncompressed_offset() {
-        return Err(LayoutViolation::BlockAddr {
-            chunk: idx,
-            kernel,
-            uncompressed: chunk.uncompressed_offset(),
-        });
-    }
-    let slot = devslots
-        .get(blob as usize)
-        .ok_or(LayoutViolation::MissingDevice { chunk: idx, blob })?;
-    let end = (kernel + expected).div_ceil(block_size);
-    if end > slot.blocks() as u64 {
-        return Err(LayoutViolation::PastDevice {
-            chunk: idx,
-            end,
-            blocks: slot.blocks() as u64,
-        });
-    }
-    if overlapping.contains(&(blob, chunk.id())) {
-        return Err(LayoutViolation::Overlap { chunk: idx, blob });
-    }
-    Ok(())
+    Ok(fingerprinted)
 }
 
 #[cfg(test)]
@@ -539,27 +573,6 @@ mod tests {
         let path = dir.join("patched.boot");
         std::fs::write(&path, data).unwrap();
         path
-    }
-
-    /// One violating path of a hardlink group takes the fingerprint from every path of it.
-    #[test]
-    fn a_hardlink_group_with_one_unfit_path_is_unfit() {
-        let file = |ino, path: &str, violations| FileLayout {
-            ino,
-            path: PathBuf::from(path),
-            violations,
-        };
-        let report = KernelLayoutReport {
-            image_errors: Vec::new(),
-            files: vec![
-                file(1, "/a", Vec::new()),
-                file(2, "/b", Vec::new()),
-                file(2, "/b-link", vec![LayoutViolation::Hole { chunk: 0 }]),
-                file(3, "/c", Vec::new()),
-            ],
-        };
-        let fit: Vec<_> = fit_files(&report).map(|f| f.path.clone()).collect();
-        assert_eq!(fit, vec![PathBuf::from("/a"), PathBuf::from("/c")]);
     }
 
     /// A builder image without fingerprints is a consistent view; one whose superblock declares

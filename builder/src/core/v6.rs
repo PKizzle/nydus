@@ -665,6 +665,8 @@ impl Bootstrap {
             return;
         }
 
+        // A tree laid out before still holds the entries of that layout.
+        node.v6_dirents.clear();
         // dot & dotdot
         // Type of libc::S_IFDIR is u16 on macos, so it need a conversion
         // but compiler will report useless conversion on linux platform,
