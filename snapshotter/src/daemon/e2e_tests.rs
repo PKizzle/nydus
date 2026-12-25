@@ -435,6 +435,66 @@ fn released_stage_starts_warm() {
     );
 }
 
+/// An image whose bootstrap was rebuilt with another chunk digest algorithm over the same blob
+/// starts although the released stage caches the blob under the old one: the stage is emptied and
+/// every file is fetched again. While the image is served, the rebuilt bootstrap does not replace
+/// its mount, and another image serves the rebuilt one beside it, from caches of its own.
+/// `NYDUS_E2E_ROOT` also holds `rehashed`, the bootstrap of the same `src/` and blob built with
+/// another `--digester`; otherwise as for [`referrer_daemon_serves_every_file`].
+#[test]
+#[ignore = "needs root, Linux >= 6.14 and an ext4 work dir; run misc/fanotify/b4b-referrer-serving-test.sh"]
+fn a_bootstrap_with_another_chunk_digest_starts_over_a_released_stage() {
+    let root = e2e_root();
+    let (old, new) = (root.join("bootstrap"), root.join("rehashed"));
+    let digester = |bootstrap: &Path| {
+        let (rs, _) =
+            nydus_rafs::metadata::RafsSuper::load_from_file(bootstrap, Default::default(), false)
+                .unwrap();
+        let blob = rs.superblock.get_blob_infos().remove(0);
+        (blob.blob_id(), blob.digester())
+    };
+    assert_eq!(digester(&old).0, digester(&new).0, "not the same blob");
+    assert_ne!(digester(&old).1, digester(&new).1, "not another algorithm");
+
+    let registry = serve_registry(root.join("blobs"), RegistryAuth::None);
+    let mut config = registry_config(&root.join("rehash"));
+    config.snapshotter.auto_zran.nydus_image = nydus_image();
+    let supervisor = DaemonSupervisor::new(config);
+    let runtime = compio::runtime::Runtime::new().unwrap();
+    let image = format!("{}/rehash/app:1", registry.addr);
+    let other = format!("{}/rehash/other:1", registry.addr);
+    let start = |image: &str, bootstrap: &Path| {
+        runtime
+            .block_on(supervisor.ensure_instance(
+                image,
+                bootstrap,
+                "k1",
+                Some(FsDriverType::Fanotify),
+            ))
+            .map(|handle| handle.mountpoint().to_path_buf())
+    };
+    let release = |image: &str| runtime.block_on(supervisor.release(image, "k1")).unwrap();
+
+    let mountpoint = start(&image, &old).unwrap();
+    assert_eq!(mount_fstype_at(&mountpoint).as_deref(), Some("erofs"));
+    assert_same_files(&root.join("src"), &mountpoint);
+    assert!(start(&image, &new).is_err(), "a healthy mount was replaced");
+    let beside = start(&other, &new).unwrap();
+    assert_same_files(&root.join("src"), &beside);
+    assert_same_files(&root.join("src"), &mountpoint);
+    release(&other);
+    release(&image);
+
+    // To the other algorithm and back, as an upgrade and a rollback do.
+    for bootstrap in [&new, &old] {
+        let fetched = registry.served();
+        let mountpoint = start(&image, bootstrap).unwrap_or_else(|e| panic!("{e:#}"));
+        assert_same_files(&root.join("src"), &mountpoint);
+        assert!(registry.served() > fetched, "served from the old caches");
+        release(&image);
+    }
+}
+
 /// Three images sharing a blob, with borrowing on: once the first has read every file, the
 /// second, another tag of the same repository, reads them all with at most one registry request
 /// of its own per blob, the one that lets it borrow, and fills everything else from the first
