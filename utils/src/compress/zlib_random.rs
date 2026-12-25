@@ -1009,8 +1009,21 @@ mod tests {
             }
         }
 
+        let mut plain = Vec::new();
+        flate2::read::MultiGzDecoder::new(std::fs::File::open(&path).unwrap())
+            .read_to_end(&mut plain)
+            .unwrap();
+
         let ctx_array = generator.get_compression_ctx_array();
+        let mut hasher = Sha256::new();
         for ctx in ctx_array.iter() {
+            hasher.update(ctx.in_offset.to_le_bytes());
+            hasher.update(ctx.out_offset.to_le_bytes());
+            hasher.update(ctx.in_len.to_le_bytes());
+            hasher.update(ctx.out_len.to_le_bytes());
+            hasher.update([ctx.ctx_byte, ctx.ctx_bits]);
+            hasher.update(&ctx.dict);
+
             let mut c_buf = vec![0u8; ctx.in_len as usize];
             let mut file = OpenOptions::new().read(true).open(&path).unwrap();
             file.seek(SeekFrom::Start(ctx.in_offset)).unwrap();
@@ -1019,7 +1032,24 @@ mod tests {
             let mut d_buf = vec![0u8; ctx.out_len as usize];
             let mut decoder = ZranDecoder::new().unwrap();
             decoder.uncompress(ctx, None, &c_buf, &mut d_buf).unwrap();
+            let start = ctx.out_offset as usize;
+            assert!(d_buf == plain[start..start + d_buf.len()]);
         }
+
+        // Existing caches, sidecars and pushed images hold contexts written with stock zlib or
+        // zlib-ng. The digest is the one stock zlib gives, so with either library this test writes
+        // and decodes the contexts of the other.
+        assert!(ctx_array.iter().any(|c| c.ctx_bits != 0));
+        assert!(ctx_array.iter().any(|c| !c.dict.is_empty()));
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            digest,
+            "deebec1a242951999a934bdc756e49dbaf954eea359d7a4547388307ef4ca9f2"
+        );
     }
 
     #[test]
