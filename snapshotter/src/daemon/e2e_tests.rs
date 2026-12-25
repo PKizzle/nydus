@@ -8,6 +8,7 @@
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd};
 
 use sha2::{Digest, Sha256};
 
@@ -1351,4 +1352,80 @@ fn fusedev_release_stops_prefetch() {
     drop(handle);
     release();
     eventually("cache files left open", &|| cache_files_open() == 0);
+}
+
+/// A file read the predecessor took from the FUSE device and never answered, as a snapshotter
+/// killed mid-read leaves it, is answered after the takeover. This test stands in for systemd's
+/// fd store, and for the dying predecessor once its workers are stopped. `NYDUS_E2E_ROOT` holds
+/// `src/data/f1`, `bootstrap` and `blobs/<blob id>`.
+#[test]
+#[ignore = "needs root, FUSE and Linux >= 6.9; run misc/fanotify/fuse-takeover-test.sh"]
+fn fusedev_takeover_answers_a_read_in_flight() {
+    const FUSE_READ: u32 = 15;
+    let root = e2e_root();
+    let notify_path = root.join("notify.sock");
+    let notify = std::os::unix::net::UnixDatagram::bind(&notify_path).unwrap();
+    // SAFETY: the script runs this test alone, and nothing else reads the environment yet.
+    unsafe { std::env::set_var("NOTIFY_SOCKET", &notify_path) };
+    let image_ref = format!("{}/e2e/takeover:1", serve_blobs(root.join("blobs")));
+    let runtime = compio::runtime::Runtime::new().unwrap();
+
+    let old = DaemonSupervisor::new(registry_config(&root));
+    let handle = runtime
+        .block_on(old.ensure_instance(
+            &image_ref,
+            &root.join("bootstrap"),
+            "k1",
+            Some(FsDriverType::Fusedev),
+        ))
+        .unwrap();
+    let fuse = loop {
+        let (mut buf, mut fds) = ([0u8; 256], [-1; 1]);
+        if sendfd::RecvWithFd::recv_with_fd(&notify, &mut buf, &mut fds)
+            .unwrap()
+            .1
+            == 1
+        {
+            // SAFETY: the descriptor was just received and is owned only by this test.
+            break unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+        }
+    };
+    let mut file = fs::File::open(handle.mountpoint().join("data/f1")).unwrap();
+    let daemon = runtime.block_on(old.instances.read())[&image_ref]
+        .daemon
+        .clone();
+    daemon.stop();
+    daemon.wait_service().unwrap();
+
+    let (answered_tx, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut data = Vec::new();
+        answered_tx.send(file.read_to_end(&mut data).map(|_| data))
+    });
+    let mut queued = libc::pollfd {
+        fd: fuse.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `queued` is one valid `pollfd`.
+    assert_eq!(unsafe { libc::poll(&mut queued, 1, 10_000) }, 1);
+    let mut request = vec![0u8; 2 << 20];
+    // SAFETY: `request` is writable for its length.
+    let len = unsafe { libc::read(queued.fd, request.as_mut_ptr().cast(), request.len()) };
+    assert!(len > 8, "{}", io::Error::last_os_error());
+    assert_eq!(request[4..8], FUSE_READ.to_ne_bytes());
+
+    let new = DaemonSupervisor::new(registry_config(&root));
+    let records = new.read_persisted_records();
+    runtime
+        .block_on(new.restore_instance(&records[0], fuse.as_raw_fd()))
+        .unwrap();
+    let data = answered
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the read in flight was never answered")
+        .unwrap();
+    assert!(data == fs::read(root.join("src/data/f1")).unwrap());
+    // Dropping the predecessor would unmount what the successor serves.
+    std::mem::forget((old, handle, daemon));
+    runtime.block_on(new.release(&image_ref, "k1")).unwrap();
 }
