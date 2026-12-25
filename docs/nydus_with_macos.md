@@ -1,6 +1,6 @@
-# Nydus on macOS
+# Eutykos on macOS
 
-Nydus supports macOS as a **build host** (producing RAFS images) and as a **runtime host**
+Eutykos supports macOS as a **build host** (producing RAFS images) and as a **runtime host**
 (mounting RAFS images via FUSE). The fanotify/EROFS direct-mount path is Linux-only.
 
 ## Prerequisites
@@ -22,7 +22,7 @@ Nydus supports macOS as a **build host** (producing RAFS images) and as a **runt
 | `nydusctl` | ✅ | Queries and configures `nydusd` over its API socket. |
 | `nydusify` | ✅ | Converts and copies images between registries and OCI-layout archives. `mount` and `commit` need a Linux host. |
 
-The macOS `.tgz` on the [release](https://github.com/PKizzle/nydus/releases/latest) page contains these four binaries.
+The macOS `.tgz` on the [release](https://github.com/PKizzle/eutykos/releases/latest) page contains these four binaries.
 
 ## Quick start
 

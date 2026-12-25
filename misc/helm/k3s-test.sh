@@ -93,7 +93,7 @@ docker run -d --name "$NAME-registry" --network "container:$NAME" registry:2 > /
 ready
 node containerd --version
 if [ -z "${NYDUS_BIN:-}" ]; then
-  curl -fsSL --retry 5 "https://github.com/PKizzle/nydus/releases/download/$RELEASE/nydus-static-$RELEASE-linux-$ARCH.tgz" | tar xz -C "$WORK"
+  curl -fsSL --retry 5 "https://github.com/${GITHUB_REPOSITORY:-PKizzle/eutykos}/releases/download/$RELEASE/nydus-static-$RELEASE-linux-$ARCH.tgz" | tar xz -C "$WORK"
   NYDUS_BIN=$WORK/nydus-static
 fi
 for b in nydus-image nydusify; do docker cp -q "$NYDUS_BIN/$b" "$NAME:/bin/$b"; done

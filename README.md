@@ -1,31 +1,39 @@
-[**[⬇️ Download]**](https://github.com/PKizzle/nydus/releases/latest)
-[**[📖 Website]**](https://nydus.dev/)
+[**[⬇️ Download]**](https://github.com/PKizzle/eutykos/releases/latest)
 [**[🚀 Quick Start (containerd)**]](./docs/quickstart-containerd.md)
 [**[☸ Quick Start (Kubernetes)**]](./deploy/helm/nydus-snapshotter/README.md)
 [**[🤓 Quick Start (nerdctl)**]](https://github.com/containerd/nerdctl/blob/master/docs/nydus.md)
-[**[❓ FAQs & Troubleshooting]**](https://github.com/dragonflyoss/nydus/wiki/FAQ)
+[**[❓ Nydus FAQ (upstream)]**](https://github.com/dragonflyoss/nydus/wiki/FAQ)
 
-# Nydus: Container Image Acceleration Service
+# Eutykos: Container Image Acceleration Service
 
-<p><img src="misc/logo.svg" width="170"></p>
+Eutykos is a fork of [Nydus](https://github.com/dragonflyoss/nydus). It keeps the Nydus image format and the names of the Nydus programs, paths and settings, so existing images and configurations work with it.
 
-[![Release Version](https://img.shields.io/github/v/release/PKizzle/nydus?style=flat)](https://github.com/PKizzle/nydus/releases/latest)
+[![Release Version](https://img.shields.io/github/v/release/PKizzle/eutykos?style=flat)](https://github.com/PKizzle/eutykos/releases/latest)
 [![License](https://img.shields.io/crates/l/nydus-rs)](https://crates.io/crates/nydus-rs)
-[![Twitter](https://img.shields.io/twitter/url?style=social&url=https%3A%2F%2Ftwitter.com%2Fdragonfly_oss)](https://twitter.com/dragonfly_oss)
-[![Nydus Stars](https://img.shields.io/github/stars/PKizzle/nydus?label=Nydus%20Stars&style=social)](https://github.com/PKizzle/nydus)
+[![Eutykos Stars](https://img.shields.io/github/stars/PKizzle/eutykos?label=Eutykos%20Stars&style=social)](https://github.com/PKizzle/eutykos)
 
-[![Smoke Test](https://github.com/PKizzle/nydus/actions/workflows/smoke.yml/badge.svg?event=schedule)](https://github.com/PKizzle/nydus/actions/workflows/smoke.yml?query=event%3Aschedule)
-[![Image Conversion](https://github.com/PKizzle/nydus/actions/workflows/convert.yml/badge.svg?event=schedule)](https://github.com/PKizzle/nydus/actions/workflows/convert.yml?query=event%3Aschedule)
-[![Release Test Daily](https://github.com/PKizzle/nydus/actions/workflows/release.yml/badge.svg?event=schedule)](https://github.com/PKizzle/nydus/actions/workflows/release.yml?query=event%3Aschedule)
-[![Benchmark](https://github.com/PKizzle/nydus/actions/workflows/benchmark.yml/badge.svg?event=schedule)](https://github.com/PKizzle/nydus/actions/workflows/benchmark.yml?query=event%3Aschedule)
-[![Coverage](https://codecov.io/gh/PKizzle/nydus/branch/production/graph/badge.svg)](https://codecov.io/gh/PKizzle/nydus)
+[![Smoke Test](https://github.com/PKizzle/eutykos/actions/workflows/smoke.yml/badge.svg?event=schedule)](https://github.com/PKizzle/eutykos/actions/workflows/smoke.yml?query=event%3Aschedule)
+[![Image Conversion](https://github.com/PKizzle/eutykos/actions/workflows/convert.yml/badge.svg?event=schedule)](https://github.com/PKizzle/eutykos/actions/workflows/convert.yml?query=event%3Aschedule)
+[![Release Test Daily](https://github.com/PKizzle/eutykos/actions/workflows/release.yml/badge.svg?event=schedule)](https://github.com/PKizzle/eutykos/actions/workflows/release.yml?query=event%3Aschedule)
+[![Benchmark](https://github.com/PKizzle/eutykos/actions/workflows/benchmark.yml/badge.svg?event=schedule)](https://github.com/PKizzle/eutykos/actions/workflows/benchmark.yml?query=event%3Aschedule)
+[![Coverage](https://codecov.io/gh/PKizzle/eutykos/branch/production/graph/badge.svg)](https://codecov.io/gh/PKizzle/eutykos)
 
 ## Introduction
-Nydus implements a content-addressable file system on the RAFS format, which enhances the current OCI image specification by improving container launch speed, image space and network bandwidth efficiency, and data integrity.
+Eutykos implements a content-addressable file system on the RAFS format, which enhances the current OCI image specification by improving container launch speed, image space and network bandwidth efficiency, and data integrity.
 
-The following Benchmarking results demonstrate that Nydus images significantly outperform OCI images in terms of container cold startup elapsed time on Containerd, particularly as the OCI image size increases.
+The following benchmarking results of the Nydus project demonstrate that Nydus images significantly outperform OCI images in terms of container cold startup elapsed time on Containerd, particularly as the OCI image size increases.
 
 ![Container Cold Startup](./misc/perf.jpg)
+
+## About the name
+
+Eutykos is Greek: εὔτυκος, "ready". Containers are ready to run before their image has fully arrived.
+
+Say **EH-oo-tee-koss**, with "EH-oo" run together quickly (Classical Greek /ěu̯.ty.kos/).
+
+In Greek, one letter separates it from Εὔτυχος, Eutychus, "fortunate". The Bible tells his story in the New Testament, in the Acts of the Apostles (20:7–12). Paul, an apostle who travelled the ancient world to spread Christianity, was speaking to a gathering late into the night. Young Eutychus, sitting in a window, dozed off, fell from the third storey and was taken up dead. Paul embraced him, and he was led away alive. Eutykos would rather not wait for the end of a long delivery either.
+
+Eutykos is a fork of [Nydus](https://github.com/dragonflyoss/nydus). It is not affiliated with or endorsed by the Nydus project.
 
 ## Principles
 
@@ -46,7 +54,7 @@ The following Benchmarking results demonstrate that Nydus images significantly o
 - **I/O optimization**: Use merged filesystem tree, data prefetching and User I/O amplification to reduce read latency and improve user I/O performance.
 
 ## Ecosystem
-### Nydus tools
+### Tools
 
 | Tool                                                           | Description                                                                                                                                                                     |
 | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -59,7 +67,7 @@ The following Benchmarking results demonstrate that Nydus images significantly o
 | [nydus-migrate](./snapshotter/src/bin/nydus-migrate.rs)        | Migrate and repair the snapshot metadata of a legacy Go snapshotter                                                                                                             |
 | [nydus-backend-proxy](./contrib/nydus-backend-proxy/README.md) | A simple HTTP server to serve local directory as a blob backend for nydusd (source only)                                                                                        |
 
-The [releases](https://github.com/PKizzle/nydus/releases/latest) ship these binaries for Linux as `.tgz` (amd64, arm64, ppc64le, riscv64), `.deb`, `.rpm` and `.zip` (amd64, arm64). The macOS `.tgz` (amd64, arm64) contains `nydusd`, `nydusctl`, `nydus-image` and `nydusify`.
+The [releases](https://github.com/PKizzle/eutykos/releases/latest) ship these binaries for Linux as `.tgz` (amd64, arm64, ppc64le, riscv64), `.deb`, `.rpm` and `.zip` (amd64, arm64). The macOS `.tgz` (amd64, arm64) contains `nydusd`, `nydusctl`, `nydus-image` and `nydusify`.
 
 ### Supported platforms
 
@@ -116,31 +124,31 @@ Normally, users do not need to start `nydusd` by hand. `containerd-nydus` runs t
 
 Run Nydusd Daemon to serve Nydus image: [Nydusd](./docs/nydusd.md).
 
-### Run Nydus with in-kernel EROFS filesystem
+### Run with in-kernel EROFS filesystem
 
 In-kernel EROFS has been fully compatible with RAFS v6 image format since Linux 5.16. In other words, uncompressed RAFS v6 images can be mounted over block devices since then.
 
-Since Linux 6.14, Nydus serves compressed RAFS v6 images on demand by mounting them as in-kernel EROFS filesystems and filling blob data lazily through `fanotify` pre-content hooks, even when such images are only partially available. This replaces the deprecated EROFS + `fscache` (`cachefiles`) on-demand path, which has been removed.
+Since Linux 6.14, Eutykos serves compressed RAFS v6 images on demand by mounting them as in-kernel EROFS filesystems and filling blob data lazily through `fanotify` pre-content hooks, even when such images are only partially available. This replaces the deprecated EROFS + `fscache` (`cachefiles`) on-demand path, which has been removed.
 
-Guide to running Nydus with fanotify: [Nydus-fanotify](./docs/nydus-fanotify.md)
+Guide to running Eutykos with fanotify: [Nydus-fanotify](./docs/nydus-fanotify.md)
 
-### Run Nydus with Dragonfly P2P system
+### Run with Dragonfly P2P system
 
-Nydus is deeply integrated with [Dragonfly](https://d7y.io/) P2P system, which can greatly reduce the network latency and the single point pressure of the registry server. Benchmarking results in the production environment demonstrate that using Dragonfly can reduce network latency by more than 80%, to understand the performance results and integration steps, please refer to the [nydus integration](https://d7y.io/docs/operations/integrations/container-runtime/nydus/).
+Eutykos inherits the integration of Nydus with the [Dragonfly](https://d7y.io/) P2P system, which can greatly reduce the network latency and the single point pressure of the registry server. Benchmarking results of the Nydus project in the production environment demonstrate that using Dragonfly can reduce network latency by more than 80%, to understand the performance results and integration steps, please refer to the [nydus integration](https://d7y.io/docs/operations/integrations/container-runtime/nydus/).
 
-If you want to deploy Dragonfly and Nydus at the same time through Helm, please refer to the **[Quick Start](https://github.com/dragonflyoss/helm-charts/blob/main/INSTALL.md)**.
+If you want to deploy Dragonfly and upstream Nydus at the same time through Helm, please refer to the **[Quick Start](https://github.com/dragonflyoss/helm-charts/blob/main/INSTALL.md)**.
 
-### Run OCI image directly with Nydus
+### Run OCI image directly
 
-Nydus is able to generate a tiny artifact called a `nydus zran` from an existing OCI image in the short time. This artifact can be used to accelerate the container boot time without the need for a full image conversion. For more information, please see the [documentation](./docs/nydus-zran.md).
+Eutykos is able to generate a tiny artifact called a `nydus zran` from an existing OCI image in the short time. This artifact can be used to accelerate the container boot time without the need for a full image conversion. For more information, please see the [documentation](./docs/nydus-zran.md).
 
 ### Run with Docker(Moby)
 
-Nydus provides a variety of methods to support running on docker(Moby), please refer to [Nydus Setup for Docker(Moby) Environment](./docs/docker-env-setup.md)
+Eutykos provides a variety of methods to support running on docker(Moby), please refer to [Nydus Setup for Docker(Moby) Environment](./docs/docker-env-setup.md)
 
 ### Run with macOS
 
-Nydus can also run with macfuse(a.k.a osxfuse). For more details please read [nydus with macOS](./docs/nydus_with_macos.md).
+Eutykos can also run with macfuse(a.k.a osxfuse). For more details please read [Eutykos on macOS](./docs/nydus_with_macos.md).
 
 ### Run eStargz image (with lazy pulling)
 
@@ -150,21 +158,19 @@ In the future, `zstd::chunked` can work in this way as well.
 
 ### Run Nydus Service
 
-Using the key features of nydus as native in your project without preparing and invoking `nydusd` deliberately, [nydus-service](./service/README.md) helps to reuse the core services of nydus.
+Using the key features of Eutykos as native in your project without preparing and invoking `nydusd` deliberately, [nydus-service](./service/README.md) helps to reuse its core services.
 
 ## Documentation
 
-Please visit [**docs**](./docs), or the upstream [**Wiki**](https://github.com/dragonflyoss/nydus/wiki).
+Please visit [**docs**](./docs), or the upstream Nydus [**Wiki**](https://github.com/dragonflyoss/nydus/wiki).
 
 There is also a very nice [Devin](https://devin.ai/) generated document of the upstream project available at [**deepwiki**](https://deepwiki.com/dragonflyoss/nydus).
 
 ## Community
 
-Nydus aims to form a **vendor-neutral opensource** image distribution solution to all communities.
-Questions, bug reports, technical discussion, feature requests and contribution are always welcomed!
+Contributions are welcome as [pull requests](https://github.com/PKizzle/eutykos/pulls).
 
-We're very pleased to hear your use cases any time.
-Feel free to reach us via Slack or Dingtalk.
+The upstream Nydus project has its own community channels. Please do not report problems with Eutykos there:
 
 - **Slack:** [Nydus Workspace](https://join.slack.com/t/nydusimageservice/shared_invite/zt-pz4qvl4y-WIh4itPNILGhPS8JqdFm_w)
 

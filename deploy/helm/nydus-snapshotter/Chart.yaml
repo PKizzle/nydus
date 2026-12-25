@@ -1,7 +1,7 @@
 apiVersion: v2
 name: nydus-snapshotter
 description: >-
-  Rust nydus v3 containerd remote snapshotter (single binary containerd-nydus) with
+  Containerd remote snapshotter of Eutykos, a fork of Nydus (single binary containerd-nydus), with
   fanotify/EROFS on-demand mounting, FUSE fallback, and node-local zran acceleration.
   Deploys a privileged DaemonSet that runs the snapshotter or installs it as a host systemd
   service; does NOT edit host containerd config by default.
@@ -11,13 +11,14 @@ appVersion: "3.6.6"
 keywords:
   - containerd
   - snapshotter
+  - eutykos
   - nydus
   - erofs
   - fanotify
   - lazy-pulling
-home: https://github.com/PKizzle/nydus
+home: https://github.com/PKizzle/eutykos
 sources:
-  - https://github.com/PKizzle/nydus
+  - https://github.com/PKizzle/eutykos
 maintainers:
   - name: pkizzle
     url: https://github.com/PKizzle

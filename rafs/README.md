@@ -1,6 +1,6 @@
 # nydus-rafs
 
-The RAFS Fuse filesystem for [Nydus Image Service](https://nydus.dev/).
+The RAFS Fuse filesystem for Eutykos, a fork of [Nydus Image Service](https://github.com/dragonflyoss/nydus).
 
 ## Support
 

@@ -118,7 +118,7 @@ node sh -c 'truncate -s 3G /var/tmp/state.img && mkfs.ext4 -q /var/tmp/state.img
 
 step "nydus binaries and images"
 if [ -z "${NYDUS_BIN:-}" ]; then
-  curl -fsSL --retry 5 "https://github.com/PKizzle/nydus/releases/download/$RELEASE/nydus-static-$RELEASE-linux-$ARCH.tgz" | tar xz -C "$WORK"
+  curl -fsSL --retry 5 "https://github.com/${GITHUB_REPOSITORY:-PKizzle/eutykos}/releases/download/$RELEASE/nydus-static-$RELEASE-linux-$ARCH.tgz" | tar xz -C "$WORK"
   NYDUS_BIN=$WORK/nydus-static
 fi
 for b in containerd-nydus nydus-image nydusify; do docker cp "$NYDUS_BIN/$b" "$NAME:/usr/local/bin/$b"; done

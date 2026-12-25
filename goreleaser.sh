@@ -42,7 +42,7 @@ release:
   mode: keep-existing
   prerelease: auto
   make_latest: "{{ .Env.MAKE_LATEST }}"
-  name_template: "Nydus Image Service {{ .Tag }}"
+  name_template: "Eutykos {{ .Tag }}"
 
 before:
   hooks:
@@ -70,11 +70,11 @@ changelog:
 
 nfpms:
   - id: nydus-static
-    maintainer: PKizzle/nydus <https://github.com/PKizzle/nydus>
-    homepage: https://github.com/PKizzle/nydus
+    maintainer: PKizzle/eutykos <https://github.com/PKizzle/eutykos>
+    homepage: https://github.com/PKizzle/eutykos
     file_name_template: "nydus-static-{{ .Version }}-{{ .Os }}-{{ .Arch }}"
     package_name: nydus-static
-    description: Static Nydus binaries to build, convert, mount and serve Nydus images, including the containerd snapshotter containerd-nydus.
+    description: Static binaries of Eutykos, a fork of Nydus, to build, convert, mount and serve Nydus images, including the containerd snapshotter containerd-nydus.
     license: "Apache 2.0"
     bindir: /usr/bin
 

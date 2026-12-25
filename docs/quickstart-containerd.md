@@ -1,6 +1,6 @@
 # Quickstart: the Rust nydus snapshotter on stock containerd
 
-A from-zero guide to running the Rust snapshotter (`containerd-nydus`) on a **stock containerd**
+A from-zero guide to running the Rust snapshotter of Eutykos (`containerd-nydus`) on a **stock containerd**
 host (not k3s). For the k3s path use `profile = "k3s"` (or let `auto` detect it); everything else
 below is the same.
 
@@ -10,7 +10,7 @@ below is the same.
 
 ## 1. Build / install the binary
 
-Install the `.deb` or `.rpm` from the [release](https://github.com/PKizzle/nydus/releases/latest) page:
+Install the `.deb` or `.rpm` from the [release](https://github.com/PKizzle/eutykos/releases/latest) page:
 
 ```bash
 sudo apt install ./nydus-static-<version>-linux-<arch>.deb   # Debian, Ubuntu

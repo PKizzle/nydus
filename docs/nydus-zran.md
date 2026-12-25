@@ -19,7 +19,7 @@ A simple test result is shown below:
 
 ## Generate nydus zran artifact
 
-1. Get nydus components `nydusd`, `nydus-image`, `nydusify` from [release](https://github.com/PKizzle/nydus/releases/latest) page.
+1. Get nydus components `nydusd`, `nydus-image`, `nydusify` from [release](https://github.com/PKizzle/eutykos/releases/latest) page.
 
 ```
 sudo install -D -m 755 nydusd nydus-image nydusify /usr/bin

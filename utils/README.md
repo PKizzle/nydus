@@ -1,6 +1,6 @@
 # nydus-utils
 
-A collection of utilities to support [Nydus Image Service](https://nydus.dev/).
+A collection of utilities to support Eutykos, a fork of [Nydus Image Service](https://github.com/dragonflyoss/nydus).
 It provides:
 - Asynchronous Multi-Producer Multi-Consumer channel
 - Blake3 and SHA256 message digest algorithms

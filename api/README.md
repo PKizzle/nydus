@@ -1,6 +1,6 @@
 # nydus-api
 
-The `nydus-api` crate defines the Nydus Image Service APIs and related data structures.
+The `nydus-api` crate defines the APIs and related data structures of Eutykos, a fork of [Nydus Image Service](https://github.com/dragonflyoss/nydus).
 
 ## Support
 
