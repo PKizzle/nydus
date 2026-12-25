@@ -9,8 +9,8 @@ are served by nydusd. See test.py for the image and the requirements; this needs
     sudo NYDUS_IMAGE=target/release/nydus-image NYDUSIFY=target/release/nydusify \
         NYDUSD=target/release/nydusd misc/v3-images/convert-matrix.py
 
-RAFS v5 images are built by the `nydus-image` of a Nydus v2 release, which NYDUS_IMAGE_V2 names.
-They are left out without it.
+RAFS v5 images are built by the `nydus-image` of Nydus v2.4.7, which NYDUS_IMAGE_V2 names. They are
+left out without it. v2.4.3 does not take the FIFO of the test image.
 """
 
 import gzip
