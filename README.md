@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/images/eutykos-logo-dark.svg">
+  <img alt="Eutykos logo: a winking smile next to the name" src="./docs/images/eutykos-logo.svg" width="360">
+</picture>
+
 [**[⬇️ Download]**](https://github.com/PKizzle/eutykos/releases/latest)
 [**[🚀 Quick Start (containerd)**]](./docs/quickstart-containerd.md)
 [**[☸ Quick Start (Kubernetes)**]](./deploy/helm/nydus-snapshotter/README.md)
