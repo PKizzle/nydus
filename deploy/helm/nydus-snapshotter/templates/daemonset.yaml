@@ -18,6 +18,9 @@ spec:
       annotations:
         # Roll the pods when the config changes.
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.containerd.install.enable }}
+        checksum/installer: {{ include (print $.Template.BasePath "/installer-configmap.yaml") . | sha256sum }}
+        {{- end }}
         checksum/host-systemd: {{ include (print $.Template.BasePath "/host-systemd-configmap.yaml") . | sha256sum }}
         {{- with .Values.podAnnotations }}{{- toYaml . | nindent 8 }}{{- end }}
     spec:
@@ -64,8 +67,8 @@ spec:
             - { name: host-systemd, mountPath: /host-systemd }
       {{- end }}
       {{- if .Values.containerd.install.enable }}
-        # OPT-IN: additive containerd config (proxy_plugins + nydus runtime handler) + restart.
-        # Disabled by default — see README. Runs once per node, idempotent.
+        # OPT-IN: registers nydus with the host containerd (files/containerd-config.sh) + restart.
+        # Disabled by default — see README. Idempotent.
         - name: containerd-config-installer
           image: {{ include "nydus-snapshotter.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -187,8 +190,11 @@ spec:
               mountPath: {{ .Values.hostPaths.root }}
               mountPropagation: Bidirectional
             # Talk to host containerd's content store (node-local accel reads gzip layers here).
+            # The directory, because containerd replaces the socket file on every start.
+            # HostToContainer: container rootfs mounts in it go away here when the host unmounts them.
             - name: containerd-sock
-              mountPath: {{ .Values.hostPaths.containerdSock }}
+              mountPath: {{ dir .Values.hostPaths.containerdSock }}
+              mountPropagation: HostToContainer
             # fusedev fallback device.
             - name: dev-fuse
               mountPath: {{ .Values.hostPaths.devFuse }}
@@ -218,8 +224,8 @@ spec:
             type: DirectoryOrCreate
         - name: containerd-sock
           hostPath:
-            path: {{ .Values.hostPaths.containerdSock }}
-            type: Socket
+            path: {{ dir .Values.hostPaths.containerdSock }}
+            type: Directory
         - name: dev-fuse
           hostPath:
             path: {{ .Values.hostPaths.devFuse }}
