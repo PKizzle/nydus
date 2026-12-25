@@ -251,6 +251,20 @@ impl BackendError {
         false
     }
 
+    /// Returns true if the server refused access (401 or 403).
+    pub fn is_access_denied(&self) -> bool {
+        #[cfg(any(
+            feature = "backend-oss",
+            feature = "backend-registry",
+            feature = "backend-s3",
+            feature = "backend-http-proxy",
+        ))]
+        if let Some(self::connection::ConnectionError::AccessDenied(_)) = self.connection_error() {
+            return true;
+        }
+        false
+    }
+
     /// The connection error in this error's chain, if any.
     #[cfg(any(
         feature = "backend-oss",
@@ -309,6 +323,7 @@ fn random_duration(min_millis: u64, max_millis: u64) -> Duration {
 /// - Proxy-forbidden (403): return immediately, no retry (no origin fallback)
 /// - Not found (404) when no attempt used a proxy: return immediately, the origin does not have
 ///   the blob
+/// - Access denied (401, 403) when no attempt used a proxy: at most one more retry
 /// - Proxy rate-limited (429) + prefetch: return immediately
 /// - Proxy rate-limited + on-demand: disable proxy, apply QPS limiter, retry via source
 /// - SDK internal error: disable SDK, retry via HTTP proxy
@@ -401,6 +416,13 @@ where
 
                 // `disable_proxy` is set only by an earlier fallback from the proxy.
                 let proxied = context.using_proxy || context.disable_proxy;
+
+                // A registry read already renewed its token and an expired blob link, so a
+                // refusal is almost always permanent. One retry covers a server that refuses a
+                // valid request by mistake.
+                if err.is_access_denied() && !proxied {
+                    retry_count = retry_count.min(1);
+                }
 
                 // Do not retry for:
                 // 1. No remaining retry count
@@ -1104,6 +1126,38 @@ mod tests {
         assert!(result.unwrap_err().is_disconnected());
         assert_eq!(attempt, 1);
         assert!(!BackendError::Unsupported("test".to_string()).is_disconnected());
+    }
+
+    /// A refusal is retried once without a proxy, and through a proxy like any other failure.
+    #[test]
+    #[cfg(feature = "backend-registry")]
+    fn test_retry_op_retries_a_refusal_once() {
+        use self::connection::ConnectionError;
+        use http::StatusCode;
+
+        for (status, using_proxy, attempts) in [
+            (StatusCode::UNAUTHORIZED, false, 2),
+            (StatusCode::FORBIDDEN, false, 2),
+            (StatusCode::FORBIDDEN, true, 4),
+        ] {
+            let metrics = BackendMetrics::new("test-retry-refused", "test");
+            let mut ctx = BackendContext::default();
+
+            let mut attempt = 0;
+            let result: BackendResult<usize> = retry_op(&metrics, &mut ctx, 1024, |ctx| {
+                attempt += 1;
+                ctx.using_proxy = using_proxy && !ctx.disable_proxy;
+                Err(BackendError::Registry(
+                    self::registry::RegistryBackendError::Request(ConnectionError::from_status(
+                        status,
+                        "refused".to_string(),
+                    )),
+                ))
+            });
+
+            assert!(result.unwrap_err().is_access_denied());
+            assert_eq!(attempt, attempts, "{status}, proxy: {using_proxy}");
+        }
     }
 
     #[test]

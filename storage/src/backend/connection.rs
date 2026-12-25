@@ -72,6 +72,9 @@ pub enum ConnectionError {
     /// The server answered 404. A dedicated variant, because `retry_op` does not retry it.
     #[error("network error, {0}")]
     NotFound(String),
+    /// The server answered 401 or 403. A dedicated variant, because `retry_op` retries it once.
+    #[error("network error, {0}")]
+    AccessDenied(String),
     /// A failure reported by the HTTP client.
     #[error("network error, {0}")]
     Common(#[source] cyper::Error),
@@ -92,10 +95,10 @@ pub enum ConnectionError {
 impl ConnectionError {
     /// The error for a response whose status fails the request.
     pub(crate) fn from_status(status: StatusCode, msg: String) -> Self {
-        if status == StatusCode::NOT_FOUND {
-            ConnectionError::NotFound(msg)
-        } else {
-            ConnectionError::ErrorWithMsg(msg)
+        match status {
+            StatusCode::NOT_FOUND => ConnectionError::NotFound(msg),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ConnectionError::AccessDenied(msg),
+            _ => ConnectionError::ErrorWithMsg(msg),
         }
     }
 }
