@@ -39,12 +39,13 @@ use tracing::{info, warn};
 
 use crate::commands::convert::{ConversionMode, SourceSpec};
 use crate::engine::artifact::maybe_push_referrer;
-use crate::engine::bootstrap_layer;
+use crate::engine::bootstrap_layer::{self, BootstrapLayer};
 use crate::engine::containerd_converter::ConvertRequest;
 use crate::engine::manifest::{
-    assemble_index, assemble_manifest, bootstrap_descriptor, config_media_type,
-    data_blob_descriptor, index_media_type, manifest_media_type, rebuild_image_config,
-    synthesize_image_config,
+    BOOTSTRAP_HISTORY_COMMENT, BOOTSTRAP_HISTORY_CREATED_BY, OPTIMIZED_HISTORY, V3_FS_VERSION,
+    assemble_index, assemble_manifest, config_media_type, data_blob_descriptor,
+    find_bootstrap_layer, index_media_type, is_v3, manifest_media_type, optimized_blob_descriptor,
+    rebuild_config_with_history, synthesize_image_config,
 };
 use crate::engine::oci::{
     all_platform_selectors, blob_hex, client_options, is_convertible_entry, is_index,
@@ -130,6 +131,36 @@ struct PulledSource {
     layers: Vec<PulledLayer>,
 }
 
+type Annotations = std::collections::BTreeMap<String, String>;
+
+impl PulledSource {
+    /// Annotations of the source manifest.
+    fn annotations(&self) -> Option<Annotations> {
+        let manifest: Manifest = serde_json::from_slice(&self.manifest_bytes).ok()?;
+        manifest.annotations
+    }
+
+    /// Annotations of the entry of the source manifest in the source index.
+    fn entry_annotations(&self) -> Option<Annotations> {
+        let digest = &self.referrer_subject.as_ref()?.digest;
+        self.source_index_entries
+            .as_ref()?
+            .iter()
+            .find(|entry| &entry.digest == digest)?
+            .annotations
+            .clone()
+    }
+}
+
+/// What a converted image takes over from `annotations` of its source: a v3 image all of them,
+/// as upstream's converter does, unless it is stacked from several sources and so another image.
+fn v3_annotations(
+    request: &ConvertRequest,
+    annotations: Option<Annotations>,
+) -> Option<Annotations> {
+    annotations.filter(|_| request.driver.fs_version == V3_FS_VERSION && request.sources.len() <= 1)
+}
+
 /// Output of the `nydus-image` build stage.
 struct ConversionOutput {
     /// Merged RAFS bootstrap.
@@ -138,6 +169,8 @@ struct ConversionOutput {
     /// `--oci-ref`, full data blobs in standard mode, plus an optional prefetch
     /// blob). Each file name is the blob id.
     new_blobs: Vec<PathBuf>,
+    /// Whether the last of `new_blobs` is the prefetch blob.
+    has_prefetch_blob: bool,
     /// `--oci-ref` only: the original gzip layers reused as data blobs
     /// (cross-repo mounted on a same-registry target, else re-pushed).
     reused_layers: Vec<PulledLayer>,
@@ -203,6 +236,7 @@ pub async fn run_conversion(request: &ConvertRequest, workspace: &Path) -> Resul
         // selection was refused earlier, so `--platform` (or the host default) is the whole answer.
         _ => PlatformPlan {
             selectors: parse_platform_list(&request.platforms)?,
+            index_annotations: None,
         },
     };
 
@@ -304,10 +338,14 @@ pub async fn run_conversion(request: &ConvertRequest, workspace: &Path) -> Resul
         .map(|o| {
             let mut d = o.manifest.clone();
             d.platform = Some(o.platform.clone());
+            d.annotations = o.index_annotations.clone();
             d
         })
         .collect();
-    let index = assemble_index(request.driver.docker2oci, index_manifests);
+    let mut index = assemble_index(request.driver.docker2oci, index_manifests);
+    if request.driver.fs_version == V3_FS_VERSION {
+        index.annotations = plan.index_annotations;
+    }
     let index_bytes = serde_json::to_vec(&index).context("serialize multi-platform index")?;
     let index_media = index_media_type(request.driver.docker2oci);
     let index_digest = retry
@@ -355,6 +393,8 @@ struct PlatformOutcome {
     manifest: Descriptor,
     /// The platform this manifest targets (for index entries + reporting).
     platform: registry_client::types::Platform,
+    /// Annotations for the entry of the manifest in an index.
+    index_annotations: Option<Annotations>,
     /// Sum of source layer (compressed) sizes.
     source_size: u64,
     /// Sum of pushed nydus content (data blobs + bootstrap + config + manifest).
@@ -366,6 +406,8 @@ struct PlatformOutcome {
 /// The set of platform selectors a convert request expands to.
 struct PlatformPlan {
     selectors: Vec<String>,
+    /// Annotations of the source index.
+    index_annotations: Option<Annotations>,
 }
 
 /// Resolve `--platform` / `--all-platforms` against the source's top-level
@@ -398,6 +440,7 @@ async fn resolve_platform_plan(
         }
         return Ok(PlatformPlan {
             selectors: vec![requested.into_iter().next().unwrap()],
+            index_annotations: None,
         });
     }
 
@@ -435,7 +478,10 @@ async fn resolve_platform_plan(
         }
         requested
     };
-    Ok(PlatformPlan { selectors })
+    Ok(PlatformPlan {
+        selectors,
+        index_annotations: index.annotations,
+    })
 }
 
 /// Convert exactly one platform end-to-end (pull → build → push, plus an
@@ -558,6 +604,7 @@ async fn convert_one_platform(
     }
 
     Ok(PlatformOutcome {
+        index_annotations: v3_annotations(request, source.entry_annotations()),
         target_size: pushed.target_size,
         manifest: pushed.manifest,
         platform: source.platform,
@@ -622,7 +669,7 @@ fn reject_unsupported(request: &ConvertRequest) -> Result<()> {
     // invocation yet; only their defaults are safe to accept silently.
     if d.fs_chunk_size != "0x100000" {
         bail!(
-            "--fs-chunk-size {} is not yet supported by nydusify-rs; only the default 0x100000 is used (follow-up)",
+            "--fs-chunk-size {} is not yet supported by nydusify-rs; only the default of the format is used (follow-up)",
             d.fs_chunk_size
         );
     }
@@ -905,6 +952,32 @@ async fn pull_source(
     })
 }
 
+/// Fails if an entry of the index to publish is a v3 image. One tag holds nydus images of one
+/// format, and nothing in the index itself tells a v3 image from an OCI one.
+async fn refuse_v3_entries(
+    client: &RegistryClient,
+    target_ref: &ImageReference,
+    entries: &[Descriptor],
+) -> Result<()> {
+    for entry in real_image_entries(entries) {
+        let fetched = match client.get_manifest(&target_ref.repo, &entry.digest).await {
+            Ok(fetched) => fetched,
+            Err(registry_client::RegistryError::NotFound { .. }) => continue,
+            Err(e) => return Err(e).with_context(|| format!("fetch manifest {}", entry.digest)),
+        };
+        let manifest: Manifest = serde_json::from_slice(&fetched.bytes)
+            .with_context(|| format!("parse manifest {}", entry.digest))?;
+        if find_bootstrap_layer(&manifest).is_some_and(is_v3) {
+            bail!(
+                "{target_ref} holds an image in the v3 format ({}), and a tag cannot mix it with \
+                 RAFS images; choose another --target",
+                entry.digest
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The entries of the index the target tag currently resolves to.
 ///
 /// `Ok(None)` means there is nothing to merge into and the caller should use
@@ -1048,6 +1121,7 @@ fn build_artifact(
 ) -> Result<ConversionOutput> {
     let nydus_image = request.driver.builder.as_path();
     let fs_version = request.driver.fs_version.as_str();
+    let v3 = fs_version == V3_FS_VERSION;
     let convert_root = workspace.join("convert");
     std::fs::create_dir_all(&convert_root)
         .with_context(|| format!("create conversion workspace {}", convert_root.display()))?;
@@ -1064,6 +1138,20 @@ fn build_artifact(
             BuildInput::Layer(layer) if request.driver.oci_ref => {
                 targz_ref_args(&layer.path, &bootstrap_i, &out_dir, fs_version)
             }
+            BuildInput::Layer(layer) if v3 => v3_args(
+                "targz-rafs",
+                &layer.path,
+                &out_dir,
+                &request.driver.compressor,
+                &[],
+            ),
+            BuildInput::Directory(dir) if v3 => v3_args(
+                "dir-rafs",
+                dir,
+                &out_dir,
+                &request.driver.compressor,
+                &excludes_for_directory(dir, &request.append_in_bootstrap),
+            ),
             BuildInput::Layer(layer) => targz_rafs_args(
                 // Beside `out_dir`, not in it: `single_output` takes every file there for a blob.
                 &tar_source(&layer.path, &convert_root.join(format!("l{i}.tar")))?,
@@ -1099,6 +1187,14 @@ fn build_artifact(
         // one-per-layer regardless.
         let blob = single_output(&out_dir, Some(&bootstrap_i))
             .context("locating per-layer nydus data blob")?;
+        if v3 {
+            // The blob carries the bootstrap of its layer, and `merge` reads it from there.
+            // Even a layer without file content is a blob.
+            let blob = blob.context("nydus-image create wrote no blob")?;
+            layer_bootstraps.push(blob.clone());
+            new_blobs.push(blob);
+            continue;
+        }
 
         // Without --original-blob-ids, `merge` takes each source's blob id from its
         // bootstrap FILE NAME (BlobInfo::get_blob_id_from_meta_path) and dedupes the
@@ -1157,6 +1253,7 @@ fn build_artifact(
     // Optional prefetch optimization.
     let prefetch_files = parse_prefetch_files(&request.driver.prefetch_patterns);
     let pattern_file = request.driver.prefetch_pattern_file.as_deref();
+    let mut has_prefetch_blob = false;
     if !prefetch_files.is_empty() || pattern_file.is_some() {
         match run_optimize(
             nydus_image,
@@ -1167,7 +1264,10 @@ fn build_artifact(
             &prefetch_files,
             pattern_file,
         ) {
-            Ok(prefetch_blob) => new_blobs.push(prefetch_blob),
+            Ok(prefetch_blob) => {
+                new_blobs.push(prefetch_blob);
+                has_prefetch_blob = true;
+            }
             Err(e) => warn!(error = %e, "prefetch optimize failed; pushing un-optimized bootstrap"),
         }
     }
@@ -1175,8 +1275,38 @@ fn build_artifact(
     Ok(ConversionOutput {
         bootstrap,
         new_blobs,
+        has_prefetch_blob,
         reused_layers,
     })
+}
+
+/// `nydus-image create` args for a v3 layer: one file in `out_dir`, named by its digest, that
+/// holds data and bootstrap.
+fn v3_args(
+    kind: &str,
+    source: &Path,
+    out_dir: &Path,
+    compressor: &str,
+    excludes: &[PathBuf],
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "create".into(),
+        "--type".into(),
+        kind.into(),
+        "--fs-version".into(),
+        V3_FS_VERSION.into(),
+        "--compressor".into(),
+        compressor.into(),
+        "--blob-inline-meta".into(),
+        "-D".into(),
+        out_dir.into(),
+    ];
+    for exclude in excludes {
+        args.push("--exclude".into());
+        args.push(exclude.into());
+    }
+    args.push(source.into());
+    args
 }
 
 /// `nydus-image create --type targz-ref` (zran) args.
@@ -1537,6 +1667,7 @@ async fn attach_oci_manifest_and_push_index(
             base_entries
         }
     };
+    refuse_v3_entries(target_client, target_ref, &base_entries).await?;
     let index_bytes = serde_json::to_vec(&dual_manifest_index(
         base_entries,
         nydus_manifest,
@@ -1617,6 +1748,48 @@ fn dual_manifest_index(
     assemble_index(true, manifests)
 }
 
+/// The bootstrap layer of the converted image.
+fn pack_bootstrap(request: &ConvertRequest, output: &ConversionOutput) -> Result<BootstrapLayer> {
+    if request.driver.fs_version != V3_FS_VERSION {
+        return bootstrap_layer::pack(&output.bootstrap, &request.append_in_bootstrap);
+    }
+    let metas = output
+        .new_blobs
+        .iter()
+        .map(|blob| bootstrap_layer::blob_meta(blob))
+        .collect::<Result<Vec<_>>>()?;
+    bootstrap_layer::pack_v3(&output.bootstrap, &metas, &request.append_in_bootstrap)
+}
+
+/// The config of the converted image, whose layers have the diff ids `diff_ids`.
+fn image_config(
+    request: &ConvertRequest,
+    source: &PulledSource,
+    output: &ConversionOutput,
+    diff_ids: &[String],
+) -> Result<Vec<u8>> {
+    let mut history = vec![(BOOTSTRAP_HISTORY_CREATED_BY, BOOTSTRAP_HISTORY_COMMENT)];
+    if request.driver.fs_version == V3_FS_VERSION && output.has_prefetch_blob {
+        history.push(OPTIMIZED_HISTORY);
+    }
+    rebuild_config_with_history(&source.config_bytes, diff_ids, &history)
+        .context("rewrite image config diff_ids/history for nydus layer set")
+}
+
+/// Marks the prefetch blob of a v3 image among its data layers.
+fn mark_prefetch_blob(
+    request: &ConvertRequest,
+    output: &ConversionOutput,
+    data_blobs: &mut [Descriptor],
+) {
+    if request.driver.fs_version == V3_FS_VERSION
+        && output.has_prefetch_blob
+        && let Some(last) = data_blobs.last_mut()
+    {
+        *last = optimized_blob_descriptor(last.digest.clone(), last.size);
+    }
+}
+
 /// A pushed per-platform nydus manifest plus the total bytes of nydus content
 /// it published (data blobs + bootstrap + config + manifest), for reporting.
 struct PushedArtifact {
@@ -1674,18 +1847,15 @@ async fn push_artifact(
     // not as a raw blob under a bespoke media type: containerd has to be able to
     // unpack it with its normal tar+gzip path (no stream processor), and the
     // snapshotter reads the bootstrap out of the expanded snapshot.
-    let boot_layer = bootstrap_layer::pack(&output.bootstrap, &request.append_in_bootstrap)?;
-    let boot_digest = retry
+    mark_prefetch_blob(request, output, &mut data_blobs);
+    let boot_layer = pack_bootstrap(request, output)?;
+    retry
         .run("push nydus bootstrap", || {
             client.push_blob_bytes(repo, &boot_layer.gzip_bytes)
         })
         .await
         .context("push nydus bootstrap")?;
-    let bootstrap = bootstrap_descriptor(
-        boot_digest,
-        boot_layer.diff_id.clone(),
-        boot_layer.gzip_bytes.len() as u64,
-    );
+    let bootstrap = boot_layer.descriptor();
 
     // Rebuild the image config so `rootfs.diff_ids` has exactly one entry per
     // pushed manifest layer (data blobs first, bootstrap last) — otherwise
@@ -1698,8 +1868,7 @@ async fn push_artifact(
         .map(|d| d.digest.clone())
         .chain(std::iter::once(boot_layer.diff_id))
         .collect();
-    let config_bytes = rebuild_image_config(&source.config_bytes, &layer_diff_ids)
-        .context("rewrite image config diff_ids/history for nydus layer set")?;
+    let config_bytes = image_config(request, source, output, &layer_diff_ids)?;
     let config_digest = retry
         .run("push image config", || {
             client.push_blob_bytes(repo, &config_bytes)
@@ -1718,7 +1887,8 @@ async fn push_artifact(
         data_blobs.iter().map(|d| d.size).sum::<u64>() + bootstrap.size + config.size;
 
     // Manifest.
-    let manifest = assemble_manifest(docker2oci, config, data_blobs, bootstrap);
+    let mut manifest = assemble_manifest(docker2oci, config, data_blobs, bootstrap);
+    manifest.annotations = v3_annotations(request, source.annotations());
     let manifest_bytes = serde_json::to_vec(&manifest).context("serialize nydus manifest")?;
     let media_type = manifest_media_type(docker2oci);
     // Single-platform: publish at the target tag. A leaf of a multi-arch index:
@@ -1785,15 +1955,12 @@ fn export_artifact(
         });
     }
 
-    let boot_layer = bootstrap_layer::pack(&output.bootstrap, &request.append_in_bootstrap)?;
+    mark_prefetch_blob(request, output, &mut data_blobs);
+    let boot_layer = pack_bootstrap(request, output)?;
     let boot_path = staging.join("bootstrap.tar.gz");
     std::fs::write(&boot_path, &boot_layer.gzip_bytes)
         .with_context(|| format!("stage bootstrap layer {}", boot_path.display()))?;
-    let bootstrap = bootstrap_descriptor(
-        boot_layer.digest.clone(),
-        boot_layer.diff_id.clone(),
-        boot_layer.gzip_bytes.len() as u64,
-    );
+    let bootstrap = boot_layer.descriptor();
     archive_blobs.push(ArchiveBlob {
         digest: boot_layer.digest.clone(),
         size: boot_layer.gzip_bytes.len() as u64,
@@ -1805,8 +1972,7 @@ fn export_artifact(
         .map(|d| d.digest.clone())
         .chain(std::iter::once(boot_layer.diff_id))
         .collect();
-    let config_bytes = rebuild_image_config(&source.config_bytes, &layer_diff_ids)
-        .context("rewrite image config for the archived nydus image")?;
+    let config_bytes = image_config(request, source, output, &layer_diff_ids)?;
     let config_digest = registry_client::types::sha256_digest(&config_bytes);
     let config_path = staging.join("config.json");
     std::fs::write(&config_path, &config_bytes)
@@ -1825,7 +1991,8 @@ fn export_artifact(
 
     let content_size: u64 =
         data_blobs.iter().map(|d| d.size).sum::<u64>() + bootstrap.size + config.size;
-    let manifest = assemble_manifest(docker2oci, config, data_blobs, bootstrap);
+    let mut manifest = assemble_manifest(docker2oci, config, data_blobs, bootstrap);
+    manifest.annotations = v3_annotations(request, source.annotations());
     let manifest_bytes = serde_json::to_vec(&manifest).context("serialize nydus manifest")?;
     let media_type = manifest_media_type(docker2oci);
 
@@ -2737,6 +2904,7 @@ mod tests {
     fn output_json_reports_go_parity_totals_across_platforms() {
         use registry_client::types::Platform;
         let outcome = |os: &str, arch: &str, src: u64, tgt: u64| PlatformOutcome {
+            index_annotations: None,
             manifest: Descriptor::for_bytes(manifest_media_type(true), b"{}"),
             platform: Platform {
                 architecture: arch.to_string(),
@@ -2770,6 +2938,7 @@ mod tests {
     fn output_json_creates_missing_parent_directories() {
         use registry_client::types::Platform;
         let outcomes = vec![PlatformOutcome {
+            index_annotations: None,
             manifest: Descriptor::for_bytes(manifest_media_type(true), b"{}"),
             platform: Platform {
                 architecture: "amd64".to_string(),

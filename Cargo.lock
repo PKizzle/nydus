@@ -3813,6 +3813,7 @@ dependencies = [
  "futures",
  "hyper-util",
  "libc",
+ "nydus-format",
  "registry-client",
  "serde",
  "serde_json",

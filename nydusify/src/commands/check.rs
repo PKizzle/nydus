@@ -2,12 +2,13 @@
 //
 // SPDX-License-Identifier: (Apache-2.0 AND BSD-3-Clause)
 
+use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use registry_client::types::Manifest;
+use registry_client::types::{ImageConfig, Manifest};
 use registry_client::{FetchedManifest, ImageReference, RegistryClient, RegistryError};
 use serde::Serialize;
 use tracing::{debug, info, warn};
@@ -15,8 +16,10 @@ use tracing::{debug, info, warn};
 use crate::cli::CheckArgs;
 use crate::engine::artifact::{REFERRER_ARTIFACT_TYPE, fallback_referrers_tag};
 use crate::engine::bootstrap_layer;
-use crate::engine::manifest::validate_nydus_manifest;
-use crate::engine::oci::{client_options, fetch_nydus_platform_manifest};
+use crate::engine::manifest::{
+    ANNOTATION_UNCOMPRESSED, is_nydus_data_layer, is_v3, validate_nydus_manifest,
+};
+use crate::engine::oci::{blob_hex, client_options, fetch_nydus_platform_manifest};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CheckPlan {
@@ -82,12 +85,83 @@ pub async fn run(args: CheckArgs) -> Result<()> {
     ensure_dir(&args.work_dir)?;
     let bootstrap_path =
         bootstrap_layer::fetch(&target_client, &target_ref.repo, bootstrap, &args.work_dir).await?;
-    run_nydus_image_check(&args.nydus_image, &bootstrap_path)?;
+    let blob_dir = if is_v3(bootstrap) {
+        let config = target_client
+            .get_blob(&target_ref.repo, &manifest.config.digest)
+            .await
+            .context("fetch the image config")?;
+        check_diff_ids(&manifest, &config)?;
+        Some(fetch_v3_blobs(&target_client, &target_ref.repo, &manifest, &args.work_dir).await?)
+    } else {
+        None
+    };
+    run_nydus_image_check(&args.nydus_image, &bootstrap_path, blob_dir.as_deref())?;
 
     // NOTE: no mount-diff check (comparing the mounted nydus rootfs against
     // the source rootfs). That needs a nydusd mount + source extraction.
     info!(target = %target_ref, "check passed: valid nydus image, bootstrap verified");
     Ok(())
+}
+
+/// The config of a v3 image must list the diff id of every layer of its manifest: containerd
+/// unpacks no image where the two differ.
+fn check_diff_ids(manifest: &Manifest, config: &[u8]) -> Result<()> {
+    let config: ImageConfig = serde_json::from_slice(config).context("parse the image config")?;
+    let layers: Vec<_> = manifest
+        .layers
+        .iter()
+        .map(|layer| {
+            layer
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(ANNOTATION_UNCOMPRESSED))
+                .unwrap_or(&layer.digest)
+        })
+        .collect();
+    if layers != config.rootfs.diff_ids.iter().collect::<Vec<_>>() {
+        bail!("the diff ids in the image config are not those of the layers");
+    }
+    Ok(())
+}
+
+/// Downloads the data blobs of a v3 image, checking their digests, and compares the blob metas in
+/// the bootstrap layer with those in the blobs. Returns the directory of the blobs.
+async fn fetch_v3_blobs(
+    client: &RegistryClient,
+    repo: &str,
+    manifest: &Manifest,
+    work_dir: &Path,
+) -> Result<PathBuf> {
+    let blob_dir = work_dir.join("blobs");
+    ensure_dir(&blob_dir)?;
+    let mut metas = bootstrap_layer::blob_metas(&work_dir.join(bootstrap_layer::FETCHED_LAYER))?;
+    let mut seen = HashSet::new();
+    for layer in manifest.layers.iter().filter(|l| is_nydus_data_layer(l)) {
+        let digest = blob_hex(&layer.digest);
+        // It becomes a file name.
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!(
+                "data blob {:?} is not named by a sha256 digest",
+                layer.digest
+            );
+        }
+        if !seen.insert(digest) {
+            continue;
+        }
+        let path = blob_dir.join(digest);
+        client
+            .get_blob_to_file(repo, &layer.digest, layer.size, &path)
+            .await
+            .with_context(|| format!("download data blob {}", layer.digest))?;
+        let (_, meta) = bootstrap_layer::blob_meta(&path)?;
+        if metas.remove(digest).as_ref() != Some(&meta) {
+            bail!("the blob meta of {digest} in the bootstrap layer is missing or not its own");
+        }
+    }
+    if let Some(blob) = metas.keys().next() {
+        bail!("the bootstrap layer has a blob meta for {blob}, which is no layer of the image");
+    }
+    Ok(blob_dir)
 }
 
 /// Build a registry client for the source image reference.
@@ -218,8 +292,17 @@ fn validate_referrer_artifact(artifact: &FetchedManifest, subject_digest: &str) 
 
 /// Run `nydus-image check --bootstrap <path>`, capturing stderr on failure
 /// (mirrors the subprocess convention in `snapshotter/src/local_accel.rs`).
-fn run_nydus_image_check(nydus_image: &Path, bootstrap: &Path) -> Result<()> {
-    let args: Vec<OsString> = vec!["check".into(), "--bootstrap".into(), bootstrap.into()];
+///
+/// With `blob_dir` the data blobs in it are checked as well.
+fn run_nydus_image_check(
+    nydus_image: &Path,
+    bootstrap: &Path,
+    blob_dir: Option<&Path>,
+) -> Result<()> {
+    let mut args: Vec<OsString> = vec!["check".into(), "--bootstrap".into(), bootstrap.into()];
+    if let Some(dir) = blob_dir {
+        args.extend(["--blob-dir".into(), dir.into()]);
+    }
     let output = Command::new(nydus_image)
         .args(&args)
         .output()
@@ -253,8 +336,11 @@ mod tests {
 
     use clap::Parser;
 
+    use registry_client::Descriptor;
+
     use super::*;
     use crate::cli::{Cli, default_platform};
+    use crate::engine::manifest::assemble_manifest;
 
     fn base_args() -> CheckArgs {
         CheckArgs {
@@ -303,6 +389,27 @@ mod tests {
             &["--target-backend-config-file", "/tmp/backend.json"],
         ] {
             assert!(parse(extra).is_err(), "{extra:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn diff_ids_must_be_those_of_the_layers() {
+        let [a, b, tar] = ["a", "b", "c"].map(|c| format!("sha256:{}", c.repeat(64)));
+        let layer = |digest: &str, diff_id: Option<&str>| Descriptor {
+            digest: digest.to_string(),
+            annotations: diff_id
+                .map(|id| [(ANNOTATION_UNCOMPRESSED.to_string(), id.to_string())].into()),
+            ..Descriptor::default()
+        };
+        let layers = vec![layer(&a, None), layer(&b, Some(&tar))];
+        let manifest = assemble_manifest(true, Descriptor::default(), layers, layer(&b, None));
+        let config = |ids: &[&String]| {
+            serde_json::to_vec(&serde_json::json!({"rootfs": {"type": "layers", "diff_ids": ids}}))
+                .unwrap()
+        };
+        check_diff_ids(&manifest, &config(&[&a, &tar, &b])).unwrap();
+        for wrong in [&[&a, &tar][..], &[&tar, &a, &b], &[&a, &b, &b]] {
+            assert!(check_diff_ids(&manifest, &config(wrong)).is_err());
         }
     }
 }

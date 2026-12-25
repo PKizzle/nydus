@@ -53,7 +53,8 @@ use crate::engine::bootstrap_layer;
 use crate::engine::containerd_inspect::{ContainerdCli, require_directory};
 use crate::engine::manifest::{
     ANNOTATION_NYDUS_BOOTSTRAP, assemble_manifest, bootstrap_descriptor, config_media_type,
-    data_blob_descriptor, manifest_media_type, rebuild_image_config, validate_nydus_manifest,
+    data_blob_descriptor, manifest_media_type, rebuild_image_config, refuse_v3,
+    validate_nydus_manifest,
 };
 use crate::engine::oci::{blob_hex, client_options, fetch_nydus_platform_manifest};
 use crate::engine::overlay_diff::write_upper_layer_tar;
@@ -199,6 +200,8 @@ pub async fn run(args: CommitArgs) -> Result<()> {
              can be committed"
         )
     })?;
+
+    refuse_v3(base_bootstrap_desc, "nydusify commit")?;
 
     let already_committed = committed_blobs(base_bootstrap_desc);
     if already_committed.len() >= plan.maximum_times {

@@ -29,8 +29,9 @@ use crate::cli::OptimizeArgs;
 use crate::commands::convert::validate_prefetch_pattern_file;
 use crate::engine::bootstrap_layer;
 use crate::engine::manifest::{
-    ANNOTATION_NYDUS_BOOTSTRAP, assemble_manifest, bootstrap_descriptor, config_media_type,
-    data_blob_descriptor, manifest_media_type, rebuild_image_config, validate_nydus_manifest,
+    ANNOTATION_NYDUS_BOOTSTRAP, OPTIMIZED_HISTORY, assemble_manifest, config_media_type,
+    data_blob_descriptor, is_v3, manifest_media_type, optimized_blob_descriptor,
+    rebuild_config_with_history, rebuild_image_config, validate_nydus_manifest,
 };
 use crate::engine::oci::{client_options, fetch_nydus_platform_manifest};
 use crate::engine::retry::RetryPolicy;
@@ -111,6 +112,7 @@ pub async fn run(args: OptimizeArgs) -> Result<()> {
     let bootstrap_desc = validate_nydus_manifest(&manifest)
         .with_context(|| format!("--source {source_ref} is not a nydus image"))?
         .clone();
+    let v3 = is_v3(&bootstrap_desc);
 
     let config_bytes = source_client
         .get_blob(&source_ref.repo, &manifest.config.digest)
@@ -172,32 +174,50 @@ pub async fn run(args: OptimizeArgs) -> Result<()> {
     let prefetch_size = std::fs::metadata(&prefetch_blob)
         .with_context(|| format!("stat {}", prefetch_blob.display()))?
         .len();
-    data_blobs.push(data_blob_descriptor(prefetch_digest, prefetch_size));
+    data_blobs.push(if v3 {
+        optimized_blob_descriptor(prefetch_digest, prefetch_size)
+    } else {
+        data_blob_descriptor(prefetch_digest, prefetch_size)
+    });
 
     let docker2oci = manifest
         .media_type
         .as_deref()
         .is_some_and(|m| m.contains("oci"));
-    let boot_layer = bootstrap_layer::pack(&bootstrap, &[])?;
-    let boot_digest = retry
+    let boot_layer = if v3 {
+        let mut metas = bootstrap_layer::blob_metas(&work.join(bootstrap_layer::FETCHED_LAYER))?;
+        let mut ordered = Vec::with_capacity(data_blobs.len());
+        for layer in &original_data_layers {
+            let blob = crate::engine::oci::blob_hex(&layer.digest);
+            // Absent for a blob that is two layers of the image.
+            if let Some(meta) = metas.remove(blob) {
+                ordered.push((blob.to_string(), meta));
+            }
+        }
+        ordered.push(bootstrap_layer::blob_meta(&prefetch_blob)?);
+        bootstrap_layer::pack_v3(&bootstrap, &ordered, &[])?
+    } else {
+        bootstrap_layer::pack(&bootstrap, &[])?
+    };
+    retry
         .run("push optimized bootstrap", || {
             target_client.push_blob_bytes(&target_ref.repo, &boot_layer.gzip_bytes)
         })
         .await
         .context("push the optimized bootstrap")?;
-    let bootstrap_layer_desc = bootstrap_descriptor(
-        boot_digest,
-        boot_layer.diff_id.clone(),
-        boot_layer.gzip_bytes.len() as u64,
-    );
+    let bootstrap_layer_desc = boot_layer.descriptor();
 
     let layer_digests: Vec<String> = data_blobs
         .iter()
         .map(diff_id_of)
         .chain(std::iter::once(boot_layer.diff_id.clone()))
         .collect();
-    let new_config = rebuild_image_config(&config_bytes, &layer_digests)
-        .context("rewrite the image config for the optimized layer set")?;
+    let new_config = if v3 {
+        rebuild_config_with_history(&config_bytes, &layer_digests, &[OPTIMIZED_HISTORY])
+    } else {
+        rebuild_image_config(&config_bytes, &layer_digests)
+    }
+    .context("rewrite the image config for the optimized layer set")?;
     let config_digest = retry
         .run("push image config", || {
             target_client.push_blob_bytes(&target_ref.repo, &new_config)
@@ -211,7 +231,11 @@ pub async fn run(args: OptimizeArgs) -> Result<()> {
         ..Descriptor::default()
     };
 
-    let new_manifest = assemble_manifest(docker2oci, config_desc, data_blobs, bootstrap_layer_desc);
+    let mut new_manifest =
+        assemble_manifest(docker2oci, config_desc, data_blobs, bootstrap_layer_desc);
+    if v3 {
+        new_manifest.annotations = manifest.annotations.clone();
+    }
     let manifest_bytes =
         serde_json::to_vec(&new_manifest).context("serialize the optimized manifest")?;
     retry
