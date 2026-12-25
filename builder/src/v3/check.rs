@@ -16,7 +16,6 @@ use nydus_format::blob::{
     BlobMetadataCompressor,
 };
 use nydus_format::erofs::{EROFS_BLOCK_SIZE, ErofsDeviceSlot};
-use nydus_rafs::metadata::RAFS_MAX_METADATA_SIZE;
 use nydus_utils::compress;
 use sha2::{Digest, Sha256};
 
@@ -63,14 +62,7 @@ pub fn check(path: &Path, blob_dir: Option<&Path>) -> Result<Report> {
     if reader::is_blob(&file, path)? {
         return check_layer(path);
     }
-    let mut data = Vec::new();
-    file.take(RAFS_MAX_METADATA_SIZE as u64 + 1)
-        .read_to_end(&mut data)
-        .with_context(|| format!("read {}", path.display()))?;
-    ensure!(
-        data.len() <= RAFS_MAX_METADATA_SIZE,
-        "the bootstrap exceeds {RAFS_MAX_METADATA_SIZE} bytes"
-    );
+    let data = reader::read_bootstrap(path)?;
     let image = reader::parse(&data, 0)?;
     check_devices(&image.devices, data.len() as u64)?;
 
@@ -237,12 +229,13 @@ fn check_chunks(image: &Image, maps: &[Option<ChunkMap>]) -> Result<()> {
     })
 }
 
-/// Checks a blob file against its own SHA-256, that of its data region and those of its groups.
-fn verify_blob(
+/// Opens a blob after checking it against its own SHA-256 and that of its data region. The chunk
+/// groups are left to [`verify_group`].
+pub(super) fn open_blob(
     path: &Path,
     id: Option<[u8; 32]>,
     data_id: Option<[u8; 32]>,
-) -> Result<(VerifiedBlob, BlobMetadata)> {
+) -> Result<(File, BlobMetadata)> {
     let footer = BlobFooter::from_blob_path(path)?;
     ensure!(
         !footer.is_raw_device(),
@@ -283,6 +276,16 @@ fn verify_blob(
         metadata.digester()?.is_some(),
         "the blob has no chunk group digests"
     );
+    Ok((file, metadata))
+}
+
+/// Checks a blob file against its own SHA-256, that of its data region and those of its groups.
+fn verify_blob(
+    path: &Path,
+    id: Option<[u8; 32]>,
+    data_id: Option<[u8; 32]>,
+) -> Result<(VerifiedBlob, BlobMetadata)> {
+    let (file, metadata) = open_blob(path, id, data_id)?;
     let (mut stored, mut raw) = (Vec::new(), Vec::new());
     for group in metadata.chunk_groups() {
         stored.resize(group.compressed_size() as usize, 0);

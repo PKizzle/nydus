@@ -135,6 +135,21 @@ pub(crate) fn read_layer(path: &Path) -> Result<Layer> {
     read().with_context(|| format!("read v3 blob {}", path.display()))
 }
 
+/// Reads the standalone bootstrap at `path`.
+pub(crate) fn read_bootstrap(path: &Path) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    File::open(path)
+        .with_context(|| format!("open {}", path.display()))?
+        .take(RAFS_MAX_METADATA_SIZE as u64 + 1)
+        .read_to_end(&mut data)
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        data.len() <= RAFS_MAX_METADATA_SIZE,
+        "the bootstrap exceeds {RAFS_MAX_METADATA_SIZE} bytes"
+    );
+    Ok(data)
+}
+
 struct Parser<'a> {
     data: &'a [u8],
     /// Byte offset of inode slot 0.

@@ -9,9 +9,10 @@
 //! from, and the bootstrap lists the blob as the first one to prefetch: one sequential read then
 //! fills the caches of all layers. Files keep referring to the original groups.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -109,6 +110,72 @@ pub fn optimize(
     })
 }
 
+/// A file with the byte ranges of it that are prefetched, as `[offset, length]`.
+pub type PrefetchedFile = (PathBuf, Vec<[u64; 2]>);
+
+/// The files whose data the prefetch blobs of the image hold, in the order of the first copy.
+/// `blob_dir` has the data blobs, named by their SHA-256. A chunk group mostly holds data of
+/// several files, all of which are listed.
+pub fn prefetch_list(bootstrap: &Path, blob_dir: &Path) -> Result<Vec<PrefetchedFile>> {
+    let image = reader::parse(&reader::read_bootstrap(bootstrap)?, 0)?;
+    let open = |device: u16| -> Result<BlobMetadata> {
+        // The parser checked the device IDs.
+        let id = image.devices[usize::from(device) - 1].blob_id()?;
+        let path = blob_dir.join(hex::encode(id));
+        BlobMetadata::from_blob_path(&path)?
+            .with_context(|| format!("{} has no blob meta", path.display()))
+    };
+    let mut order: HashMap<GroupRef, usize> = HashMap::new();
+    for &device in &image.prefetch {
+        for redirect in open(device)?.chunk_groups().filter_map(|g| g.redirect()) {
+            let group = redirect.source_chunk_group_index() as usize;
+            let next = order.len();
+            order
+                .entry((redirect.source_blob_index(), group))
+                .or_insert(next);
+        }
+    }
+
+    let mut sources = HashMap::new();
+    let mut files = Vec::new();
+    image.tree.walk_dfs_pre(&mut |entry| {
+        let node = entry.borrow_mut_node();
+        let size = node.inode.size();
+        let mut first = None;
+        let mut ranges: Vec<[u64; 2]> = Vec::new();
+        for (index, addr) in node.v3_chunks.addrs.iter().enumerate() {
+            if order.is_empty() || addr.is_hole() {
+                continue;
+            }
+            let source = match sources.entry(addr.device_id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(open(addr.device_id)?),
+            };
+            let position = addr
+                .blkaddr
+                .checked_mul(EROFS_BLOCK_SIZE.into())
+                .and_then(|offset| source.chunk_group_index(offset))
+                .and_then(|group| order.get(&(addr.device_id, group)));
+            let Some(&position) = position else {
+                continue;
+            };
+            first = Some(first.unwrap_or(position).min(position));
+            let start = (index as u64) << node.v3_chunks.bits;
+            let len = size.saturating_sub(start).min(1 << node.v3_chunks.bits);
+            match ranges.last_mut() {
+                Some([offset, length]) if *offset + *length == start => *length += len,
+                _ => ranges.push([start, len]),
+            }
+        }
+        if let Some(first) = first {
+            files.push((first, (node.target().clone(), ranges)));
+        }
+        Ok(())
+    })?;
+    files.sort_by_key(|(first, _)| *first);
+    Ok(files.into_iter().map(|(_, file)| file).collect())
+}
+
 /// The groups holding the listed files, each once, in the order of the list. Opens the blobs
 /// they are in.
 fn accessed_groups(
@@ -130,8 +197,8 @@ fn accessed_groups(
                 continue;
             }
             let source = match sources.entry(addr.device_id) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
                     let id = image.devices[usize::from(addr.device_id) - 1].blob_id()?;
                     entry.insert(open_blob(backend, &hex::encode(id))?)
                 }

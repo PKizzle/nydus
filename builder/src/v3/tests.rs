@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -294,6 +294,106 @@ fn corner_cases_keep_their_metadata() {
     assert_eq!(files.len(), 619);
 }
 
+/// Unpacks the blob or bootstrap at `path` and builds the result again, into a directory of its own.
+fn rebuild(path: &Path, blobs: Option<&Path>) -> (TempDir, Vec<u8>) {
+    let dir = TempDir::new().unwrap();
+    let tar = dir.path().join("unpacked.tar");
+    unpack(path, blobs, &tar, None).unwrap();
+    let source = fs::read(&tar).unwrap();
+    // The size the limit is held against is exact.
+    let size = source.len() as u64;
+    unpack(path, blobs, &tar, Some(size)).unwrap();
+    let err = unpack(path, blobs, &tar, Some(size - 1)).unwrap_err();
+    let err = format!("{err:#}");
+    assert!(
+        err.contains(&format!("declares up to {size} bytes")),
+        "{err}"
+    );
+    let blob = build(dir.path(), &source, compress::Algorithm::Zstd);
+    let bootstrap = reader::read_layer(&blob).unwrap().bootstrap;
+    (dir, bootstrap)
+}
+
+/// The data of the files of a layer, by path.
+fn contents(tar: &[u8]) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut archive = tar::Archive::new(tar);
+    let files = archive.entries().unwrap().map(|entry| {
+        let mut entry = entry.unwrap();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        (entry.path().unwrap().into_owned(), data)
+    });
+    files.filter(|(_, data)| !data.is_empty()).collect()
+}
+
+#[test]
+fn a_layer_unpacks_to_what_it_was_built_from() {
+    let dir = TempDir::new().unwrap();
+    let source = corner_cases();
+    for compressor in [compress::Algorithm::Zstd, compress::Algorithm::None] {
+        let blob = build(dir.path(), &source, compressor);
+        let (unpacked, bootstrap) = rebuild(&blob, None);
+        assert_eq!(
+            list(&reader::read_layer(&blob).unwrap().bootstrap),
+            list(&bootstrap)
+        );
+        let tar = fs::read(unpacked.path().join("unpacked.tar")).unwrap();
+        assert_eq!(contents(&source), contents(&tar));
+    }
+
+    let blob = build(dir.path(), &source, compress::Algorithm::Zstd);
+    let mut damaged = fs::read(&blob).unwrap();
+    damaged[100] ^= 1;
+    fs::write(&blob, damaged).unwrap();
+    let out = dir.path().join("out.tar");
+    unpack(&blob, None, &out, None).unwrap_err();
+    assert!(!out.exists(), "damage is found before anything is written");
+}
+
+#[test]
+fn unpacked_layers_apply_like_the_original_ones() {
+    let dir = TempDir::new().unwrap();
+    let mut lower = Tar::default();
+    lower
+        .dir("d/", 0o700)
+        .file("d/gone", b"1")
+        .file("opaque/hidden", b"1")
+        .file("swap", b"old");
+    let mut upper = Tar::default();
+    upper
+        .file("d/.wh.gone", b"")
+        // No entry for `d`: it keeps the mode of the lower layer.
+        .file("d/new", b"2")
+        .file("opaque/.wh..wh..opq", b"")
+        .file("opaque/shown", b"2")
+        .file("swap", b"new");
+    let layers =
+        [&lower, &upper].map(|tar| build(dir.path(), &tar.finish(), compress::Algorithm::Zstd));
+    let merged = list(&merge_all(dir.path(), &layers));
+    assert!(merged["/d"].starts_with("40700 "), "{merged:?}");
+    assert!(!merged.contains_key("/d/gone") && !merged.contains_key("/opaque/hidden"));
+
+    let again = TempDir::new().unwrap();
+    let rebuilt = layers.each_ref().map(|layer| {
+        let tar = again.path().join("unpacked.tar");
+        unpack(layer, None, &tar, None).unwrap();
+        let tar = fs::read(tar).unwrap();
+        build(again.path(), &tar, compress::Algorithm::Zstd)
+    });
+    assert_eq!(merged, list(&merge_all(again.path(), &rebuilt)));
+
+    // The merged image is one layer with the same files.
+    let bootstrap = dir.path().join("merged");
+    let (_dir, flat) = rebuild(&bootstrap, Some(dir.path()));
+    assert_eq!(merged, list(&flat));
+    let out = dir.path().join("out.tar");
+    let err = unpack(&bootstrap, None, &out, None).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("--blob-dir is required"),
+        "{err:#}"
+    );
+}
+
 /// The reference implementation (dragonflyoss/nydus v3.0.1) writes this bootstrap for the same
 /// tar: `nydus build --source-type tar --compressor none`.
 #[test]
@@ -566,6 +666,18 @@ fn a_prefetch_list_becomes_a_blob_of_copies() {
     check(&blob, None).unwrap();
     let image = reader::parse(&fs::read(&optimized).unwrap(), 0).unwrap();
     assert_eq!(image.prefetch, [3, 1, 2]);
+    // The list read back names whole chunks, and `/a` for the data next to that of `/big`.
+    assert_eq!(
+        prefetch_list(&optimized, dir.path()).unwrap(),
+        [
+            (PathBuf::from("/b"), vec![[0, 1]]),
+            (PathBuf::from("/a"), vec![[0, 1]]),
+            (
+                PathBuf::from("/big"),
+                vec![[0, 2 << 20], [4 << 20, 1 << 20]]
+            ),
+        ]
+    );
     assert_eq!(
         self::list(&fs::read(&optimized).unwrap()),
         self::list(&fs::read(dir.path().join("merged")).unwrap())
