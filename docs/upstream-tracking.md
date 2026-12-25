@@ -46,7 +46,7 @@ Reconsider when upstream can serve an unmodified OCI layer lazily without a push
 | Upstream | What | Decision | Why | Ours |
 |---|---|---|---|---|
 | #1985, #2040, #2042, #2044, #2062, #2084, #2106, #2107, #2108, #2112, #2123, #2155 | v3 on-disk format: footer, chunk groups, feature bits, redirect groups | skip | A second format beside RAFS v5/v6. It cannot reference an unmodified OCI layer, which node-local acceleration needs. | - |
-| #2253 | Images carry a `nydus-fs-version` annotation; other versions are refused with a clear message | adopt | A v3 image pulls here and then fails with "invalid checksum". | in progress, no PR yet |
+| #2253 | Images carry a `nydus-fs-version` annotation; other versions are refused with a clear message | adopt | A v3 image pulls here and then fails with "invalid checksum". | #226 |
 | #1985 | Reading v3 images beside RAFS v6 | open | Needs a comparison of cost and benefit. | - |
 | #2102 | Content-defined chunking, and a compression unit larger than the deduplication unit | open | RAFS batch mode packs only single-chunk files (`builder/src/core/node.rs`). Larger units deduplicate and compress better but fetch more per fault, so cold-start numbers come first. | - |
 | #2266 | Deduplicate repeated chunks across layers | already have | Chunk dictionaries and the local chunk store do this. | `docs/chunk-deduplication.md` |
@@ -78,7 +78,7 @@ Reconsider when upstream can serve an unmodified OCI layer lazily without a push
 | #2179 | A fetch window is filled before it is released | already have | Waiting readers check the ready bits again. | `storage/src/cache/cachedfile.rs` |
 | #2225 | Reserve the chunk map's blocks at creation | already have | On a full disk a write through the mapping would be `SIGBUS`. | 106 |
 | #2225 | Serve reads when the cache disk is full | already have | FUSE serves from memory; fanotify denies with `ENOSPC`. | `misc/fusedev/disk-pressure.sh` |
-| #2171, #2253 | Prefetch stops when its mount goes away | adopt | Ours goes on downloading after a FUSE unmount. | in progress, no PR yet |
+| #2171, #2253 | Prefetch stops when its mount goes away | adopt | Ours goes on downloading after a FUSE unmount. | #223 |
 | #2104 | Prefetch on by default; the blob with startup data comes first | already have | The option was on but had no effect on FUSE mounts. | `snapshotter/src/daemon/config_builder.rs` |
 | #1996, #2062 | Rebuild an image from an access trace so that startup is one sequential read | adapt | Accelerated images reference original layers, which cannot be rewritten. We replay the recorded access profile at start instead. | 193 |
 | #2253 | Cache cleanup by whole blob, with high and low limits, allocated sizes and last use | already have | Partly: opt-in age and size limits count allocated blocks. There is no high/low pair. | `snapshotter/src/cache.rs` |
@@ -90,7 +90,7 @@ Reconsider when upstream can serve an unmodified OCI layer lazily without a push
 
 | Upstream | What | Decision | Why | Ours |
 |---|---|---|---|---|
-| #2043 | Failed reads back off per request; the rate limit covers only the fallback to the origin | adapt | Our last retry waits for a limit of one request per second for the whole process, also without a proxy. In a test with 32 readers, one second of 503 answers cost more than 16 seconds. | not started (`storage/src/backend/mod.rs`) |
+| #2043 | Failed reads back off per request; the rate limit covers only the fallback to the origin | adapt | Our last retry waits for a limit of one request per second for the whole process, also without a proxy. In a test with 32 readers, one second of 503 answers cost more than 16 seconds. | #224 |
 | #2043 | Separate handling of 403, 429 and prefetch behind a proxy | already have | Same rules. | `storage/src/backend/mod.rs` |
 | #2228 | Bound each stalled body read | already have | Ours had no limit once the headers had arrived. | 105 |
 | #2228 | Keep the data received before a body breaks | open | We fetch the whole range again. How often that happens is not measured. | `storage/src/backend/connection.rs` |
@@ -168,9 +168,9 @@ Do not change these toward upstream:
 | Upstream | What | Decision | Why | Ours |
 |---|---|---|---|---|
 | #2253 | Go snapshotter with one daemon process per image | skip | Ours serves plain images lazily, has more drivers and takes over live mounts. A memory limit per image is the one advantage of separate processes. | `snapshotter/` |
-| #2385 | containerd's transfer service and config version 4 | adopt | Our chart writes a containerd config without the unpack settings, so pulls fail on containerd 2.3. | in progress, no PR yet |
-| #2253, #2365 | Cleanup removes snapshot directories without a record; removal only drops the record | adopt | A leftover directory can block an image for good, and deleting inside `Remove` can hold up containerd. | in progress, no PR yet |
-| #2253 | Disk usage counts allocated blocks and each inode once | adopt | Sparse and hard-linked files are counted too high. | in progress, no PR yet |
+| #2385 | containerd's transfer service and config version 4 | adopt | Our chart writes a containerd config without the unpack settings, so pulls fail on containerd 2.3. | #225 |
+| #2253, #2365 | Cleanup removes snapshot directories without a record; removal only drops the record | adopt | A leftover directory can block an image for good, and deleting inside `Remove` can hold up containerd. | #227 |
+| #2253 | Disk usage counts allocated blocks and each inode once | adopt | Sparse and hard-linked files are counted too high. | #228 |
 | #2365 | Snapshot creation and commit in one transaction, writes grouped | open | Each change syncs on its own here. Measure `Prepare` under load first. | `snapshotter/src/store/mod.rs` |
 | #2362 | Cache the check of a daemon's mountpoint | already have | Daemons are in process, so there is no scan. | `snapshotter/src/daemon/mod.rs` |
 | #2253 | Containers in user namespaces | adapt | Upstream changes the owner of every file; we use id-mapped mounts. | 194, 195, 196 |
