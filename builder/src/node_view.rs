@@ -27,6 +27,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use nydus_api::ConfigV2;
 use nydus_rafs::metadata::kernel_layout;
+use nydus_rafs::metadata::layout::RafsBlobTable;
 use nydus_rafs::metadata::layout::v6::EROFS_BLOCK_SIZE_4096;
 use nydus_rafs::metadata::{RafsSuper, RafsVersion};
 use nydus_utils::crypt;
@@ -73,7 +74,7 @@ pub fn build_node_view(source: &Path, target: &Path, config: Arc<ConfigV2>) -> R
     // without any; the second adds them, which moves inodes but no chunk. The view is not
     // checked here: whoever mounts it runs `kernel_layout::check_node_view` on its own copy,
     // which recomputes the fingerprints from the final layout and refuses any other.
-    let tree = dump_view(&rs, Tree::from_bootstrap(&rs, &mut ())?, target)?;
+    let tree = dump_view(&rs, Tree::from_bootstrap(&rs, &mut ())?, target, false)?;
     let (regular_files, fingerprints) = node_fingerprints(target, config)?;
     let mut fingerprinted = 0;
     tree.walk_dfs_pre(&mut |t| {
@@ -90,7 +91,7 @@ pub fn build_node_view(source: &Path, target: &Path, config: Arc<ConfigV2>) -> R
         Ok(())
     })?;
     drop(fingerprints);
-    dump_view(&rs, tree, target)?;
+    dump_view(&rs, tree, target, true)?;
     Ok(NodeView {
         regular_files,
         fingerprinted,
@@ -98,8 +99,9 @@ pub fn build_node_view(source: &Path, target: &Path, config: Arc<ConfigV2>) -> R
 }
 
 /// Dump `tree`, loaded from the source `rs`, as a 4 KiB-block v6 bootstrap at `target`, with the
-/// blob table and blob ids of the source. Returns the tree as laid out.
-fn dump_view(rs: &RafsSuper, tree: Tree, target: &Path) -> Result<Tree> {
+/// blob table and blob ids of the source, and with its uuid, a hash of the whole view, if
+/// `store_uuid`. Returns the tree as laid out.
+fn dump_view(rs: &RafsSuper, tree: Tree, target: &Path, store_uuid: bool) -> Result<Tree> {
     let mut ctx = BuildContext {
         fs_version: RafsVersion::V6,
         compressor: rs.meta.get_compressor(),
@@ -123,11 +125,16 @@ fn dump_view(rs: &RafsSuper, tree: Tree, target: &Path) -> Result<Tree> {
     let mut bootstrap_ctx = BootstrapContext::new(None, false, ctx.v6_block_size())?;
     let mut bootstrap = Bootstrap::new(tree)?;
     bootstrap.build(&mut ctx, &mut bootstrap_ctx)?;
-    let blob_table = blob_mgr.to_blob_table(&ctx)?;
+    let RafsBlobTable::V6(blob_table) = blob_mgr.to_blob_table(&ctx)? else {
+        bail!("the blob table of a v6 view is not a v6 one");
+    };
     let failed = || format!("failed to dump the node view to {}", target.display());
     bootstrap
-        .dump(&mut ctx, &mut None, &mut bootstrap_ctx, &blob_table)
+        .v6_dump(&mut ctx, &mut bootstrap_ctx, &blob_table)
         .with_context(failed)?;
+    if store_uuid {
+        Bootstrap::v6_store_uuid(&mut bootstrap_ctx).with_context(failed)?;
+    }
     std::fs::write(target, bootstrap_ctx.writer.as_bytes()?).with_context(failed)?;
     Ok(bootstrap.tree)
 }
@@ -329,9 +336,9 @@ mod tests {
         let rs = load(&source);
         let target = dir.path().join("view");
         let tree = Tree::from_bootstrap(&rs, &mut ()).unwrap();
-        let tree = dump_view(&rs, tree, &target).unwrap();
+        let tree = dump_view(&rs, tree, &target, true).unwrap();
         let first = std::fs::read(&target).unwrap();
-        dump_view(&rs, tree, &target).unwrap();
+        dump_view(&rs, tree, &target, true).unwrap();
         assert!(std::fs::read(&target).unwrap() == first);
 
         let (view, summary, _t) = view_of(&source);

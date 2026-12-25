@@ -975,9 +975,14 @@ impl Bootstrap {
             .store(bootstrap_ctx.writer.as_mut())
             .context("failed to store extended blob table")?;
 
-        // Last, over the complete image: the uuid is a hash of everything else, so equal input
-        // keeps giving byte-identical output while images that number inodes differently get
-        // distinct uuids, which overlayfs needs to resolve copied-up files' origins correctly.
+        Ok(())
+    }
+
+    /// Store the uuid of the image [`Self::v6_dump`] wrote. It needs the complete image.
+    pub(crate) fn v6_store_uuid(bootstrap_ctx: &mut BootstrapContext) -> Result<()> {
+        // A hash of everything else, so equal input keeps giving byte-identical output while
+        // images that number inodes differently get distinct uuids, which overlayfs needs to
+        // resolve copied-up files' origins correctly.
         let uuid = {
             let image = bootstrap_ctx
                 .writer
