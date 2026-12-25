@@ -76,6 +76,7 @@ sudo NYDUS_IMAGE=./target/release/nydus-image NYDUSD=./target/release/nydusd \
 nydus/
 ├── api/              # Nydus API types, HTTP handlers, config structs
 ├── builder/          # Image building and conversion (nydus-image)
+│   └── src/v3/       # Writer and checked reader of upstream's v3 image format (--fs-version 7)
 ├── clib/             # C FFI bindings
 ├── rafs/             # RAFS filesystem implementation (v5 + v6)
 ├── service/          # Daemon and service management (nydusd core)

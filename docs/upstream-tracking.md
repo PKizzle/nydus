@@ -25,14 +25,14 @@ requests of this fork. One pull request can appear in several rows, one per idea
 ## Standing decision: v3 is not merged or rebased
 
 Upstream v3 is a rewrite that shares no history and no image format with this fork: `git merge-base`
-of the two is empty, and neither side can read the other's images. This fork continues the v2 code
+of the two is empty. This fork continues the v2 code
 and its RAFS v5/v6 formats under its own 3.x version numbers. Upstream is a source of ideas and an
 independent implementation to compare with, not a merge target.
 
 | | This fork | Upstream v3.0.0 |
 |---|---|---|
 | Unmodified OCI image started lazily, without a push | yes (node-local zran) | no: containerd downloads and unpacks it |
-| Image format | RAFS v5/v6 | own format on EROFS |
+| Image format | RAFS v5/v6; writes the v3 format with `--fs-version 7` | own format on EROFS |
 | Snapshotter | Rust, daemons in process; fanotify, block device, tarfs, FUSE | Go, one `nydus fuse` process per image, FUSE only |
 | Takeover of live mounts | fanotify and FUSE | none |
 | Backends | registry, OSS, S3, localfs, localdisk, HTTP proxy, Dragonfly | registry, local, Dragonfly |
@@ -45,7 +45,7 @@ Reconsider when upstream can serve an unmodified OCI layer lazily without a push
 
 | Upstream | What | Decision | Why | Ours |
 |---|---|---|---|---|
-| #1985, #2040, #2042, #2044, #2062, #2084, #2106, #2107, #2108, #2112, #2123, #2155 | v3 on-disk format: footer, chunk groups, feature bits, redirect groups | skip | A second format beside RAFS v5/v6. It cannot reference an unmodified OCI layer, which node-local acceleration needs. | - |
+| #1985, #2040, #2042, #2044, #2062, #2084, #2106, #2107, #2108, #2112, #2123, #2155 | v3 on-disk format: footer, chunk groups, feature bits, redirect groups | adopt | `nydus-image` and `nydusify` create, check and optimize v3 images on request. RAFS v6 stays the default: the v3 format cannot reference an unmodified OCI layer, which node-local acceleration needs. | - |
 | #2253 | Images carry a `nydus-fs-version` annotation; other versions are refused with a clear message | adopt | A v3 image pulls here and then fails with "invalid checksum". | #226 |
 | #1985 | Reading v3 images beside RAFS v6 | open | Needs a comparison of cost and benefit. | - |
 | #2102 | Content-defined chunking, and a compression unit larger than the deduplication unit | open | RAFS batch mode packs only single-chunk files (`builder/src/core/node.rs`). Larger units deduplicate and compress better but fetch more per fault, so cold-start numbers come first. | - |

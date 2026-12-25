@@ -372,6 +372,50 @@ loop1      7:1    0  2.4M  0 loop
 
 **Note**: the argument value of image layer id specified in nydus-image CLI should omit `sha256:` prefix.
 
+## Images in the v3 Format
+
+`--fs-version 7` writes the image format of upstream Nydus v3 instead of RAFS. Use it for images that
+upstream's tools have to read. RAFS v6 stays the default. The number is the one such images carry in
+their manifest.
+
+```shell
+# One blob per layer, holding data and metadata and named by its SHA-256
+nydus-image create --fs-version 7 -t targz-rafs --blob-inline-meta -D blobs/ layer1.tar.gz
+nydus-image create --fs-version 7 -t targz-rafs --blob-inline-meta -D blobs/ layer2.tar.zst
+
+# Lowest layer first; the names of the files are the names of the blobs in the bootstrap
+nydus-image merge -B image.boot blobs/<layer 1> blobs/<layer 2>
+
+# Check the metadata, and with -D also the digests of all data
+nydus-image check -D blobs/ image.boot
+nydus-image check blobs/<layer 1>
+
+# Copy what a container reads at start into a blob of its own
+nydus-image optimize -B image.boot --prefetch-files list.json -D blobs/ \
+  --output-blob-dir blobs/ --output-bootstrap optimized.boot
+```
+
+`merge`, `check` and `optimize` recognise the format by the content of their input.
+
+- **Sources**: `dir-rafs`, `tar-rafs` and `targz-rafs`. The tar may be plain or compressed with gzip
+  or zstd.
+- **Metadata file**: `-B FILE` instead of `--blob-inline-meta` also writes the bootstrap of the layer
+  to `FILE`. The blob holds it in both cases.
+- **Layout**: chunks are 2 MiB unless `--chunk-size` says otherwise. Smaller ones are packed into
+  chunk groups of 2 to 8 MiB, which are compressed with `--compressor` (`zstd` by default, `lz4_block`
+  or `none`) when that saves at least 30 %. Digests are BLAKE3 and always present. The EROFS blocks
+  are 4 KiB, on hosts with larger pages as well.
+- **Layers** are stacked by the rules in [Layer apply model](#layer-apply-model), with two
+  differences: `trusted.*` attributes in a tar are left out, as containerd does, and times keep their
+  nanoseconds.
+- **Reproducible**: the same input gives the same bytes. The mode and time of a source directory
+  itself are not part of them.
+- **Not in the format**, and refused by name: encryption, chunk dictionaries, batch chunks, references
+  to the original layers (zran and tarfs), and external blobs.
+- **Not supported**: blobs with native EROFS data (upstream's `erofs-*` compressors), GNU sparse
+  files, and merging layers that already carry merge markers of upstream's `nydus` tool.
+- Other subcommands (`unpack`, `compact`, `export`, `inspect`, `stat`, `chunkdict`) read RAFS only.
+
 ## Check RAFS Filesystem
 
 ### Check and Validate RAFS filesystem metadata
