@@ -268,8 +268,11 @@ def read_tree(root):
     return files
 
 
-def compare(what, root, expected):
-    found = read_tree(root)
+def compare(what, found, expected, whole_seconds=False):
+    """`whole_seconds` leaves out the fraction of times, which RAFS images do not keep."""
+    if whole_seconds:
+        expected, found = ({path: {**f, "mtime": f["mtime"] // 10**9} for path, f in tree.items()}
+                           for tree in (expected, found))
     wrong = [p for p in sorted(expected.keys() | found.keys()) if expected.get(p) != found.get(p)]
     for path in wrong[:10]:
         print(f"{path}:\n  expected {expected.get(path)}\n  found    {found.get(path)}")
@@ -278,7 +281,7 @@ def compare(what, root, expected):
     print(f"ok: {what}: {len(found)} files equal")
 
 
-def mount_in_kernel(work, boot, devices, expected):
+def mount_in_kernel(work, boot, devices, expected, whole_seconds=False):
     loops, mnt = [], os.path.join(work, "mnt")
     os.makedirs(mnt, exist_ok=True)
     try:
@@ -291,7 +294,7 @@ def mount_in_kernel(work, boot, devices, expected):
         options = ",".join(["ro", *(f"device={loop}" for loop in loops[1:])])
         run("mount", "-t", "erofs", "-o", options, loops[0], mnt)
         try:
-            compare("kernel", mnt, expected)
+            compare("kernel", read_tree(mnt), expected, whole_seconds)
         finally:
             run("umount", mnt)
     finally:
@@ -323,7 +326,7 @@ def upstream(work, boot, blob_dir, expected):
                     with open(log.name, encoding="utf-8") as f:
                         sys.exit(f"upstream's {command} did not mount the image\n{f.read()}")
                 time.sleep(0.1)
-            compare(f"upstream {command}", mnt, expected)
+            compare(f"upstream {command}", read_tree(mnt), expected)
         finally:
             if os.path.ismount(mnt):
                 run("umount", mnt)
