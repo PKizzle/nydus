@@ -29,7 +29,7 @@ The following benchmarking results of the Nydus project demonstrate that Nydus i
 
 Eutykos is Greek: εὔτυκος, "ready". Containers are ready to run before their image has fully arrived.
 
-Say **EH-oo-tee-koss**, with "EH-oo" run together quickly (Classical Greek /ěu̯.ty.kos/).
+Say **OY-tee-koss**. To impress a classicist, start with a quick "EH-oo" instead: that is closer to ancient Greek (/ěu̯.ty.kos/).
 
 In Greek, one letter separates it from Εὔτυχος, Eutychus, "fortunate". The Bible tells his story in the New Testament, in the Acts of the Apostles (20:7–12). Paul, an apostle who travelled the ancient world to spread Christianity, was speaking to a gathering late into the night. Young Eutychus, sitting in a window, dozed off, fell from the third storey and was taken up dead. Paul embraced him, and he was led away alive. Eutykos would rather not wait for the end of a long delivery either.
 
