@@ -163,7 +163,7 @@ cuts a release that lets us switch to a version requirement.
   type `mode_t`: 32 bits on Linux, 16 bits on macOS. The vendored copy compares
   as `mode_t` (see the "NYDUS LOCAL PATCH" comment in
   `third_party/nydus-format/src/erofs/dirent.rs`).
-- **Upstream PR/issue status**: **NOT YET FILED.**
+- **Upstream PR/issue status**: https://github.com/dragonflyoss/nydus/pull/2415
 - **Drop trigger**: upstream publishes a release that builds on macOS; bump the
   requirement to it and delete `third_party/nydus-format/` + the
   `[patch.crates-io]` entry.
