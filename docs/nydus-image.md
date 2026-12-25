@@ -107,7 +107,7 @@ including paths eStargz reserves (`stargz.index.json`, `.prefetch.landmark`,
 
 `targz-ref` and `estargz-ref` digest chunks with SHA-256 unless `--digester` names another algorithm
 (`blake3`, `sha256`, `kangarootwelve`); the `*-rafs` types default to BLAKE3, and `estargztoc-ref`
-and `tar-tarfs` always use SHA-256. Releases up to 3.6.6 refuse images with `kangarootwelve`. See
+and `tar-tarfs` always use SHA-256. Releases before 3.8.0 refuse images with `kangarootwelve`. See
 [Chunk digest algorithm](operations.md#chunk-digest-algorithm).
 ```shell
 nydus-image create -t targz-ref \

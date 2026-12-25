@@ -1228,7 +1228,7 @@ pub enum AutoZranDigester {
     Auto,
     Sha256,
     Blake3,
-    /// Releases up to 3.6.6 cannot serve images converted with it.
+    /// Releases before 3.8.0 cannot serve images converted with it.
     KangarooTwelve,
 }
 

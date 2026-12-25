@@ -333,7 +333,7 @@ pub struct ConvertArgs {
     #[arg(long, env = "COMPRESSOR", default_value = "zstd")]
     pub compressor: String,
     /// Chunk digest algorithm. Unset leaves the choice to `nydus-image`: sha256 with
-    /// `--oci-ref`, else blake3. Releases up to 3.6.6 cannot run images with kangarootwelve.
+    /// `--oci-ref`, else blake3. Releases before 3.8.0 cannot run images with kangarootwelve.
     #[arg(long, env = "DIGESTER", value_parser = ["blake3", "sha256", "kangarootwelve"])]
     pub digester: Option<String>,
     #[arg(

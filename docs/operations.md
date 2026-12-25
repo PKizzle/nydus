@@ -505,7 +505,7 @@ algorithm it uses, and no image is converted again because of the setting. Image
 algorithms do not share page cache with each other ("Which images share, and when" in
 [nydus-fanotify.md](nydus-fanotify.md)).
 
-**`kangarootwelve` needs every node on a release that knows it.** Releases up to 3.6.6 refuse
+**`kangarootwelve` needs every node on a release that knows it.** Releases before 3.8.0 refuse
 such an image: `nydus-image` and `nydusd` report an invalid superblock, and their snapshotter runs
 a container on plain overlay when the sidecar for its image, pulled from a peer, uses it. Update
 every node before setting it anywhere, and before running images built with it. After a rollback to
