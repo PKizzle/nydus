@@ -158,11 +158,13 @@ jobs:
       run: |
         D="$RUNNER_TEMP/folio"; mkdir -p "$D"
         bash misc/erofs-folio/demo-image.sh "$D/demo.erofs" 512 4096
-        truncate -s 64M "$D/ext4.img"; mkfs.ext4 -q -F "$D/ext4.img"
-        vng --run "$VMLINUZ" --user root --cpus 2 --memory 1G --rwdir "$RUNNER_TEMP" --exec "
+        # The VMs get no --rwdir: vng serves it over 9p, which can stall an image or log on it for
+        # minutes. The guest keeps those in /var/tmp, a tmpfs, and reports on stdout.
+        vng --run "$VMLINUZ" --user root --cpus 2 --memory 1G --exec "
           set -e
           modprobe erofs
-          mkdir -p /var/tmp/folio && mount -o loop '$D/ext4.img' /var/tmp/folio
+          truncate -s 64M /var/tmp/ext4.img; mkfs.ext4 -q -F /var/tmp/ext4.img
+          mkdir -p /var/tmp/folio && mount -o loop /var/tmp/ext4.img /var/tmp/folio
           '$GITHUB_WORKSPACE/target/release/examples/erofs_folio_probe' /var/tmp/folio '$D/demo.erofs' || true
         " | tee "$D/probe.log"
         bash misc/erofs-folio/expect.sh "$D/probe.log" "$EROFS_FOLIO" image
@@ -191,11 +193,10 @@ jobs:
         SERVICE_TEST_BIN='$SERVICE_TEST_BIN' \\
         STORAGE_TEST_BIN='$STORAGE_TEST_BIN' \\
         MMAP_CAT='$RUNNER_TEMP/mmap-cat' \\
-        IMG='$RUNNER_TEMP/fanotify-ci.img' \\
         bash misc/fanotify/run-all.sh
         EOF
         cat "$RUNNER_TEMP/guest.sh"
-        vng --run "$VMLINUZ" --user root --cpus 4 --memory 6G --rwdir "$RUNNER_TEMP" --exec "bash $RUNNER_TEMP/guest.sh"
+        vng --run "$VMLINUZ" --user root --cpus 4 --memory 6G --exec "bash $RUNNER_TEMP/guest.sh"
     # The production path through containerd: Prepare -> in-process fanotify daemon -> container
     # reads, and the auto-accel lifecycle (misc/fanotify/containerd-e2e.sh), on the 7.3.y LTS
     # kernel. The guest has neither docker nor network, so docker stages the registry storage and
@@ -229,8 +230,6 @@ jobs:
           pull "$img"; docker tag "$img" "localhost:5077/$img"; docker push -q "localhost:5077/$img"
         done
         docker rm -f e2e-registry
-        # The guest writes through virtiofsd, which runs as the runner user.
-        sudo chown -R "$(id -u):$(id -g)" "$E/registry"
     - name: Run the containerd end-to-end test in the VM
       if: ${{ !cancelled() && steps.fetch.outcome == 'success' && steps.e2e-build.outcome == 'success' }}
       run: |
@@ -238,9 +237,11 @@ jobs:
         cat > "$E/guest.sh" <<EOF
         modprobe erofs
         cd '$GITHUB_WORKSPACE'
-        BIN_DIR='$E/bin' REGISTRY_DIR='$E/registry' IMG='$E/containerd.img' bash misc/fanotify/containerd-e2e.sh
+        # The test pushes to the registry, and the guest sees the runner's files read-only.
+        cp -R '$E/registry' /var/tmp/registry
+        BIN_DIR='$E/bin' REGISTRY_DIR=/var/tmp/registry IMG=/var/tmp/containerd.img bash misc/fanotify/containerd-e2e.sh
         EOF
-        vng --run "$VMLINUZ" --user root --cpus 4 --memory 6G --rwdir "$RUNNER_TEMP" --exec "bash $E/guest.sh" \
+        vng --run "$VMLINUZ" --user root --cpus 4 --memory 6G --exec "bash $E/guest.sh" \
           | tee "$E/vm.log"
         grep -qx '==== CONTAINERD E2E: PASS ====' "$E/vm.log"
     # The sanitizer jobs have no >= 6.14 kernel, so the nydus-service tests that need one (the
@@ -269,22 +270,21 @@ jobs:
       if: ${{ matrix.asan && !cancelled() && steps.fetch.outcome == 'success' && steps.asan-build.outcome == 'success' }}
       run: |
         D="$RUNNER_TEMP/asan"; mkdir -p "$D"
-        # The fixtures need pre-content marks, which the shared runner directories lack.
-        truncate -s 2G "$D/ext4.img"; mkfs.ext4 -q -F "$D/ext4.img"
         cat > "$D/guest.sh" <<EOF
         modprobe erofs
-        mkdir -p /var/tmp/asan && mount -o loop '$D/ext4.img' /var/tmp/asan || exit 1
+        # The fixtures need pre-content marks, which tmpfs and the shared runner directories lack.
+        truncate -s 2G /var/tmp/ext4.img; mkfs.ext4 -q -F /var/tmp/ext4.img
+        mkdir -p /var/tmp/asan && mount -o loop /var/tmp/ext4.img /var/tmp/asan || exit 1
         cd '$GITHUB_WORKSPACE/service'
         # Fixture paths come from CARGO_MANIFEST_DIR at run time, which cargo test would set.
         CARGO_MANIFEST_DIR='$GITHUB_WORKSPACE/service' \\
         NYDUS_FANOTIFY_TEST_DIR=/var/tmp/asan TMPDIR=/var/tmp/asan RUST_BACKTRACE=1 \\
         ASAN_OPTIONS=detect_leaks=1 ASAN_SYMBOLIZER_PATH='$ASAN_SYMBOLIZER_PATH' \\
         LSAN_OPTIONS='suppressions=$GITHUB_WORKSPACE/misc/sanitizers/lsan.supp:print_suppressions=0' \\
-          '$ASAN_SERVICE_TEST_BIN' --include-ignored --skip block_nbd:: --test-threads=4 --nocapture > '$D/test.log' 2>&1
-        echo "exit status \$?" >> '$D/test.log'
+          '$ASAN_SERVICE_TEST_BIN' --include-ignored --skip block_nbd:: --test-threads=4 --nocapture 2>&1
+        echo "exit status \$?"
         EOF
-        vng --run "$VMLINUZ" --user root --cpus 4 --memory 6G --rwdir "$RUNNER_TEMP" --exec "bash $D/guest.sh"
-        cat "$D/test.log"
+        vng --run "$VMLINUZ" --user root --cpus 4 --memory 6G --exec "bash $D/guest.sh" | tee "$D/test.log"
         # The kernel-fixture tests are ignored outside this VM, hence --include-ignored (the NBD
         # test needs a module the guest lacks), and --nocapture, without which libtest hides a
         # passing test's SKIP line. ASan exits non-zero on a report; the greps also catch one a

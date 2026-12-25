@@ -45,6 +45,11 @@ use crate::{RAFS_BATCH_SIZE_TO_GAP_SHIFT, RAFS_DEFAULT_CHUNK_SIZE, StorageError,
 
 const DOWNLOAD_META_RETRY_COUNT: u32 = 5;
 const DOWNLOAD_META_RETRY_DELAY: u64 = 400;
+/// The sum of the waits between the attempts. An attempt on a remote backend also waits between
+/// its own retries, so the load ends once this much time has passed, whatever attempts are left:
+/// a read of an unreachable backend fails only after the load gave up.
+const DOWNLOAD_META_RETRY_BUDGET: Duration =
+    Duration::from_millis(DOWNLOAD_META_RETRY_DELAY * ((1 << DOWNLOAD_META_RETRY_COUNT) - 1));
 const RELOAD_META_COOLDOWN: Duration = Duration::from_secs(5);
 const ENCRYPTION_PAGE_SIZE: usize = 4096;
 
@@ -133,6 +138,7 @@ impl FileCacheMeta {
             let spawned = std::thread::Builder::new()
                 .name("blob-meta-loader".to_string())
                 .spawn(move || {
+                    let started = Instant::now();
                     let mut retry = 0;
                     let mut delayer = Delayer::new(
                         DelayType::BackOff,
@@ -151,6 +157,9 @@ impl FileCacheMeta {
                             }
                             Err(e) => {
                                 info!("temporarily failed to get blob.meta, {}", e);
+                                if started.elapsed() >= DOWNLOAD_META_RETRY_BUDGET {
+                                    break;
+                                }
                                 delayer.delay();
                                 retry += 1;
                             }
@@ -1206,25 +1215,18 @@ impl BlobCache for FileCacheEntry {
     }
 
     fn stop_prefetch(&self) -> StorageResult<()> {
-        loop {
-            let val = self.prefetch_state.load(Ordering::Acquire);
-            if val > 0
-                && self
-                    .prefetch_state
-                    .compare_exchange(val, val - 1, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_err()
-            {
-                continue;
-            }
-
-            if val == 0 {
-                warn!("storage: inaccurate prefetch status");
-            }
-            if val == 0 || val == 1 {
-                self.workers.flush_pending_prefetch_requests(&self.blob_id);
-                return Ok(());
-            }
+        let previous =
+            self.prefetch_state
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |val| {
+                    val.checked_sub(1)
+                });
+        match previous {
+            Ok(1) => self.workers.flush_pending_prefetch_requests(&self.blob_id),
+            // Another mount sharing the blob still prefetches.
+            Ok(_) => {}
+            Err(_) => warn!("storage: inaccurate prefetch status"),
         }
+        Ok(())
     }
 
     fn is_prefetch_active(&self) -> bool {
@@ -1712,17 +1714,25 @@ impl BlobObject for FileCacheEntry {
         // and allowing the read would serve its hole. Unreferenced chunks stay unfilled, inside
         // the request too: a large page or a readahead window spans them next to referenced
         // ones, and no file data is read from them (`is_unreferenced`).
-        if let Some(c) = chunks.iter().find(|c| {
+        let mut requested = chunks.iter().filter(|c| {
             c.uncompressed_offset() < end
                 && c.uncompressed_end() > offset
-                && self.expected_chunk_digest(c.as_ref()).is_none()
                 && !self.is_unreferenced(c.as_ref())
-        }) {
+        });
+        if let Some(c) = requested
+            .clone()
+            .find(|c| self.expected_chunk_digest(c.as_ref()).is_none())
+        {
             return Err(StorageError::InvalidData(format!(
                 "blob {} chunk {} has no digest to validate it against",
                 self.blob_id,
                 c.id()
             )));
+        }
+        // The chunks behind the request only widen a fetch it needs anyway: a reader of cached
+        // data must neither wait for them nor fail with them.
+        if requested.all(|c| matches!(self.chunk_map.is_ready(c.as_ref()), Ok(true))) {
+            return Ok(FillOutcome::Ready);
         }
         if let Some(meta) = self.get_blob_meta_info()? {
             chunks = self.strip_ready_chunks(meta, None, chunks);
@@ -3847,15 +3857,15 @@ mod tests {
         drop(meta);
         release.send(()).unwrap();
 
-        // The reader is dropped when the loader ends. That attempt reads the metadata four
-        // times (read_metadata retries three times); a loader that kept going after the
-        // cache was gone would have made its further attempts first.
+        // The reader is dropped when the loader ends. That attempt reads the metadata once; a
+        // loader that kept going after the cache was gone would have made its further attempts
+        // first.
         dropped
             .recv_timeout(Duration::from_secs(60))
             .expect("the loader never ended");
         assert_eq!(
             reads.load(Ordering::SeqCst),
-            4,
+            1,
             "the load kept retrying for a cache that was gone"
         );
     }
@@ -4243,6 +4253,22 @@ mod borrow_tests {
                 );
             }
         }
+    }
+
+    /// Mounts sharing a blob each start its prefetch; one of them stopping leaves it running.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
+    fn prefetch_stops_with_the_last_of_its_users() {
+        let root = TempDir::new().unwrap();
+        let entry = Image::plain(root.path(), "a").entry;
+        entry.start_prefetch().unwrap();
+        entry.start_prefetch().unwrap();
+        entry.stop_prefetch().unwrap();
+        assert!(entry.is_prefetch_active());
+        entry.stop_prefetch().unwrap();
+        assert!(!entry.is_prefetch_active());
+        entry.stop_prefetch().unwrap();
+        assert!(!entry.is_prefetch_active());
     }
 
     #[test]

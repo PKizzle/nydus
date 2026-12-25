@@ -220,10 +220,10 @@ defaultRuntimeClass:
   namespaceSelectorLabel: "nydus.dragonflyoss.io/accelerate"
   namespaceSelectorValue: "true"
 
-# --- Optional turnkey containerd config installer (OFF by default; you said config edits are unsafe)
-# When enabled, a privileged init step writes an ADDITIVE proxy_plugins + nydus runtime handler into
-# the host containerd config and restarts it. Supports k3s (config-v3.toml.tmpl) and vanilla
-# containerd (imports drop-in). Review README before enabling.
+# --- Optional turnkey containerd config installer (off by default)
+# When enabled, a privileged init step registers nydus with the host containerd through a drop-in
+# file, checked with the node's own containerd first, and restarts it (autoRestart). `helm uninstall`
+# removes it again through a pre-delete hook (hostSystemd.uninstall.image). Review README first.
 containerd:
   install:
     enable: false
@@ -232,12 +232,14 @@ containerd:
     # Bottlerocket / EKS-managed / GKE / AKS are detected as NOT installable -> the init prints
     # manual guidance and exits 0 (no crash-loop).
     runtime: auto
-    # Override the auto-detected target template/file (leave empty to auto-derive per distro).
+    # Host paths; leave empty to auto-derive per distro. The templates are only written on k3s and
+    # RKE2 releases whose generated config does not import config-v3.toml.d.
     k3sTemplatePath: ""        # default /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl
     rke2TemplatePath: ""       # default /var/lib/rancher/rke2/agent/etc/containerd/config-v3.toml.tmpl
-    containerdConfigPath: ""   # default /etc/containerd/config.toml
+    containerdConfigPath: ""   # default /etc/containerd/config.toml; must be below /etc
     # Restart the runtime after writing config. SAFETY: off by default (writes config, prints the
-    # restart command). Set autoRestart=true to have the init restart it via nsenter to host PID 1.
+    # restart command). Set autoRestart=true to have the init restart it via nsenter to host PID 1
+    # when the config changed; never in global-default mode.
     autoRestart: false
     # systemd unit to restart; empty -> auto-derive per distro (k3s/k3s-agent, rke2-*, containerd).
     restartUnit: ""

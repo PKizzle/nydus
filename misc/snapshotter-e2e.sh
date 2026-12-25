@@ -15,7 +15,9 @@
 #   2. readiness probe                         (containerd-nydus healthcheck --ready)
 #   3. plain-OCI image: Prepare -> Commit -> Mounts -> runc, no nydus daemon
 #   4. nydus image: mounted through the in-process daemon with FS_DRIVER, and
-#      every file under /bin /lib /sbin /usr reads the same bytes as the OCI image
+#      every file under /bin /lib /sbin /usr reads the same bytes as the OCI image.
+#      With NERDCTL_CONVERT (a nerdctl v2 binary) set, the same for an image that
+#      `nerdctl image convert --nydus` built with our nydus-image
 #   5. AUTO_ACCEL_FIXTURE set: a plain OCI image is converted node-locally;
 #      the next container runs on the auto-accel daemon mount and reads the
 #      same bytes as the first one, which ran on the overlay of its layers;
@@ -30,6 +32,7 @@ readonly REGISTRY_PORT=5077
 readonly FIXTURE_SRC=alpine:3.20
 readonly FIXTURE=localhost:${REGISTRY_PORT}/alpine:3.20
 readonly FIXTURE_NYDUS=localhost:${REGISTRY_PORT}/alpine:nydus-e2e
+readonly FIXTURE_NERDCTL=${NERDCTL_CONVERT:+localhost:${REGISTRY_PORT}/alpine:nerdctl-e2e}
 readonly SYSCTL_SOCKET=/run/containerd-nydus/system.sock
 readonly WORK_DIR=$(mktemp -d /tmp/snapshotter-e2e.XXXXXX)
 readonly SNAPSHOTTER_ROOT=/var/lib/containerd/io.containerd.snapshotter.v1.nydus
@@ -49,7 +52,7 @@ CTR="ctr --address /run/containerd/containerd.sock --namespace $NAMESPACE"
 NERDCTL="nerdctl --namespace $NAMESPACE --snapshotter nydus --insecure-registry"
 
 cleanup() {
-    $NERDCTL rmi -f "$FIXTURE" "$FIXTURE_NYDUS" ${AUTO_ACCEL_FIXTURE:+"$AUTO_ACCEL_FIXTURE"} >/dev/null 2>&1 || true
+    $NERDCTL rmi -f "$FIXTURE" "$FIXTURE_NYDUS" ${FIXTURE_NERDCTL:+"$FIXTURE_NERDCTL"} ${AUTO_ACCEL_FIXTURE:+"$AUTO_ACCEL_FIXTURE"} >/dev/null 2>&1 || true
     rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
@@ -80,7 +83,7 @@ docker_pull_retry() {
 }
 
 if [ -z "${FIXTURES_STAGED:-}" ]; then
-    docker ps --format '{{.Names}}' | grep -q '^e2e-registry$' || {
+    grep -q '^e2e-registry$' <<<"$(docker ps --format '{{.Names}}')" || {
         docker_pull_retry registry:2
         docker run -d --name e2e-registry -p ${REGISTRY_PORT}:5000 registry:2
     }
@@ -93,8 +96,10 @@ timeout 60 sh -c "until curl -sf http://localhost:${REGISTRY_PORT}/v2/; do sleep
 
 # --- 3. plain-OCI path: Prepare/Commit/Mounts loop without any daemon ------
 output=$(timeout 300 $NERDCTL run --rm --net=none "$FIXTURE" sh -c 'echo E2E_OK && cat /etc/alpine-release')
-echo "$output" | grep -q "E2E_OK"
-echo "$output" | grep -q "^3\.20"
+# A here-string, not a pipe: `grep -q` exits at the first match, and the writer's
+# SIGPIPE would fail the script under pipefail.
+grep -q "E2E_OK" <<<"$output"
+grep -q "^3\.20" <<<"$output"
 timeout 300 $NERDCTL run --rm --net=none "$FIXTURE" sh -c "$CHECKSUMS" > "$WORK_DIR/oci.sha256"
 test "$(wc -l < "$WORK_DIR/oci.sha256")" -gt 10
 
@@ -105,26 +110,35 @@ timeout 300 nydusify convert \
     --plain-http \
     --nydus-image /usr/local/bin/nydus-image \
     --work-dir "$WORK_DIR"
-container=$(timeout 300 $NERDCTL run -d --net=none "$FIXTURE_NYDUS" sleep 600)
-# Served through the configured driver: a daemon mount of the expected type,
-# which ignores setuid bits and device nodes in the image.
-daemon_mounts=$(grep -E " $SNAPSHOTTER_ROOT/daemons/[^/ ]+/mnt $FSTYPE " /proc/self/mounts)
-echo "$daemon_mounts"
-for flag in nosuid nodev; do
-    if echo "$daemon_mounts" | awk '{ print "," $4 "," }' | grep -v ",$flag,"; then
-        echo "a daemon mount lacks $flag" >&2
-        exit 1
-    fi
-done
-output=$(timeout 60 $NERDCTL exec "$container" cat /etc/alpine-release)
-echo "$output" | grep -q "^3\.20"
-timeout 300 $NERDCTL exec "$container" sh -c "$CHECKSUMS" > "$WORK_DIR/nydus.sha256"
-diff "$WORK_DIR/oci.sha256" "$WORK_DIR/nydus.sha256"
-$NERDCTL rm -f "$container"
+if [ -n "$FIXTURE_NERDCTL" ]; then
+    timeout 300 "$NERDCTL_CONVERT" --namespace "$NAMESPACE" image convert --nydus --oci \
+        --nydus-builder-path /usr/local/bin/nydus-image "$FIXTURE" "$FIXTURE_NERDCTL"
+    timeout 300 $NERDCTL push "$FIXTURE_NERDCTL"
+    # The run below pulls the image like any other node would.
+    $NERDCTL rmi -f "$FIXTURE_NERDCTL"
+fi
+for image in "$FIXTURE_NYDUS" ${FIXTURE_NERDCTL:+"$FIXTURE_NERDCTL"}; do
+    container=$(timeout 300 $NERDCTL run -d --net=none "$image" sleep 600)
+    # Served through the configured driver: a daemon mount of the expected type,
+    # which ignores setuid bits and device nodes in the image.
+    daemon_mounts=$(grep -E " $SNAPSHOTTER_ROOT/daemons/[^/ ]+/mnt $FSTYPE " /proc/self/mounts)
+    echo "$daemon_mounts"
+    for flag in nosuid nodev; do
+        if echo "$daemon_mounts" | awk '{ print "," $4 "," }' | grep -v ",$flag,"; then
+            echo "a daemon mount lacks $flag" >&2
+            exit 1
+        fi
+    done
+    # Judged by the exit status: `nerdctl exec` can lose the output of a short command.
+    timeout 60 $NERDCTL exec "$container" grep -q "^3\.20" /etc/alpine-release
+    timeout 300 $NERDCTL exec "$container" sh -c "$CHECKSUMS" > "$WORK_DIR/nydus.sha256"
+    diff "$WORK_DIR/oci.sha256" "$WORK_DIR/nydus.sha256"
+    $NERDCTL rm -f "$container"
 
-# The nydus image must have gone through a daemon mount, not the plain
-# overlay path: the supervisor's records list it.
-curl -sf --unix-socket "$SYSCTL_SOCKET" http://localhost/api/v1/daemons/records | grep -q "alpine"
+    # The nydus image must have gone through a daemon mount, not the plain
+    # overlay path: the supervisor's records list it.
+    grep -qF "$image" <<<"$(curl -sf --unix-socket "$SYSCTL_SOCKET" http://localhost/api/v1/daemons/records)"
+done
 
 # --- 5. auto-accel: node-local conversion, then served by a daemon ---------
 if [ -n "${AUTO_ACCEL_FIXTURE:-}" ]; then
@@ -148,8 +162,7 @@ if [ -n "${AUTO_ACCEL_FIXTURE:-}" ]; then
     timeout 300 $NERDCTL exec "$second" sh -c "$CHECKSUMS" > "$WORK_DIR/accel.sha256"
     diff "$WORK_DIR/overlay.sha256" "$WORK_DIR/accel.sha256"
     $NERDCTL rm -f "$first" "$second"
-    # The sidecar outlives its containers. Output is captured before grep
-    # reads it: a `grep -q` that exits early would SIGPIPE ctr under pipefail.
+    # The sidecar outlives its containers.
     grep -Eq "$sidecar" <<<"$($CTR content ls)"
     # The reconciler's sidecar sweep pins a sidecar Image record that lacks
     # CRI's pin label through containerd's Images.Update (the config sets
@@ -164,9 +177,9 @@ if [ -n "${AUTO_ACCEL_FIXTURE:-}" ]; then
     containerd_pid=$(pidof containerd)
     test -n "$containerd_pid"
     containerd_start=$(awk '{ print $22 }' "/proc/$containerd_pid/stat")
-    $CTR images label "$record" io.cri-containerd.pinned=
-    listed=$(grep -F "$record" <<<"$($CTR images ls)")
-    if [[ $listed == *io.cri-containerd.pinned=* ]]; then
+    # Prints the labels its own update left; a later listing may already show the next pin.
+    labels=$($CTR images label "$record" io.cri-containerd.pinned=)
+    if [[ $labels == *io.cri-containerd.pinned=* ]]; then
         echo "the pin label was not stripped from $record" >&2
         exit 1
     fi
@@ -186,7 +199,7 @@ if [ -n "${AUTO_ACCEL_FIXTURE:-}" ]; then
 fi
 
 # --- 6. teardown leaves no residue ------------------------------------------
-$NERDCTL rmi -f "$FIXTURE" "$FIXTURE_NYDUS" ${AUTO_ACCEL_FIXTURE:+"$AUTO_ACCEL_FIXTURE"}
+$NERDCTL rmi -f "$FIXTURE" "$FIXTURE_NYDUS" ${FIXTURE_NERDCTL:+"$FIXTURE_NERDCTL"} ${AUTO_ACCEL_FIXTURE:+"$AUTO_ACCEL_FIXTURE"}
 if $CTR snapshot --snapshotter nydus ls | grep -w Active; then
     echo "leaked active snapshots after image removal" >&2
     exit 1

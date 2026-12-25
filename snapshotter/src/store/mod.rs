@@ -462,7 +462,12 @@ pub struct SnapshotInfo {
     /// Cached `(size, inodes)` of a committed snapshot's diff directory.
     /// Committed snapshots are immutable, so the walk is done at most once;
     /// containerd's CRI asks for every snapshot's usage after each restart.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Records may hold a `usage` field with sizes counted differently: ignored.
+    #[serde(
+        default,
+        rename = "disk_usage",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub usage: Option<(i64, i64)>,
 }
 
@@ -678,12 +683,13 @@ mod tests {
     }
 
     #[test]
-    fn record_without_usage_field_decodes() {
-        let info = decode_snapshot(
-            br#"{"key":"k","parent":null,"kind":"kind_committed","fs_driver":"fusedev","image_ref":null,"created_at":1,"updated_at":2,"labels":{}}"#,
-        )
-        .unwrap();
-        assert_eq!(info.usage, None);
+    fn record_without_a_current_usage_field_decodes() {
+        for record in [
+            &br#"{"key":"k","parent":null,"kind":"kind_committed","fs_driver":"fusedev","image_ref":null,"created_at":1,"updated_at":2,"labels":{}}"#[..],
+            br#"{"key":"k","parent":null,"kind":"kind_committed","fs_driver":"fusedev","image_ref":null,"created_at":1,"updated_at":2,"labels":{},"usage":[10737418240,6]}"#,
+        ] {
+            assert_eq!(decode_snapshot(record).unwrap().usage, None);
+        }
     }
 
     #[test]

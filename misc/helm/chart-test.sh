@@ -101,8 +101,19 @@ if jq -e '.spec.template.spec | has("initContainers")' \
 else
   pass "patch leaves initContainers alone without containerd.install.enable"
 fi
-expect "containerd installer skips the uninstall rollout" host.yaml \
-  'select(.metadata.name == "t-nydus-snapshotter-installer") | .data["install.sh"] | test("HOST_SYSTEMD_ACTION:-}\" = uninstall \\] && exit 0")' true
+render pod-install.yaml --set containerd.install.enable=true
+expect "pod mode with the containerd installer: pre-delete hook" pod-install.yaml \
+  "$JOB | .metadata.annotations[\"helm.sh/hook\"]" pre-delete
+expect "pod mode: the snapshotter runs until the installer is done" pod-install.yaml \
+  "$JOB | .spec.template.spec.initContainers[0].args[-1] | from_json | .spec.updateStrategy.rollingUpdate.maxSurge" 100%
+expect "pod mode: the removal pod starts no second snapshotter" pod-install.yaml \
+  "$JOB | .spec.template.spec.initContainers[0].args[-1] | from_json | .spec.template.spec.containers[0].command | join(\" \")" "sleep infinity"
+if [ "$(yq ea 'select(.metadata.name == "t-nydus-snapshotter-installer") | .data["install.sh"]' "$WORK/host.yaml")" = \
+  "$(cat "$CHART/files/containerd-config.sh")" ]; then
+  pass "containerd installer shipped verbatim"
+else
+  fail "containerd installer differs"
+fi
 
 echo
 if [ "$FAILURES" -gt 0 ]; then echo "FAILED: $FAILURES check(s)"; exit 1; fi

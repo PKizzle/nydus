@@ -10,9 +10,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use nydus_api::ConfigV2;
 use nydus_builder::Tree;
+use nydus_rafs::metadata::chunk::ChunkWrapper;
 use nydus_rafs::metadata::kernel_layout::{LayoutViolation, check_kernel_layout};
 use nydus_rafs::metadata::{RafsSuper, RafsVersion};
-use nydus_storage::device::BlobInfo;
+use nydus_storage::device::{BlobFeatures, BlobInfo};
 use nydus_utils::compress;
 
 pub struct Validator {
@@ -37,8 +38,13 @@ impl Validator {
         let err = "failed to load bootstrap for validator";
         let tree = Tree::from_bootstrap(&self.sb, &mut ()).context(err)?;
 
+        let blobs = self.sb.superblock.get_blob_infos();
         let pre = &mut |t: &Tree| -> Result<()> {
             let node = t.borrow_mut_node();
+            for chunk in &node.chunks {
+                check_chunk_before_meta(&blobs, &chunk.inner)
+                    .with_context(|| format!("{}", node.target().display()))?;
+            }
             if verbosity {
                 outln!("inode: {}", node);
                 for chunk in &node.chunks {
@@ -54,11 +60,7 @@ impl Validator {
             self.check_v6_block_addrs()?;
         }
 
-        Ok((
-            self.sb.superblock.get_blob_infos(),
-            compressor,
-            rafs_version,
-        ))
+        Ok((blobs, compressor, rafs_version))
     }
 
     /// The kernel reads a chunk at `block_addr * block_size` of the device its chunk address
@@ -82,6 +84,29 @@ impl Validator {
         );
         Ok(())
     }
+}
+
+/// A blob holds its chunk data first and its chunk info table behind it, so a table the bootstrap
+/// places in front of a chunk's end cannot be loaded, and no chunk of that blob can be read.
+/// `SEPARATE` blobs keep the table in another blob.
+fn check_chunk_before_meta(blobs: &[Arc<BlobInfo>], chunk: &ChunkWrapper) -> Result<()> {
+    let blob = blobs
+        .get(chunk.blob_index() as usize)
+        .with_context(|| format!("chunk {} names no blob", chunk.id()))?;
+    ensure!(
+        !blob.meta_ci_is_valid()
+            || blob.has_feature(BlobFeatures::SEPARATE)
+            || chunk
+                .compressed_offset()
+                .saturating_add(chunk.compressed_size() as u64)
+                <= blob.meta_ci_offset(),
+        "chunk {} at 0x{:x} of blob {} overlaps the blob's chunk info table at 0x{:x}",
+        chunk.id(),
+        chunk.compressed_offset(),
+        blob.blob_id(),
+        blob.meta_ci_offset()
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -257,5 +282,144 @@ mod tests {
             let err = check_image(&dir, &bootstrap).unwrap_err();
             assert!(format!("{err:#}").contains("past the 1 blocks"), "{err:#}");
         }
+    }
+
+    // Optimizes the image of `build_image` for `patterns`; returns the new bootstrap's path.
+    fn optimize_image(
+        dir: &tempfile::TempDir,
+        bootstrap: &Path,
+        patterns: &[&str],
+    ) -> Result<PathBuf> {
+        use nydus_builder::{
+            ArtifactStorage, BootstrapManager, BuildContext, OptimizePrefetch,
+            generate_prefetch_file_info, update_ctx_from_bootstrap,
+        };
+        use nydus_rafs::metadata::layout::{RafsBlobTable, v6::RafsV6BlobTable};
+        use nydus_storage::factory::BlobFactory;
+
+        let config = create_test_config(dir.path().to_str().unwrap());
+        let backend = BlobFactory::new_backend(config.backend.as_ref().unwrap(), "test")?;
+        let mut ctx = BuildContext {
+            blob_inline_meta: true,
+            ..Default::default()
+        };
+        let sb = update_ctx_from_bootstrap(&mut ctx, config, bootstrap)?;
+        let mut tree = Tree::from_bootstrap(&sb, &mut ())?;
+        let list = dir.path().join("prefetch.json");
+        let files: Vec<_> = patterns
+            .iter()
+            .map(|p| serde_json::json!({"path": p}))
+            .collect();
+        fs::write(
+            &list,
+            serde_json::json!({"version": "v1", "files": files}).to_string(),
+        )?;
+        let optimized = dir.path().join("optimized");
+        let storage = ArtifactStorage::SingleFile(optimized.clone());
+        OptimizePrefetch::generate_prefetch(
+            &mut tree,
+            &mut ctx,
+            &mut BootstrapManager::new(Some(storage), None),
+            &mut RafsBlobTable::V6(RafsV6BlobTable {
+                entries: sb.superblock.get_blob_infos(),
+            }),
+            dir.path().to_path_buf(),
+            generate_prefetch_file_info(&list)?,
+            backend,
+        )?;
+        Ok(optimized)
+    }
+
+    // Reads every file of `bootstrap` through the blob cache, as nydusd does, and compares it with
+    // the source of `build_image`. Returns the number of files with data in the last blob.
+    fn read_back(dir: &tempfile::TempDir, bootstrap: &Path) -> usize {
+        use fuse_backend_rs::file_buf::FileVolatileSlice;
+        use nydus_storage::{device::BlobDevice, factory::BLOB_FACTORY};
+
+        let cache = tempfile::TempDir::new().unwrap();
+        let mut config = (*create_test_config(dir.path().to_str().unwrap())).clone();
+        let file_cache = config.cache.as_mut().unwrap().file_cache.as_mut().unwrap();
+        file_cache.work_dir = cache.path().to_str().unwrap().to_string();
+        let config = Arc::new(config);
+        let (sb, _) = RafsSuper::load_from_file(bootstrap, config.clone(), false).unwrap();
+        let blobs = sb.superblock.get_blob_infos();
+        let device = BlobDevice::new(&config, &blobs, "").unwrap();
+        let mut in_last_blob = 0;
+        Tree::from_bootstrap(&sb, &mut ())
+            .unwrap()
+            .walk_dfs_pre(&mut |t| {
+                let node = t.borrow_mut_node();
+                if !node.is_reg() || node.inode.size() == 0 {
+                    return Ok(());
+                }
+                let inode = sb.get_inode(node.inode.ino(), false).unwrap();
+                let mut data = vec![0u8; inode.size() as usize];
+                let mut read = 0;
+                let ios = inode.alloc_bio_vecs(&device, 0, data.len(), true).unwrap();
+                for mut io in ios {
+                    let index = io.blob_index() as usize;
+                    in_last_blob += (index == blobs.len() - 1) as usize;
+                    let blob = BLOB_FACTORY
+                        .new_blob_cache(&config, &blobs[index], "")
+                        .unwrap();
+                    let left = &mut data[read..];
+                    // SAFETY: the slice covers `left`, which outlives the read.
+                    let buf =
+                        unsafe { FileVolatileSlice::from_raw_ptr(left.as_mut_ptr(), left.len()) };
+                    read += blob.read(&mut io, &[buf]).unwrap();
+                }
+                let source = dir
+                    .path()
+                    .join("src")
+                    .join(node.target().strip_prefix("/")?);
+                assert!(data == fs::read(source)?, "{}", node.target().display());
+                Ok(())
+            })
+            .unwrap();
+        in_last_blob
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
+    fn test_optimized_image_reads_back() {
+        for compressor in [compress::Algorithm::Zstd, compress::Algorithm::None] {
+            // A directory covers the files below it, and naming a file again changes nothing.
+            for (patterns, moved) in [(&["/a", "/b"][..], 2), (&["/b"], 1), (&["/", "/a"], 2)] {
+                let (dir, bootstrap) = build_image(4096, compressor);
+                let optimized = optimize_image(&dir, &bootstrap, patterns).unwrap();
+                check_image(&dir, &optimized).unwrap();
+                assert_eq!(read_back(&dir, &optimized), moved, "{patterns:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
+    fn test_optimize_refuses_an_empty_prefetch_blob() {
+        let (dir, bootstrap) = build_image(4096, compress::Algorithm::Zstd);
+        for patterns in [&["/missing"][..], &["/link"], &[]] {
+            let err = optimize_image(&dir, &bootstrap, patterns).unwrap_err();
+            assert!(err.to_string().contains("no file with data"), "{err:#}");
+        }
+    }
+
+    // The offset of the chunk info table comes only from the bootstrap; a wrong one makes every
+    // chunk of the blob unreadable.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
+    fn test_validator_checks_chunk_info_table_offset() {
+        let (dir, bootstrap) = build_image(4096, compress::Algorithm::Zstd);
+        let config = create_test_config(dir.path().to_str().unwrap());
+        let (sb, _) = RafsSuper::load_from_file(&bootstrap, config, false).unwrap();
+        let offset = sb.superblock.get_blob_infos()[0].meta_ci_offset();
+        let mut data = fs::read(&bootstrap).unwrap();
+        let table = sb.meta.blob_table_offset as usize;
+        let field = (table..data.len() - 8)
+            .find(|&i| data[i..i + 8] == offset.to_le_bytes())
+            .unwrap();
+        data[field..field + 8].copy_from_slice(&0u64.to_le_bytes());
+        fs::write(&bootstrap, data).unwrap();
+        let err = check_image(&dir, &bootstrap).unwrap_err();
+        assert!(format!("{err:#}").contains("chunk info table"), "{err:#}");
     }
 }

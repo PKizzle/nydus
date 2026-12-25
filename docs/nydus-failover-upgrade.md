@@ -80,6 +80,10 @@ Because nydusd is in-process, upgrading nydusd **is** upgrading the snapshotter:
 With the fd store armed, running containers keep their mounts across the restart; the new binary
 adopts them via `restore_from_store`. This replaces the old "hot upgrade nydusd" flow entirely.
 
+A read in flight on a FUSE mount when the old process stops is answered by the new one. This needs
+Linux >= 6.9 (`FUSE_NOTIFY_RESEND`): on older kernels such a read stays blocked, and the snapshotter
+logs a warning at every FUSE takeover.
+
 When a fanotify takeover fails (the saved state is missing or cannot be decoded, for example after
 a rollback, or the daemon does not reach RUNNING in time), the snapshotter logs `fanotify takeover
 failed; denying its reads until the record rebuild` and keeps the parked group open, answering its

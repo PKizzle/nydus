@@ -81,6 +81,9 @@ pub struct Reconciler {
     refcount_recon: Option<Arc<crate::overlay::OverlayEngine>>,
     /// Receives the disk usage each slow pass measures; `None` disables the measurement.
     disk_metrics: Option<Arc<SnapshotterMetrics>>,
+    /// Snapshot directories from before this boot that had no record at startup
+    /// (`OverlayEngine::leftover_dirs`).
+    leftover_dirs: HashSet<String>,
     /// Slugs the last mount-health pass found dead, so each one is logged
     /// when it dies and when it recovers rather than on every tick.
     dead_mounts: std::sync::Mutex<HashSet<String>>,
@@ -123,6 +126,7 @@ impl Reconciler {
             mount_probe_timeout: None,
             refcount_recon: None,
             disk_metrics: None,
+            leftover_dirs: HashSet::new(),
             dead_mounts: std::sync::Mutex::new(HashSet::new()),
             retained_sizes: std::sync::Mutex::new(HashMap::new()),
             kept_live_sidecars: std::sync::Mutex::new(HashSet::new()),
@@ -133,7 +137,8 @@ impl Reconciler {
     }
 
     /// Reconcile daemon refcounts against the snapshot store on the slow
-    /// cadence, resolving holders with the same logic `remove()` uses.
+    /// cadence, resolving holders with the same logic `remove()` uses, and
+    /// delete the directories of removed snapshots every tick.
     pub fn with_refcount_recon(mut self, overlay: Arc<crate::overlay::OverlayEngine>) -> Self {
         self.refcount_recon = Some(overlay);
         self
@@ -142,6 +147,13 @@ impl Reconciler {
     /// Measure the disk usage by category on the slow cadence, into `metrics`.
     pub fn with_disk_metrics(mut self, metrics: Arc<SnapshotterMetrics>) -> Self {
         self.disk_metrics = Some(metrics);
+        self
+    }
+
+    /// Also delete `dirs`, found by `OverlayEngine::leftover_dirs`, with the
+    /// engine of [`Self::with_refcount_recon`].
+    pub fn with_leftover_dirs(mut self, dirs: HashSet<String>) -> Self {
+        self.leftover_dirs = dirs;
         self
     }
 
@@ -263,6 +275,9 @@ impl Reconciler {
 
         // 2. Check for orphan overlay mounts under the snapshots root.
         note("orphan mounts", self.check_orphan_mounts().await);
+
+        // 2b. Finish interrupted snapshot removals and drop leftover directories.
+        note("snapshot dirs", self.check_snapshot_dirs().await);
 
         let run_slow = {
             let mut last = self.last_slow_pass.lock().unwrap();
@@ -869,14 +884,26 @@ impl Reconciler {
         Ok(())
     }
 
+    /// Delete the snapshot directories no record stands for (`OverlayEngine::sweep_dirs`).
+    async fn check_snapshot_dirs(&self) -> Result<()> {
+        let Some(overlay) = self.refcount_recon.clone() else {
+            return Ok(());
+        };
+        let store = self.store.clone();
+        let leftovers = self.leftover_dirs.clone();
+        let deleted = blocking::unblock(move || overlay.sweep_dirs(&store, &leftovers)).await?;
+        if deleted > 0 {
+            info!(deleted, "recon: snapshot dir sweep completed");
+        }
+        Ok(())
+    }
+
     /// Sweep `{root}/l/` short links whose snapshot directory is gone.
     ///
     /// `OverlayEngine::remove` unlinks a snapshot's short link best-effort:
-    /// aborting a removal over a derived symlink would strand the snapshot
-    /// DIRECTORY, whose name is the committed chain id, and `commit` refuses a
-    /// destination that already exists -- so the layer could never be pulled
-    /// again. The cost of that choice is a link that can outlive its snapshot,
-    /// which this reclaims. It also clears the only lasting form of an FNV
+    /// the snapshot is gone by then, so a derived symlink must not fail the
+    /// removal. The cost of that choice is a link that can outlive its
+    /// snapshot, which this reclaims. It also clears the only lasting form of an FNV
     /// short-name collision: a stale link that would otherwise make a
     /// colliding key's mounts fail until an operator intervened.
     async fn check_orphan_short_links(&self) -> Result<()> {

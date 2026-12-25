@@ -168,12 +168,13 @@ fn respond(resp: request::Response, catch_status: bool) -> RegistryResult<reques
     if !catch_status || is_success_status(resp.status()) {
         Ok(resp)
     } else {
+        let status = resp.status();
         let msg = resp
             .text()
             .unwrap_or_else(|e| format!("failed to read response body: {}", e));
-        Err(RegistryBackendError::Request(
-            ConnectionError::ErrorWithMsg(msg),
-        ))
+        Err(RegistryBackendError::Request(ConnectionError::from_status(
+            status, msg,
+        )))
     }
 }
 
@@ -1007,7 +1008,13 @@ impl RegistryReader {
         let range = format!("bytes={}-{}", offset, end_at);
         headers.insert("Range", range.parse().unwrap());
 
-        let cached_redirect = self.state.cached_redirect.get(&self.blob_id);
+        // The second pass must ask the registry: a link another reader cached meanwhile may be
+        // dead too, and its 404 would fail the read as the registry's own answer.
+        let cached_redirect = self
+            .state
+            .cached_redirect
+            .get(&self.blob_id)
+            .filter(|_| allow_retry);
 
         if let Some(cached_redirect) = cached_redirect {
             // Hot path: the cached redirect is the final blob URL, so stream the
@@ -1037,7 +1044,7 @@ impl RegistryReader {
                 }
                 Err(_) => None,
             };
-            if let Some(reason) = dead.filter(|_| allow_retry) {
+            if let Some(reason) = dead {
                 warn!(
                     "The redirected link has expired: {}, {}, will retry read",
                     redact_url(&cached_redirect),
@@ -3306,6 +3313,45 @@ mod tests {
             requests[1..].iter().all(|l| l.contains("/kept-link/blob")),
             "the cached link is reused, not resolved again: {requests:?}"
         );
+    }
+
+    /// A 404 from the origin is final. A 403 may be an expired link, and a proxy's 404 says
+    /// nothing about the origin, so both are retried.
+    #[cfg(feature = "backend-registry")]
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support io_uring")]
+    fn test_read_does_not_retry_a_blob_the_origin_does_not_have() {
+        for (status, via_proxy, attempts) in [
+            ("404 Not Found", false, 1),
+            ("403 Forbidden", false, 2),
+            ("404 Not Found", true, 2),
+        ] {
+            let (addr, seen, shutdown) = serve_sequence(vec![
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/5\r\n\
+                 Content-Length: 5\r\nConnection: close\r\n\r\nabcde"
+                    .to_string(),
+            ]);
+            let mut config = RegistryConfig {
+                scheme: "http".to_string(),
+                host: addr.to_string(),
+                repo: "library/test".to_string(),
+                timeout: 5,
+                connect_timeout: 5,
+                ..Default::default()
+            };
+            if via_proxy {
+                config.proxy.url = format!("http://{addr}");
+            }
+            let id = format!("test-final-404-{status}-{via_proxy}");
+            let registry = Registry::new(&config, Some(&id)).unwrap();
+            let reader = registry.get_reader("sha256:abc").unwrap();
+            let read = reader.read(&mut [0u8; 5], 0);
+            shutdown.store(true, Ordering::Relaxed);
+
+            assert_eq!(read.is_ok(), attempts == 2, "{status}: {read:?}");
+            assert_eq!(seen.lock().unwrap().len(), attempts, "{status}");
+        }
     }
 
     /// An error response whose body stops arriving must not hang the read, and must still

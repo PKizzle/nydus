@@ -1423,6 +1423,40 @@ mod tests {
         });
     }
 
+    /// The batch window only widens a fill the range needs: a cached range is ready at once,
+    /// whatever follows it in the window.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support readahead")]
+    fn a_cached_range_does_not_wait_for_the_chunks_behind_it() {
+        use nydus_storage::device::FillOutcome;
+
+        let (blob, _tmp) = create_fixture_blob("fanotify", SMALL_FILES_BLOB, SMALL_FILES_BOOT);
+        blob.blob()
+            .add_chunk_digests(&boot_digests(SMALL_FILES_BOOT))
+            .unwrap();
+        let first = blob.blob().get_chunk_info(0).unwrap();
+        blob.blob()
+            .get_chunk_map()
+            .set_ready_and_clear_pending(first.as_ref())
+            .unwrap();
+        let obj = blob.blob().get_blob_object().unwrap();
+        let len = first.uncompressed_size() as u64;
+        assert_eq!(
+            obj.fetch_range_uncompressed(0, len).unwrap(),
+            FillOutcome::Ready
+        );
+        assert!(!is_ready(&blob, 1));
+
+        // A range missing a chunk is fetched together with the rest of its window.
+        let second = blob.blob().get_chunk_info(1).unwrap();
+        assert!(matches!(
+            obj.fetch_range_uncompressed(0, second.uncompressed_offset() + 1)
+                .unwrap(),
+            FillOutcome::Filled { .. }
+        ));
+        assert!(is_ready(&blob, 2));
+    }
+
     /// The bytes a fill reports are those it read from the backend: a cached chunk between
     /// missing ones is read with them.
     #[test]

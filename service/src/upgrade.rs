@@ -676,13 +676,13 @@ pub mod fusedev_upgrade {
             let fuse_svc = svc.as_any().downcast_ref::<FusedevFsService>().unwrap();
             fuse_svc.session.lock().unwrap().set_fuse_file(f);
 
-            // Drain fuse requests. Best-effort: the drain only pre-answers
-            // requests already queued on the old connection; on kernels
-            // without the fusectl abort node it fails with ENOENT, and the
-            // takeover replays those requests anyway. Not worth a warning
-            // (this fires on every takeover on 6.14+/7.x fleets).
+            // The kernel keeps every request the predecessor read and never answered. With
+            // `Resend` it queues them again, for the workers started after this restore, under
+            // a new id: a late answer of the predecessor is refused. Kernels before 6.9 cannot,
+            // and ending those requests otherwise means ending the connection, which takes the
+            // mount from every other reader.
             if let Err(e) = fuse_svc.drain_fuse_requests() {
-                debug!("fuse request drain skipped (best-effort): {}", e);
+                warn!("FUSE requests in flight at the takeover, if any, stay unanswered: {e}");
             }
         }
 
