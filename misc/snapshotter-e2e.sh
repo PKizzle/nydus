@@ -4,11 +4,13 @@
 # proxy plugin registered, the Rust snapshotter as a systemd service
 # (config: misc/performance/snapshotter_config.toml — one fs driver pinned, sysctl
 # socket /run/containerd-nydus/system.sock, plain-http registry backend), and
-# nerdctl 1.7.x + CNI installed. FS_DRIVER names the one fs driver that config
-# lists (fusedev, blockdev, tarfs or fanotify; default fusedev); step 4 checks
-# the image is served through it. misc/fanotify/containerd-e2e.sh runs it
-# without systemd or docker (FIXTURES_STAGED, SNAPSHOTTER_PID) with the
-# fanotify driver and auto-accel on (AUTO_ACCEL_FIXTURE).
+# nerdctl 1.7.x + CNI installed. misc/use-containerd.sh switches to another
+# containerd version, with the config the Helm chart writes. FS_DRIVER names
+# the one fs driver the snapshotter config lists (fusedev, blockdev, tarfs or
+# fanotify; default fusedev); step 4 checks the image is served through it.
+# misc/fanotify/containerd-e2e.sh runs it without systemd or docker
+# (FIXTURES_STAGED, SNAPSHOTTER_PID) with the fanotify driver and auto-accel on
+# (AUTO_ACCEL_FIXTURE).
 #
 # Covered here:
 #   1. proxy-plugin dial + Stat/List           (ctr snapshot ls)
