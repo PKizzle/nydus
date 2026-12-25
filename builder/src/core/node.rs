@@ -151,6 +151,9 @@ pub struct Node {
     pub inode: InodeWrapper,
     /// Chunks info list of regular file
     pub chunks: Vec<NodeChunk>,
+    /// Chunks of a regular file in a v3 image, which has no use for `chunks`. Shared by the names
+    /// of one inode.
+    pub v3_chunks: Arc<crate::v3::FileChunks>,
     /// Layer index where node is located.
     pub layer_idx: u16,
     /// Overlay type for layered build
@@ -202,6 +205,7 @@ impl Node {
             overlay: Overlay::UpperAddition,
             inode,
             chunks: Vec::new(),
+            v3_chunks: Arc::default(),
             layer_idx,
             v6_offset: 0,
             v6_dirents: Vec::<(u64, OsString, u32)>::new(),
@@ -753,6 +757,7 @@ impl Node {
             overlay,
             inode: InodeWrapper::new(version),
             chunks: Vec::new(),
+            v3_chunks: Arc::default(),
             v6_datalayout: EROFS_INODE_FLAT_PLAIN,
             v6_compact_inode: false,
             v6_offset: 0,

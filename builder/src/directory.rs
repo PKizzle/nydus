@@ -158,6 +158,26 @@ impl DirectoryBuilder {
         Ok((tree, external_tree))
     }
 
+    /// Build the tree of a v3 layer and store its files in `data`.
+    pub(crate) fn build_v3_tree(
+        &mut self,
+        ctx: &mut BuildContext,
+        data: &mut crate::v3::LayerData,
+    ) -> Result<Tree> {
+        // Any layer but the lowest keeps its whiteouts for the merge.
+        let (tree, _) = self.build_tree(ctx, 1)?;
+        {
+            // The source directory itself is no part of the content: its mode and time say how
+            // and when it was made, and would make each build of the same files differ.
+            let mut root = tree.borrow_mut_node();
+            root.inode.set_mode(crate::mode_bits(libc::S_IFDIR) | 0o755);
+            root.inode.set_mtime(0);
+            root.inode.set_mtime_nsec(0);
+        }
+        crate::v3::write_directory_files(&tree, data)?;
+        Ok(tree)
+    }
+
     fn one_build(
         &mut self,
         ctx: &mut BuildContext,

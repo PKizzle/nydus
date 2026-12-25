@@ -21,7 +21,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use tar::{EntryType, Header};
@@ -66,6 +66,7 @@ enum TarReader {
     TarGzBufReader(Box<ZlibDecoder<BufReader<File>>>),
     ZranReader(ZranReader<File>),
     ZstdFrameReader(ZstdFrameReader<File>),
+    Zstd(Box<zstd::Decoder<'static, BufReader<File>>>),
 }
 
 impl Read for TarReader {
@@ -79,6 +80,7 @@ impl Read for TarReader {
             TarReader::TarGzBufReader(b) => b.read(buf),
             TarReader::ZranReader(f) => f.read(buf),
             TarReader::ZstdFrameReader(f) => f.read(buf),
+            TarReader::Zstd(f) => f.read(buf),
         }
     }
 }
@@ -145,6 +147,8 @@ struct TarballTreeBuilder<'a> {
     blob_writer: &'a mut dyn Artifact,
     buf: Vec<u8>,
     builder: TarBuilder,
+    /// Takes the file data when the tree is for a v3 layer, `blob_writer` is unused then.
+    v3: Option<&'a mut crate::v3::LayerData>,
 }
 
 impl<'a> TarballTreeBuilder<'a> {
@@ -164,6 +168,7 @@ impl<'a> TarballTreeBuilder<'a> {
             buf: Vec::new(),
             blob_writer,
             builder,
+            v3: None,
         }
     }
 
@@ -215,8 +220,8 @@ impl<'a> TarballTreeBuilder<'a> {
             ConversionType::EStargzToRafs
             | ConversionType::TargzToRafs
             | ConversionType::TarToRafs => match Self::detect_compression_algo(file)? {
-                (CompressionType::Zstd, _) => {
-                    bail!("tarball: zstd input is supported for ref conversions only")
+                (CompressionType::Zstd, buf_reader) => {
+                    TarReader::Zstd(Box::new(zstd::Decoder::with_buffer(buf_reader)?))
                 }
                 (CompressionType::Gzip, buf_reader) => {
                     if is_file {
@@ -362,6 +367,17 @@ impl<'a> TarballTreeBuilder<'a> {
         let mut mode = Self::get_mode(header)?;
         let (mut uid, mut gid) = Self::get_uid_gid(self.ctx, entry)?;
         let mut mtime = header.mtime().unwrap_or_default();
+        let mut mtime_nsec = 0;
+        if self.v3.is_some() {
+            let pax = entry.pax.iter().rev().find(|(key, _)| key == b"mtime");
+            if let Some((_, value)) = pax {
+                (mtime, mtime_nsec) = parse_pax_mtime(value).with_context(|| {
+                    format!("tarball: mtime {} of {}", show(value), path.display())
+                })?;
+            } else if mtime > i64::MAX as u64 {
+                mtime = 0;
+            }
+        }
         let mut flags = match self.ctx.fs_version {
             RafsVersion::V5 => RafsInodeFlags::default(),
             RafsVersion::V6 => RafsInodeFlags::default(),
@@ -420,6 +436,10 @@ impl<'a> TarballTreeBuilder<'a> {
         let mut xattrs = RafsXAttrs::new();
         for (key, value) in &entry.pax {
             if let Some(x_key) = key.strip_prefix(b"SCHILY.xattr.") {
+                // containerd refuses these from an archive: overlayfs acts on `trusted.overlay.*`.
+                if self.v3.is_some() && x_key.starts_with(b"trusted.") {
+                    continue;
+                }
                 xattrs.add(OsStr::from_bytes(x_key).to_os_string(), value.clone())?;
             }
         }
@@ -459,6 +479,7 @@ impl<'a> TarballTreeBuilder<'a> {
                 uid = tmp_node.inode.uid();
                 gid = tmp_node.inode.gid();
                 mtime = tmp_node.inode.mtime();
+                mtime_nsec = tmp_node.inode.mtime_nsec();
                 tmp_node.inode.ino()
             } else if tmp_node.is_dir() {
                 bail!(
@@ -486,6 +507,7 @@ impl<'a> TarballTreeBuilder<'a> {
                 uid = tmp_node.inode.uid();
                 gid = tmp_node.inode.gid();
                 mtime = tmp_node.inode.mtime();
+                mtime_nsec = tmp_node.inode.mtime_nsec();
                 rdev = tmp_node.inode.rdev();
                 file_size = tmp_node.inode.size();
                 symlink = tmp_node.info.symlink.clone();
@@ -494,7 +516,12 @@ impl<'a> TarballTreeBuilder<'a> {
                 if tmp_node.is_symlink() {
                     flags |= RafsInodeFlags::SYMLINK;
                 }
-                self.builder.next_ino()
+                if self.v3.is_some() {
+                    // The v3 writer gives the names of any inode but a directory one inode.
+                    tmp_node.inode.ino()
+                } else {
+                    self.builder.next_ino()
+                }
             }
         } else {
             self.builder.next_ino()
@@ -519,7 +546,7 @@ impl<'a> TarballTreeBuilder<'a> {
                 i_symlink_size: symlink_size,
                 i_rdev: rdev,
                 i_mtime: mtime,
-                i_mtime_nsec: 0,
+                i_mtime_nsec: mtime_nsec,
                 i_reserved: [0; 8],
             }),
             RafsVersion::V6 => InodeWrapper::V6(RafsV6Inode {
@@ -537,7 +564,7 @@ impl<'a> TarballTreeBuilder<'a> {
                 i_symlink_size: symlink_size,
                 i_rdev: rdev,
                 i_mtime: mtime,
-                i_mtime_nsec: 0,
+                i_mtime_nsec: mtime_nsec,
             }),
         };
         inode.set_has_xattr(!xattrs.is_empty());
@@ -571,11 +598,19 @@ impl<'a> TarballTreeBuilder<'a> {
             node.inode.set_size(n.inode.size());
             node.inode.set_child_count(n.inode.child_count());
             node.chunks = n.chunks.clone();
+            node.v3_chunks = n.v3_chunks.clone();
             // All names of a hardlink share a single inode, and for RAFS v6 they literally share
             // its on-disk region, whose size was reserved from the target. The xattrs must
             // therefore stay identical to the target's, even if the hardlink entry recorded
             // xattrs of its own.
             node.set_xattr(n.info.xattrs.clone());
+        } else if let Some(v3) = &mut self.v3 {
+            if entry_type.is_file() {
+                node.v3_chunks = Arc::new(
+                    v3.write_file(data, file_size)
+                        .with_context(|| format!("tarball: store {}", path.display()))?,
+                );
+            }
         } else {
             node.dump_node_data_with_reader(
                 self.ctx,
@@ -670,6 +705,41 @@ impl<'a> TarballTreeBuilder<'a> {
             Ok((CompressionType::None, buf_reader))
         }
     }
+}
+
+/// Builds the tree of a v3 layer from a tar, plain or compressed with gzip or zstd, and stores
+/// its files in `data`.
+pub(crate) fn build_v3_tree(
+    ctx: &mut BuildContext,
+    data: &mut crate::v3::LayerData,
+) -> Result<Tree> {
+    let mut blob_mgr = BlobManager::new(ctx.digester, false);
+    let mut blob_writer = NoopArtifactWriter::default();
+    // Whiteouts stay in the tree for the merge.
+    let mut builder =
+        TarballTreeBuilder::new(ctx.conversion_type, ctx, &mut blob_mgr, &mut blob_writer, 1);
+    builder.v3 = Some(data);
+    builder.build_tree()
+}
+
+/// Parses `<seconds>[.<fraction>]`, cutting the fraction to nanoseconds. As containerd does when
+/// it applies a layer, a time before 1970 becomes 0.
+fn parse_pax_mtime(value: &[u8]) -> Result<(u64, u32)> {
+    let value = std::str::from_utf8(value)?;
+    let (secs, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let secs: i64 = secs.parse()?;
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("malformed fraction");
+    }
+    if value.starts_with('-') {
+        return Ok((0, 0));
+    }
+    let nsec = fraction
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(9)
+        .fold(0, |nsec, digit| nsec * 10 + u32::from(digit - b'0'));
+    Ok((secs as u64, nsec))
 }
 
 /// Most symlinks followed while resolving one member name, as in continuity's `fs.RootPath`.
@@ -863,8 +933,6 @@ impl Builder for TarballBuilder {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     use crate::attributes::Attributes;
     use crate::{ArtifactStorage, Bootstrap, BootstrapContext, Features, Prefetch, WhiteoutSpec};
