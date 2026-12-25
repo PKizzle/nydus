@@ -400,18 +400,15 @@ impl<'a> MetadataTreeBuilder<'a> {
         {
             inode.set_implicit_dir(true);
         }
-        let source = PathBuf::from("/");
-        let target = Node::generate_target(&path, &source);
         let info = NodeInfo {
             explicit_uidgid: rs.meta.explicit_uidgid(),
             src_ino: inode.ino(),
             src_dev,
             rdev,
             path,
-            source,
-            target,
-            // Serves only to insert new nodes into a tree, and `Node::name` works without it.
-            // Large images have so many nodes that it would be a good part of the tree's memory.
+            source: PathBuf::from("/"),
+            // Both follow from `path`, and would be a good part of a large image's tree.
+            target: PathBuf::new(),
             target_vec: Vec::new(),
             symlink,
             xattrs,

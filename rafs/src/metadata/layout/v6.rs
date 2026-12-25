@@ -2519,8 +2519,7 @@ impl RafsXAttrs {
 
     /// Set the page cache sharing fingerprint stored under [`RAFSV6_ISHARE_XATTR_NAME`].
     pub fn set_ishare_fingerprint(&mut self, value: Vec<u8>) {
-        self.pairs
-            .insert(OsString::from(RAFSV6_ISHARE_XATTR_NAME), value);
+        self.insert(OsString::from(RAFSV6_ISHARE_XATTR_NAME), value);
     }
 
     fn match_prefix(key: &OsStr) -> RafsResult<(u8, usize)> {
