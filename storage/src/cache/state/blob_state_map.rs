@@ -310,6 +310,10 @@ impl RangeMap for BlobStateMap<IndexedChunkMap, u32> {
         self.c.adopt_boot(boot, forget_untrusted)
     }
 
+    fn forget_ready(&self) -> StorageResult<()> {
+        self.c.forget_ready()
+    }
+
     fn mark_unsealed(&self) -> StorageResult<()> {
         self.c.mark_unsealed()
     }

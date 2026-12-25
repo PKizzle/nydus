@@ -99,6 +99,10 @@ impl RangeMap for IndexedChunkMap {
         self.map.adopt_boot(boot, forget_untrusted)
     }
 
+    fn forget_ready(&self) -> StorageResult<()> {
+        self.map.forget_ready()
+    }
+
     fn mark_unsealed(&self) -> StorageResult<()> {
         self.map.mark_unsealed()
     }

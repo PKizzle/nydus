@@ -10,7 +10,7 @@
 //! on the in-kernel fscache system.
 
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read};
 use std::mem::ManuallyDrop;
 #[cfg(feature = "dedup")]
@@ -41,7 +41,10 @@ use crate::device::{
 };
 use crate::meta::{BlobCompressionContextInfo, BlobMetaChunk, MetaResult};
 use crate::utils::{AlignedBuf, MemSliceCursor, alloc_buf, copyv, readv};
-use crate::{RAFS_BATCH_SIZE_TO_GAP_SHIFT, RAFS_DEFAULT_CHUNK_SIZE, StorageError, StorageResult};
+use crate::{
+    RAFS_BATCH_SIZE_TO_GAP_SHIFT, RAFS_DEFAULT_CHUNK_SIZE, RAFS_MAX_CHUNK_SIZE, StorageError,
+    StorageResult,
+};
 
 const DOWNLOAD_META_RETRY_COUNT: u32 = 5;
 const DOWNLOAD_META_RETRY_DELAY: u64 = 400;
@@ -390,8 +393,11 @@ fn punch_hole(_file: &File, _offset: u64, _len: u64) -> std::io::Result<()> {
 ///
 /// The digests are persisted next to the cache file, so that every later bootstrap, in this
 /// daemon or the next, is held to the digest a ready chunk was validated against: one that names
-/// another digest for a ready chunk is refused rather than served bytes it does not describe. A
-/// chunk that is not ready binds nothing, so a later bootstrap may replace its digest. Extents
+/// another digest for a ready chunk is refused rather than served bytes it does not describe,
+/// unless it names it by another algorithm; then the ready chunks are forgotten and checked again
+/// ([`FileCacheEntry::add_chunk_digests`]). A chunk that is not ready binds nothing, so a later
+/// bootstrap may replace its digest. Either needs a cache no other opener uses: all openers share
+/// the ready bits, which vouch for one digest per chunk. Extents
 /// are kept in memory only: a chunk is validated only while a bootstrap of this daemon
 /// references it, and only if the blob meta places it where that bootstrap does.
 ///
@@ -400,6 +406,8 @@ fn punch_hole(_file: &File, _offset: u64, _len: u64) -> std::io::Result<()> {
 pub(crate) struct BootstrapDigests {
     path: String,
     table: RwLock<DigestTable>,
+    /// The data file, locked shared while this opener may rely on the recorded digests.
+    in_use: File,
 }
 
 const DIGESTS_MAGIC: &[u8; 8] = b"NYDDGST1";
@@ -414,10 +422,22 @@ struct DigestTable {
 }
 
 impl BootstrapDigests {
-    /// Load the digests persisted at `path` for a blob of `chunk_count` chunks. The flag tells
-    /// whether there were any: without them, nothing records what the cached data was checked
+    /// Load the digests persisted next to `data_file` for a blob of `chunk_count` chunks. The flag
+    /// tells whether there were any: without them, nothing records what the cached data was checked
     /// against. A file that fails its own checksum is discarded, as if there were none.
-    pub(crate) fn open(path: String, chunk_count: usize) -> StorageResult<(Self, bool)> {
+    pub(crate) fn open(data_file: &str, chunk_count: usize) -> StorageResult<(Self, bool)> {
+        // A descriptor of its own: the fanotify handler replaces the cache's, which would drop
+        // the lock. Taken before the digests are read, so nobody replaces them afterwards.
+        let in_use = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(data_file)
+            .map_err(|e| StorageError::cache_io("open the blob data file", e))?;
+        in_use
+            .lock_shared()
+            .map_err(|e| StorageError::cache_io("lock the blob data file", e))?;
+        let path = format!("{data_file}.digests");
         let data = match std::fs::read(&path) {
             Ok(data) => Self::decode(&data, chunk_count).or_else(|| {
                 warn!("chunk digest file {path} is corrupt or for another blob; discarding it");
@@ -435,6 +455,7 @@ impl BootstrapDigests {
             BootstrapDigests {
                 path,
                 table: RwLock::new(table),
+                in_use,
             },
             found,
         ))
@@ -500,6 +521,50 @@ impl BootstrapDigests {
                 .extents
                 .get(index as usize)
                 .is_none_or(Option::is_none)
+    }
+
+    /// The first chunk `is_ready` reports whose recorded digest `entries` would replace, with
+    /// that digest.
+    fn first_replaced(
+        &self,
+        entries: &[Option<ChunkDigestEntry>],
+        is_ready: &dyn Fn(u32) -> bool,
+    ) -> Option<(ChunkDigestEntry, RafsDigest)> {
+        let table = self.table.read().unwrap();
+        entries
+            .iter()
+            .zip(&table.digests)
+            .enumerate()
+            .find_map(|(index, pair)| match pair {
+                (Some(entry), Some(known)) if entry.digest != *known && is_ready(index as u32) => {
+                    Some((*entry, *known))
+                }
+                _ => None,
+            })
+    }
+
+    /// Whether no bootstrap of this daemon has supplied digests.
+    fn is_unused(&self) -> bool {
+        self.table.read().unwrap().extents.is_empty()
+    }
+
+    /// Run `f` while no other opener, in this process or another, uses the cache; fail if one does.
+    fn while_alone(&self, f: impl FnOnce() -> StorageResult<()>) -> StorageResult<()> {
+        let res = match self.in_use.try_lock() {
+            Ok(()) => f(),
+            Err(TryLockError::WouldBlock) => Err(StorageError::InvalidData(format!(
+                "{}: the bootstrap names other chunk digests than the ones in use",
+                self.path
+            ))),
+            Err(TryLockError::Error(e)) => {
+                Err(StorageError::cache_io("lock the blob data file", e))
+            }
+        };
+        // A failed conversion drops the shared lock too, so it is taken again either way.
+        self.in_use
+            .lock_shared()
+            .map_err(|e| StorageError::cache_io("lock the blob data file", e))?;
+        res
     }
 
     /// Add `entries`, refusing all of them if one contradicts the digest or extent recorded for
@@ -1183,7 +1248,35 @@ impl BlobCache for FileCacheEntry {
         let map = self.chunk_map.as_range_map();
         let is_ready =
             |index: u32| map.is_some_and(|m| !matches!(m.is_range_ready(index, 1), Ok(false)));
-        table.merge(&self.blob_id, digests, &is_ready)
+        if table.first_replaced(digests, &|_| true).is_none() {
+            return table.merge(&self.blob_id, digests, &is_ready);
+        }
+        table.while_alone(|| {
+            // Cached bytes that match the recorded digest under this blob's algorithm show that
+            // `digests` contradicts it, which `merge` refuses. Otherwise it was recorded under
+            // another algorithm (or the bytes are corrupt), and says nothing about `digests`: no
+            // chunk is served before a fill has checked its bytes against the new digest. The
+            // bytes stay, so a mount left by an earlier daemon, which may raise no events for
+            // them, reads no hole.
+            if let Some(map) = map
+                && table.is_unused()
+                && let Some((entry, known)) = table.first_replaced(digests, &is_ready)
+                && !self.cached_data_matches(
+                    entry.uncompressed_offset,
+                    entry.uncompressed_size as usize,
+                    &known,
+                )
+            {
+                info!(
+                    "blob {}: cached chunks were checked against digests of another algorithm; \
+                     checking them against {} digests as they are read",
+                    self.blob_id,
+                    self.blob_digester()
+                );
+                map.forget_ready()?;
+            }
+            table.merge(&self.blob_id, digests, &is_ready)
+        })
     }
 
     fn reader(&self) -> &dyn BlobReader {
@@ -2055,8 +2148,8 @@ impl FileCacheEntry {
     }
 
     /// Whether the bytes the data file already holds at `chunk`'s extent match the digest a
-    /// bootstrap gives it, so a chunk the map forgot after a crash can be marked ready without
-    /// fetching it. A chunk without a digest, or an extent that is all hole, is fetched.
+    /// bootstrap gives it, so a chunk the map forgot can be marked ready without fetching it. A
+    /// chunk without a digest, or an extent that is all hole, is fetched.
     fn cached_chunk_is_intact(&self, chunk: &dyn BlobChunkInfo) -> bool {
         if self.is_raw_data || self.is_cache_encrypted || !self.need_validation {
             return false;
@@ -2064,8 +2157,27 @@ impl FileCacheEntry {
         let Some(digest) = self.expected_chunk_digest(chunk) else {
             return false;
         };
-        let offset = chunk.uncompressed_offset();
-        let size = chunk.uncompressed_size() as usize;
+        let intact = self.cached_data_matches(
+            chunk.uncompressed_offset(),
+            chunk.uncompressed_size() as usize,
+            &digest,
+        );
+        debug!(
+            "blob {}: rechecked cached chunk {}: {}",
+            self.blob_id,
+            chunk.id(),
+            if intact { "intact" } else { "refetching" }
+        );
+        intact
+    }
+
+    /// Whether the `size` bytes the data file holds at `offset` match `digest`; never for a range
+    /// that is all hole.
+    fn cached_data_matches(&self, offset: u64, size: usize, digest: &RafsDigest) -> bool {
+        // The extent may be an untrusted bootstrap's, not yet compared with the blob meta.
+        if size as u64 > RAFS_MAX_CHUNK_SIZE {
+            return false;
+        }
         #[cfg(target_os = "linux")]
         {
             // SAFETY: `lseek` only takes integers; the file is open for the call.
@@ -2086,14 +2198,7 @@ impl FileCacheEntry {
         {
             return false;
         }
-        let intact = crate::utils::check_hash(buf.as_slice(), &digest, self.blob_digester());
-        debug!(
-            "blob {}: rechecked cached chunk {}: {}",
-            self.blob_id,
-            chunk.id(),
-            if intact { "intact" } else { "refetching" }
-        );
-        intact
+        crate::utils::check_hash(buf.as_slice(), digest, self.blob_digester())
     }
 
     fn adjust_buffer_for_dio(&self, buf: &mut AlignedBuf) {
@@ -3172,12 +3277,8 @@ mod tests {
     #[test]
     fn bootstrap_digests_persist_and_refuse_contradictions() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir
-            .path()
-            .join("blob.digests")
-            .to_str()
-            .unwrap()
-            .to_string();
+        let data_file = dir.path().join("blob").to_str().unwrap().to_string();
+        let path = format!("{data_file}.digests");
         let d = |b: u8| Some(RafsDigest { data: [b; 32] });
         let e = |b: u8, block: u64| {
             Some(ChunkDigestEntry {
@@ -3195,7 +3296,7 @@ mod tests {
 
         let all = |_: u32| true;
         let none = |_: u32| false;
-        let (digests, found) = BootstrapDigests::open(path.clone(), 3).unwrap();
+        let (digests, found) = BootstrapDigests::open(&data_file, 3).unwrap();
         assert!(!found);
         digests.merge("b", &[e(1, 0), None, e(3, 2)], &all).unwrap();
         // Agreeing entries and new ones for unknown chunks are fine.
@@ -3203,7 +3304,7 @@ mod tests {
         // An extent contradicting the one recorded for a ready chunk is not.
         assert!(digests.merge("b", &[e(1, 5), None, None], &all).is_err());
 
-        let (digests, found) = BootstrapDigests::open(path.clone(), 3).unwrap();
+        let (digests, found) = BootstrapDigests::open(&data_file, 3).unwrap();
         assert!(found);
         // Persisted digests count only for chunks a bootstrap of this daemon places.
         assert_eq!(digests.get(&chunk(0, 0)), None);
@@ -3221,7 +3322,7 @@ mod tests {
         // A ready chunk binds its digest, also for the next daemon.
         assert!(digests.merge("b", &[None, None, e(4, 2)], &all).is_err());
         assert_eq!(digests.get(&chunk(2, 2)), d(3));
-        let (digests, _) = BootstrapDigests::open(path.clone(), 3).unwrap();
+        let (digests, _) = BootstrapDigests::open(&data_file, 3).unwrap();
         assert!(digests.merge("b", &[None, None, e(4, 2)], &all).is_err());
         // A chunk that is not ready binds nothing.
         digests.merge("b", &[None, None, e(4, 2)], &none).unwrap();
@@ -3232,13 +3333,13 @@ mod tests {
         let mid = data.len() / 2;
         data[mid] ^= 1;
         std::fs::write(&path, &data).unwrap();
-        assert!(!BootstrapDigests::open(path.clone(), 3).unwrap().1);
-        let (digests, _) = BootstrapDigests::open(path.clone(), 3).unwrap();
+        assert!(!BootstrapDigests::open(&data_file, 3).unwrap().1);
+        let (digests, _) = BootstrapDigests::open(&data_file, 3).unwrap();
         digests.merge("b", &[e(5, 0), None, None], &all).unwrap();
-        assert!(BootstrapDigests::open(path.clone(), 3).unwrap().1);
+        assert!(BootstrapDigests::open(&data_file, 3).unwrap().1);
 
         // A file for another chunk count is not trusted.
-        assert!(!BootstrapDigests::open(path, 4).unwrap().1);
+        assert!(!BootstrapDigests::open(&data_file, 4).unwrap().1);
     }
 
     #[test]
@@ -4166,6 +4267,20 @@ mod borrow_tests {
             .collect()
     }
 
+    /// The digests a bootstrap naming `chunks` supplies.
+    fn digests_of(chunks: &[Arc<dyn BlobChunkInfo>]) -> Vec<Option<ChunkDigestEntry>> {
+        chunks
+            .iter()
+            .map(|c| {
+                Some(ChunkDigestEntry {
+                    digest: *c.chunk_id(),
+                    uncompressed_offset: c.uncompressed_offset(),
+                    uncompressed_size: c.uncompressed_size(),
+                })
+            })
+            .collect()
+    }
+
     /// The backend identity of the test images unless a test names another.
     const IDENTITY: &str = "https://registry.test/app";
 
@@ -4187,6 +4302,25 @@ mod borrow_tests {
             root: &Path,
             name: &str,
             identity: Option<&str>,
+            tweak: impl FnOnce(&mut CacheConfigV2),
+        ) -> Image {
+            Image::open_blob(root, name, identity, &blob_info(), tweak)
+        }
+
+        /// A fanotify cache of the blob, whose chunks are named by `digester` digests.
+        fn fanotify(root: &Path, name: &str, digester: digest::Algorithm) -> Image {
+            let mut info = BlobInfo::clone(&blob_info());
+            info.set_digester(digester);
+            Image::open_blob(root, name, None, &Arc::new(info), |c| {
+                c.cache_type = "fanotify".to_string()
+            })
+        }
+
+        fn open_blob(
+            root: &Path,
+            name: &str,
+            identity: Option<&str>,
+            info: &Arc<BlobInfo>,
             tweak: impl FnOnce(&mut CacheConfigV2),
         ) -> Image {
             static IDS: AtomicUsize = AtomicUsize::new(0);
@@ -4213,7 +4347,7 @@ mod borrow_tests {
             });
             let mgr =
                 FileCacheMgr::new(&config, backend, &id, 0, MetadataSource::default()).unwrap();
-            let entry = mgr.get_or_create_cache_entry(&blob_info()).unwrap();
+            let entry = mgr.get_or_create_cache_entry(info).unwrap();
             Image {
                 _mgr: mgr,
                 entry,
@@ -4362,16 +4496,7 @@ mod borrow_tests {
         Image::plain(root.path(), "a").fetch(&chunks);
         let fanotify = |c: &mut CacheConfigV2| c.cache_type = "fanotify".to_string();
         let b = Image::open(root.path(), "b", fanotify);
-        let mut digests: Vec<_> = chunks
-            .iter()
-            .map(|c| {
-                Some(ChunkDigestEntry {
-                    digest: *c.chunk_id(),
-                    uncompressed_offset: c.uncompressed_offset(),
-                    uncompressed_size: c.uncompressed_size(),
-                })
-            })
-            .collect();
+        let mut digests = digests_of(&chunks);
         digests[2] = None;
         b.entry.add_chunk_digests(&digests).unwrap();
         b.fetch(&chunks[..1]);
@@ -4388,6 +4513,109 @@ mod borrow_tests {
                 .borrow_chunk(chunks[2].as_ref(), PendingOwner::new()),
             None
         );
+    }
+
+    /// A bootstrap naming the chunks of a filled cache by another algorithm is served from it:
+    /// intact chunks without a fetch, corrupt ones fetched again, none before it matched the new
+    /// digest. One contradicting the recorded digests under the same algorithm is refused.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
+    fn another_digest_algorithm_rechecks_the_cached_chunks() {
+        use digest::Algorithm::{Blake3, Sha256};
+        for (old, new) in [(Sha256, Blake3), (Blake3, Sha256)] {
+            let root = TempDir::new().unwrap();
+            let a = Image::fanotify(root.path(), "a", old);
+            let old_chunks = chunks(&a.entry.blob_info);
+            a.entry.add_chunk_digests(&digests_of(&old_chunks)).unwrap();
+            a.fetch(&old_chunks[..4]);
+            let file = a.data_file();
+            drop(a);
+
+            let same = Image::fanotify(root.path(), "a", old);
+            let mut wrong = digests_of(&old_chunks);
+            wrong[2].as_mut().unwrap().digest.data[0] ^= 1;
+            assert!(same.entry.add_chunk_digests(&wrong).is_err());
+            same.entry
+                .add_chunk_digests(&digests_of(&old_chunks))
+                .unwrap();
+            same.assert_holds(&old_chunks[..4]);
+            drop(same);
+
+            // Digests of the other algorithm that the data does not match get nothing served.
+            let b = Image::fanotify(root.path(), "a", new);
+            let new_chunks = chunks(&b.entry.blob_info);
+            let mut wrong = digests_of(&new_chunks);
+            wrong[0].as_mut().unwrap().digest.data[0] ^= 1;
+            b.entry.add_chunk_digests(&wrong).unwrap();
+            assert!(b.entry.fetch_chunk_run(&new_chunks[..1], false).is_err());
+            assert!(!b.entry.chunk_map.is_ready(new_chunks[0].as_ref()).unwrap());
+            drop(b);
+
+            File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .write_all_at(&[0xa5; 8], CHUNK)
+                .unwrap();
+            let b = Image::fanotify(root.path(), "a", new);
+            b.entry.add_chunk_digests(&digests_of(&new_chunks)).unwrap();
+            for c in &new_chunks {
+                assert!(!b.entry.chunk_map.is_ready(c.as_ref()).unwrap());
+            }
+            assert!(!b.entry.is_data_verified());
+            b.fetch(&new_chunks[..1]);
+            b.fetch(&new_chunks[2..4]);
+            assert_eq!(b.reads(), 0, "intact chunks were fetched again");
+            b.fetch(&new_chunks[1..2]);
+            assert_eq!(b.reads(), 1, "the corrupt chunk was not fetched again");
+            b.assert_holds(&new_chunks[..4]);
+        }
+    }
+
+    /// Openers of one cache share its ready bits, so while one serves it, digests replacing the
+    /// recorded ones are refused, whether a chunk is ready or not, and leave it as it was.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
+    fn a_cache_in_use_keeps_its_digest_algorithm() {
+        use digest::Algorithm::{Blake3, Sha256};
+        for filled in [0, 3] {
+            let root = TempDir::new().unwrap();
+            let a = Image::fanotify(root.path(), "a", Sha256);
+            let a_chunks = chunks(&a.entry.blob_info);
+            a.entry.add_chunk_digests(&digests_of(&a_chunks)).unwrap();
+            if filled > 0 {
+                a.fetch(&a_chunks[..filled]);
+            }
+
+            let b = Image::fanotify(root.path(), "a", Blake3);
+            let b_digests = digests_of(&chunks(&b.entry.blob_info));
+            assert!(b.entry.add_chunk_digests(&b_digests).is_err());
+            // Agreeing openers still share it, a refused one does not hold on to it.
+            let same = Image::fanotify(root.path(), "a", Sha256);
+            same.entry
+                .add_chunk_digests(&digests_of(&a_chunks))
+                .unwrap();
+            drop(same);
+            a.assert_holds(&a_chunks[..filled]);
+            a.fetch(&a_chunks);
+            a.assert_holds(&a_chunks);
+            drop(a);
+            // Alone, it is served.
+            b.entry.add_chunk_digests(&b_digests).unwrap();
+            drop(b);
+
+            // Its own cache dir serves the other algorithm at the same time.
+            let a = Image::fanotify(root.path(), "a", Sha256);
+            a.entry.add_chunk_digests(&digests_of(&a_chunks)).unwrap();
+            a.fetch(&a_chunks);
+            assert_eq!(a.reads(), 0);
+            let c = Image::fanotify(root.path(), "c", Blake3);
+            let c_chunks = chunks(&c.entry.blob_info);
+            c.entry.add_chunk_digests(&b_digests).unwrap();
+            c.fetch(&c_chunks);
+            c.assert_holds(&c_chunks);
+            a.assert_holds(&a_chunks);
+        }
     }
 
     #[test]

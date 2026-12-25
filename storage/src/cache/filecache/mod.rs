@@ -333,7 +333,7 @@ impl FileCacheEntry {
             }
             let bootstrap_digests = if mgr.fanotify {
                 Some(BootstrapDigests::open(
-                    format!("{}.digests", blob_data_file_path),
+                    &blob_data_file_path,
                     blob_info.chunk_count() as usize,
                 )?)
             } else {

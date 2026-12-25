@@ -264,6 +264,12 @@ pub trait RangeMap: Send + Sync {
         Err(StorageError::Unsupported)
     }
 
+    /// Forget every ready chunk but keep the data file, whose bytes each fill then checks against
+    /// the chunk's digest before fetching it ([Self::is_rechecking]).
+    fn forget_ready(&self) -> StorageResult<()> {
+        Err(StorageError::Unsupported)
+    }
+
     /// Record the tracked boot as filling the map, flushed before returning.
     fn mark_unsealed(&self) -> StorageResult<()> {
         Ok(())
