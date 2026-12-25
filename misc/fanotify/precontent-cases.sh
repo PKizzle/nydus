@@ -20,7 +20,7 @@
 #   C16 sub-folio       — one uncached block inside a large folio fails closed, then heals.
 #
 # C11 and C12 are adapted from upstream v3's tests/integration/fanotify_test.go (caseFailClosed,
-# caseStraceGroundTruth); see docs/upstream-v3-evaluation.md.
+# caseStraceGroundTruth); see docs/upstream-tracking.md.
 set -u
 
 # Requirements: Linux >= 6.14 with CONFIG_FANOTIFY_ACCESS_PERMISSIONS=y, run as root (mount(2)),
