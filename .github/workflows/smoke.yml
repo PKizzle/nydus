@@ -889,6 +889,31 @@ jobs:
         echo "=== nydus-snapshotter status ==="
         sudo systemctl status nydus-snapshotter --no-pager --full || true
 
+  # Images in the v3 format, read back through the EROFS driver of the runner's kernel. Upstream's
+  # own reader is not part of this run, see NYDUS_V3 in the script.
+  v3-images:
+    runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
+    needs: [contrib-build, nydus-build]
+    timeout-minutes: 15
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+    - name: Download Nydus
+      uses: actions/download-artifact@v7
+      with:
+        name: nydus-artifact
+        path: target/release
+    - name: Download Nydusify
+      uses: actions/download-artifact@v7
+      with:
+        name: nydusify-artifact
+        path: target/release
+    - name: Convert and compare
+      run: |
+        chmod +x target/release/nydus-image target/release/nydusify
+        sudo modprobe erofs && sudo modprobe loop
+        sudo python3 misc/v3-images/test.py
+
   # The ignored containerd gRPC tests: the content/images client across a containerd restart,
   # and the layer backfill through the Transfer service against a registry with basic auth.
   # Each script starts its own containerd inside a rust container.
