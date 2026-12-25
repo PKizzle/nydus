@@ -1318,7 +1318,8 @@ async fn load_or_convert(
     }
     info!(image = %job.image, stage = job.stage.tag(), "auto-zran: no reusable work dir; running the conversion");
     let local_cfg = local_accel_config(config, &work_dir);
-    let artifact = blocking::unblock(move || local_accel::convert(&local_cfg, &layers))
+    let digester = config.digester.as_nydus_image_arg();
+    let artifact = blocking::unblock(move || local_accel::convert(&local_cfg, &layers, digester))
         .await
         .with_context(|| format!("local_accel::convert ({}) failed", job.stage.tag()))?;
     if let Err(e) = write_base_artifact(&work_dir, &artifact) {
@@ -1914,6 +1915,7 @@ fn stage_key(stage: AutoZranStage, job_key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AutoZranDigester;
     use crate::nri::AccessProfileRecord;
 
     #[test]
@@ -2592,6 +2594,49 @@ mod tests {
             load_reusable_base_artifact(work_dir, &layers()).expect("optimized artifact reusable");
         assert_eq!(reused, artifact);
         assert!(reused.prefetch_blob_id.is_some());
+    }
+
+    /// A conversion left in the work dir is used whatever `digester` says now: the converter
+    /// does not exist here, so a second conversion would fail.
+    #[test]
+    fn a_changed_digester_converts_nothing_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = AutoZranConfig {
+            work_dir: tmp.path().to_path_buf(),
+            nydus_image: PathBuf::from("/nonexistent/nydus-image"),
+            ..AutoZranConfig::default()
+        };
+        let job = AutoZranJob::base("example.com/app:1".to_string());
+        let work_dir = job_work_dir(&config, &job.image);
+        let backend_dir = work_dir.join("backend");
+        std::fs::create_dir_all(&backend_dir).unwrap();
+        let bootstrap = work_dir.join("bootstrap");
+        std::fs::write(&bootstrap, b"merged-bootstrap").unwrap();
+        let artifact = NodeLocalArtifact {
+            bootstrap,
+            backend_dir,
+            work_dir: work_dir.clone(),
+            layer_blob_ids: vec!["deadbeef".to_string()],
+            layer_diff_ids: vec!["sha256:d".to_string()],
+            zran_index_blob_ids: vec![Some("cafef00d".to_string())],
+            prefetch_blob_id: None,
+            format_version: AUTO_ACCEL_MANIFEST_VERSION,
+        };
+        write_base_artifact(&work_dir, &artifact).unwrap();
+
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        for digester in [
+            AutoZranDigester::Auto,
+            AutoZranDigester::Sha256,
+            AutoZranDigester::Blake3,
+            AutoZranDigester::KangarooTwelve,
+        ] {
+            config.digester = digester;
+            let reused = runtime
+                .block_on(load_or_convert(&config, &job, layers()))
+                .unwrap();
+            assert_eq!(reused, artifact);
+        }
     }
 
     /// The recon-driven re-optimize trigger flows persisted profiles through

@@ -1121,6 +1121,12 @@ pub struct AutoZranConfig {
     /// dirs are removed after the artifacts are committed to the content store.
     #[serde(default = "default_auto_zran_work_dir")]
     pub work_dir: PathBuf,
+    /// Chunk digest algorithm of the images this node converts. It does not matter for sidecars
+    /// that already exist, here or on a peer: they are served whatever algorithm they use, and a
+    /// change of this setting converts no image again. See "Chunk digest algorithm" in
+    /// docs/operations.md.
+    #[serde(default)]
+    pub digester: AutoZranDigester,
     /// Confine each conversion subprocess with `no_new_privs` and Landlock (Linux): it may read
     /// only its input layers, `nydus_image` and the system library dirs, write only its
     /// per-image dir under `work_dir`, and not open TCP connections. Enforced as far as the
@@ -1164,6 +1170,7 @@ impl Default for AutoZranConfig {
             nice: default_auto_zran_nice(),
             sched_class: SchedClass::default(),
             work_dir: default_auto_zran_work_dir(),
+            digester: AutoZranDigester::default(),
             sandbox: true,
             reoptimize_stuck_base: true,
             peer_sidecar_wait: default_auto_zran_peer_sidecar_wait(),
@@ -1210,6 +1217,31 @@ pub enum SchedClass {
     Idle,
     /// No explicit scheduling override (run at the parent process's class).
     Normal,
+}
+
+/// Chunk digest algorithm of node-local conversions.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoZranDigester {
+    /// The algorithm [`Self::as_nydus_image_arg`] picks. Default.
+    #[default]
+    Auto,
+    Sha256,
+    Blake3,
+    /// Releases up to 3.6.6 cannot serve images converted with it.
+    KangarooTwelve,
+}
+
+impl AutoZranDigester {
+    /// The `nydus-image create --digester` value. The one place that decides what `auto` means;
+    /// it must never mean KangarooTwelve, which older nodes sharing the sidecar cannot read.
+    pub fn as_nydus_image_arg(self) -> &'static str {
+        match self {
+            Self::Auto | Self::Sha256 => "sha256",
+            Self::Blake3 => "blake3",
+            Self::KangarooTwelve => "kangarootwelve",
+        }
+    }
 }
 
 /// File-access capture configuration for the auto-accel access tracer.
@@ -2334,6 +2366,10 @@ skip_verify = true
         // gate makes it safe for non-candidate profiles).
         assert!(config.snapshotter.auto_zran.reoptimize_stuck_base);
         assert!(config.snapshotter.auto_zran.sandbox);
+        assert_eq!(
+            config.snapshotter.auto_zran.digester,
+            AutoZranDigester::Auto
+        );
         assert_eq!(config.snapshotter.containerd.namespace, "k8s.io");
         // The TCP metrics endpoint is opt-in: with no `[snapshotter.metrics]`
         // section the listener is unset, so behavior is UDS-only as before.
@@ -2361,6 +2397,23 @@ listen = "127.0.0.1:9110"
             config.snapshotter.metrics.listen.as_deref(),
             Some("127.0.0.1:9110")
         );
+    }
+
+    /// `auto` is what an absent setting means, and it converts with SHA-256.
+    #[test]
+    fn parse_auto_zran_digester() {
+        let parse = |value: &str| {
+            toml::from_str::<SnapshotterConfig>(&format!(
+                "[snapshotter.auto_zran]\nenable = true\n{value}"
+            ))
+            .map(|c| c.snapshotter.auto_zran.digester.as_nydus_image_arg())
+        };
+        assert_eq!(parse("").unwrap(), "sha256");
+        assert_eq!(parse("digester = \"auto\"").unwrap(), "sha256");
+        for name in ["sha256", "blake3", "kangarootwelve"] {
+            assert_eq!(parse(&format!("digester = \"{name}\"")).unwrap(), name);
+        }
+        assert!(parse("digester = \"md5\"").is_err());
     }
 
     #[test]

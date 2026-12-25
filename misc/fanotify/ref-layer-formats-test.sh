@@ -6,8 +6,9 @@
 # `auto_accel_sidecar_serves_converted_layers` test runs the snapshotter's auto-accel path on
 # them: `local_accel::convert`, the content-store sidecar layout, `SidecarLocator::stage` and
 # `DaemonSupervisor::ensure_instance_local`, then compares every file of the fanotify/EROFS mount
-# with its source. It reads in reverse path order, so the single-frame layer's last member is
-# read first: the cursor decodes forward and then has to restart behind its position.
+# with its source, once per chunk digest algorithm. It reads in reverse path order, so the
+# single-frame layer's last member is read first: the cursor decodes forward and then has to
+# restart behind its position.
 #
 # Needs root, Linux >= 6.14, cargo, zstd, and ROOT on ext4 (tmpfs has no pre-content marks).
 set -u

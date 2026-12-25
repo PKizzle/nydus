@@ -147,6 +147,10 @@ work_dir = "/var/lib/containerd-nydus/auto-zran"
 # Confine the nydus-image subprocesses (untrusted layers, run as root) with
 # no_new_privs + Landlock, as far as the kernel supports. On by default.
 sandbox = true
+# Chunk digest algorithm of the images this node converts: "auto" (sha256), "sha256", "blake3" or
+# "kangarootwelve" (update every node past 3.6.6 first). See "Chunk digest algorithm" in
+# docs/operations.md.
+digester = "auto"
 # How long, and how often, a job without a local sidecar asks the peer mirror for one before
 # converting locally; "0s" converts at once. Defaults and their derivation: "Waiting for a
 # peer's sidecar" in docs/operations.md.

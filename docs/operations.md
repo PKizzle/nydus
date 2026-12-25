@@ -483,6 +483,53 @@ How the defaults are derived:
   with over 50% headroom for a slower reboot. The wait runs on the one conversion worker, so jobs
   queued behind a waiting job wait as well; once a burst ends, their own lookups succeed at once.
 
+## Chunk digest algorithm
+
+nydus checks every chunk it fetches against the digest in the image's metadata. Three algorithms
+are available: `blake3`, `sha256` and `kangarootwelve` (KT128 of RFC 9861 with a 256-bit digest).
+The choice is made when an image is built: by `--digester` in `nydus-image create` and `nydusify
+convert`, and for images a node converts itself by
+
+```toml
+[snapshotter.auto_zran]
+digester = "auto"   # auto, sha256, blake3 or kangarootwelve
+```
+
+(`config.extraToml` in the Helm chart). `auto` is `sha256`. Without `--digester`, `nydus-image`
+and `nydusify` use `sha256` for layers they reference in place (`targz-ref`, `--oci-ref`) and
+`blake3` otherwise. `kangarootwelve` is only ever used when asked for.
+
+**Mixed settings are fine.** Nodes may have different settings, and a changed setting applies to
+conversions from then on. A sidecar that exists, on the node or on a peer, is served whatever
+algorithm it uses, and no image is converted again because of the setting. Images with different
+algorithms do not share page cache with each other ("Which images share, and when" in
+[nydus-fanotify.md](nydus-fanotify.md)).
+
+**`kangarootwelve` needs every node on a release that knows it.** Releases up to 3.6.6 refuse
+such an image: `nydus-image` and `nydusd` report an invalid superblock, and their snapshotter runs
+a container on plain overlay when the sidecar for its image, pulled from a peer, uses it. Update
+every node before setting it anywhere, and before running images built with it. After a rollback to
+such a release, those images stay on overlay until their sidecars are removed.
+
+Which one is fast depends on the CPU's instructions. MB/s on one core, 2 MiB blocks:
+
+| CPU | `blake3` | `sha256` | `kangarootwelve` |
+|---|---|---|---|
+| Raspberry Pi 4 (no SHA-2 or SHA-3 instructions) | 456 | 183 | 414 (C reference code) |
+| Raspberry Pi 5 (SHA-2, no SHA-3 instructions) | 1,019 | 1,432 | 728 (C reference code) |
+| Apple M5 Max (SHA-2 and SHA-3 instructions) | 2,239 | 3,307 | 4,866 |
+| AMD Zen 5 (AVX-512; published figures, 1 MB messages) | 13,196 | 2,373 | not measured |
+
+- `blake3` suits CPUs without SHA-2 instructions and x86 with wide vectors.
+- `sha256` suits ARM CPUs with SHA-2 instructions.
+- `kangarootwelve` suits ARM CPUs with fast SHA-3 instructions, and chunks over 8 KiB: it hashes
+  smaller ones without parallelism. ARM servers with SHA-3 instructions are not measured; an
+  estimate from their instruction timings puts it below `sha256` there.
+
+Decompression takes most of the time of a chunk fill, so the gain is far smaller than the table
+suggests. Estimated, not measured: `blake3` instead of `sha256` saves a Raspberry Pi 4 10-25% of
+the CPU time of filling gzip layers, `sha256` instead of `blake3` saves a Raspberry Pi 5 3-7%.
+
 ## Rolling out and rolling back a release
 
 The chart deploys the release image (`image.tag`, which defaults to the chart's `appVersion`), so
