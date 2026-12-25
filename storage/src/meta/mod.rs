@@ -1668,8 +1668,8 @@ impl BlobMetaChunkArray {
             } else if end <= addr {
                 left = mid + 1;
             } else {
-                // Find the first chunk in the batch.
-                if entry.is_batch() && entry.get_uncompressed_offset_in_batch_buf()? > 0 {
+                // The chunks of a batch share one compressed range: find the first of them.
+                if compressed && Self::continues_batch(entry)? {
                     right = mid;
                 } else {
                     return Ok(mid);
@@ -1702,6 +1702,11 @@ impl BlobMetaChunkArray {
         )))
     }
 
+    /// Whether `entry` is in the same batch as the chunk before it.
+    fn continues_batch<T: BlobMetaChunkInfo>(entry: &T) -> MetaResult<bool> {
+        Ok(entry.is_batch() && entry.get_uncompressed_offset_in_batch_buf()? > 0)
+    }
+
     fn _get_chunks_uncompressed<T: BlobMetaChunkInfo>(
         state: &Arc<BlobCompressionContext>,
         chunk_info_array: &[T],
@@ -1713,6 +1718,11 @@ impl BlobMetaChunkArray {
         let mut vec = Vec::with_capacity(512);
         let mut index =
             Self::_get_chunk_index_nocheck(state, chunk_info_array, start, false, false)?;
+        // A batch is compressed as one frame: return all its chunks, or the ones left out cost
+        // another fetch of the whole frame.
+        while index > 0 && Self::continues_batch(&chunk_info_array[index])? {
+            index -= 1;
+        }
         let entry = Self::get_chunk_entry(state, chunk_info_array, index)?;
         trace!(
             "get_chunks_uncompressed: entry {} {}",
@@ -1780,7 +1790,11 @@ impl BlobMetaChunkArray {
 
         vec.push(BlobMetaChunk::new(index, state));
         let mut last_end = entry.aligned_uncompressed_end();
-        if last_end >= batch_end {
+        let in_batch = |index: usize| match chunk_info_array.get(index) {
+            Some(entry) => Self::continues_batch(entry),
+            None => Ok(false),
+        };
+        if last_end >= batch_end && !in_batch(index + 1)? {
             Ok(vec)
         } else {
             while index + 1 < chunk_info_array.len() {
@@ -1798,14 +1812,17 @@ impl BlobMetaChunkArray {
                 }
                 // `[last_end, offset)` is block padding in front of this chunk.
                 last_end = offset;
-                if last_end >= end && entry.aligned_uncompressed_end() >= batch_end {
+                if last_end >= end
+                    && entry.aligned_uncompressed_end() >= batch_end
+                    && !in_batch(index)?
+                {
                     // Avoid read amplify if next chunk is too big.
                     return Ok(vec);
                 }
 
                 vec.push(BlobMetaChunk::new(index, state));
                 last_end = entry.aligned_uncompressed_end();
-                if last_end >= batch_end {
+                if last_end >= batch_end && !in_batch(index + 1)? {
                     return Ok(vec);
                 }
             }
@@ -3022,9 +3039,8 @@ pub(crate) mod tests {
         assert!(content.contains("fs-meta"));
     }
 
-    #[test]
-    fn test_add_more_chunks() {
-        // Batch chunks: [chunk0, chunk1], chunk2, [chunk3, chunk4]
+    /// Batch chunks: [chunk0, chunk1], chunk2, [chunk3, chunk4]
+    fn batch_blob_meta() -> BlobCompressionContextInfo {
         let mut chunk0 = BlobChunkInfoV2Ondisk::default();
         chunk0.set_batch(true);
         chunk0.set_compressed(true);
@@ -3095,8 +3111,41 @@ pub(crate) mod tests {
             ..Default::default()
         };
 
-        let state = Arc::new(state);
-        let meta = BlobCompressionContextInfo { state };
+        BlobCompressionContextInfo {
+            state: Arc::new(state),
+        }
+    }
+
+    /// Every address of a batch is found by its uncompressed offset, and returns the whole
+    /// batch, whose chunks can only be decoded together.
+    #[test]
+    fn get_chunks_uncompressed_returns_whole_batches() {
+        let meta = batch_blob_meta();
+        for (index, addr) in [0, 0x2000, 0x3000, 0x7000, 0x9000].into_iter().enumerate() {
+            assert_eq!(meta.get_chunk_index(addr).unwrap(), index);
+            assert_eq!(meta.get_chunk_index(addr + 0xfff).unwrap(), index);
+        }
+        assert_eq!(chunk_ids(&meta, 0, 1).unwrap(), vec![0, 1]);
+        assert_eq!(chunk_ids(&meta, 0x2000, 0x1000).unwrap(), vec![0, 1]);
+        assert_eq!(chunk_ids(&meta, 0x3000, 0x4000).unwrap(), vec![2]);
+        assert_eq!(
+            chunk_ids(&meta, 0x2000, 0x5001).unwrap(),
+            vec![0, 1, 2, 3, 4]
+        );
+        assert_eq!(chunk_ids(&meta, 0xa000, 0x1000).unwrap(), vec![3, 4]);
+
+        // The compressed range of a batch belongs to all of its chunks.
+        let ids = |start| -> Vec<u32> {
+            let chunks = meta.get_chunks_compressed(start, 1, 0, true).unwrap();
+            chunks.iter().map(|c| c.id()).collect()
+        };
+        assert_eq!(ids(0x1fff)[..2], [0, 1]);
+        assert_eq!(ids(0x7fff), vec![3, 4]);
+    }
+
+    #[test]
+    fn test_add_more_chunks() {
+        let meta = batch_blob_meta();
 
         // test read amplification
         let chunks = vec![BlobMetaChunk::new(0, &meta.state)];
