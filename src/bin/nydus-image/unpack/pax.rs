@@ -423,11 +423,8 @@ impl PAXExtensionSectionBuilder {
     }
 
     fn build_data(&self, mut extensions: Vec<PAXRecord>) -> Vec<u8> {
-        extensions.sort_by(|r1, r2| {
-            let k1 = str::from_utf8(&r1.k).unwrap();
-            let k2 = str::from_utf8(&r2.k).unwrap();
-            k1.cmp(k2)
-        });
+        // An xattr name of the image is any bytes.
+        extensions.sort_by(|r1, r2| r1.k.cmp(&r2.k));
 
         extensions
             .into_iter()
