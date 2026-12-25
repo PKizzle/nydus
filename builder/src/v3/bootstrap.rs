@@ -42,6 +42,8 @@ const SLOT: usize = EROFS_SLOTSIZE as usize;
 const DEVICE_TABLE: usize = EROFS_SUPER_OFFSET as usize + EROFS_SB_BASE_SIZE;
 /// Longest file name, `EROFS_NAME_LEN` in the kernel.
 pub(super) const MAX_NAME: usize = 255;
+/// Linux' `PATH_MAX`. Images are for Linux; the constant of the build host is 1024 on macOS.
+pub(super) const PATH_MAX: usize = 4096;
 /// The blocks of each device start at a multiple of this in the unified address space of a
 /// standalone bootstrap, 512 KiB (`FLATTENED_BLOB_ALIGNMENT`).
 const DEVICE_ALIGNMENT: u64 = 0x8_0000 / EROFS_BLOCK_SIZE as u64;
@@ -356,7 +358,7 @@ impl Inodes {
             let target = target.as_bytes().to_vec();
             // `symlink(2)` takes a path of up to PATH_MAX bytes including its NUL.
             ensure!(
-                (1..libc::PATH_MAX as usize).contains(&target.len()),
+                (1..PATH_MAX).contains(&target.len()),
                 "symlink {path} has a target of {} bytes",
                 target.len()
             );

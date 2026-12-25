@@ -33,7 +33,7 @@ use nydus_rafs::metadata::inode::{InodeWrapper, RafsInodeFlags, RafsV6Inode};
 use nydus_rafs::metadata::layout::RafsXAttrs;
 
 use super::blob::FileChunks;
-use super::bootstrap::{BLOCK, MAX_NAME, superblock_checksum};
+use super::bootstrap::{BLOCK, MAX_NAME, PATH_MAX, superblock_checksum};
 use crate::Tree;
 use crate::core::node::{Node, NodeInfo};
 use crate::core::overlay::Overlay;
@@ -370,9 +370,9 @@ impl<'a> Parser<'a> {
                 let path = path.join(OsStr::from_bytes(name));
                 // Also bounds the recursion.
                 ensure!(
-                    path.as_os_str().len() < libc::PATH_MAX as usize,
+                    path.as_os_str().len() < PATH_MAX,
                     "a path is longer than {} bytes",
-                    libc::PATH_MAX
+                    PATH_MAX
                 );
                 children.push(self.entry(dirent.nid(), nid, Some(dirent.file_type()), &path)?);
             }
@@ -401,7 +401,7 @@ impl<'a> Parser<'a> {
                 };
             }
             m if m == crate::mode_bits(libc::S_IFLNK) => {
-                let target = self.flat_data(inode, start, libc::PATH_MAX as usize - 1)?;
+                let target = self.flat_data(inode, start, PATH_MAX - 1)?;
                 ensure!(
                     !target.is_empty() && !target.contains(&0),
                     "malformed symlink target"
