@@ -448,19 +448,25 @@ impl OverlayEngine {
         Ok(())
     }
 
-    /// Return disk usage `(size, inodes)` for the snapshot's diff directory.
+    /// Return disk usage `(size, inodes)` for the snapshot's diff directory,
+    /// with the values containerd's overlayfs snapshotter reports.
     ///
-    /// Active and view snapshots are walked on every call. A committed
-    /// snapshot is immutable, so its first walk is cached in the store and
-    /// later calls -- including the one-per-snapshot sweep containerd's CRI
-    /// runs after every restart -- are a metadata read.
+    /// A view holds no data of its own and counts as zero. An active snapshot
+    /// is walked on every call. A committed snapshot is immutable, so its
+    /// first walk is cached in the store and later calls -- including the
+    /// one-per-snapshot sweep containerd's CRI runs after every restart -- are
+    /// a metadata read.
     pub fn usage(&self, store: &SnapshotStore, key: &str) -> Result<(i64, i64)> {
         let info = store.stat(key)?;
         if let Some(usage) = info.usage {
             return Ok(usage);
         }
+        if info.kind == SnapshotKind::View.as_str() {
+            return Ok((0, 0));
+        }
         let fs_dir = self.fs_dir(key);
-        let usage = dir_usage(&fs_dir)?;
+        let usage = dir_usage(&fs_dir)
+            .with_context(|| format!("failed to measure {}", fs_dir.display()))?;
         // A missing fs dir measures (0, 0), which must not stick once the dir appears.
         if info.kind == SnapshotKind::Committed.as_str()
             && fs_dir.exists()
@@ -934,6 +940,43 @@ mod tests {
         assert_eq!(after.1, before.1 + 1);
         assert!(after.0 >= before.0 + 4096);
         assert_eq!(store.stat("child").unwrap().usage, None);
+    }
+
+    /// A sparse file costs its allocated blocks, and an inode with several names counts once.
+    #[test]
+    fn usage_counts_allocated_blocks_and_each_inode_once() {
+        const MIB: i64 = 1 << 20;
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        engine
+            .prepare(&store, "active", "", &HashMap::new())
+            .unwrap();
+        let fs_dir = engine.fs_dir("active");
+        fs::File::create(fs_dir.join("sparse"))
+            .unwrap()
+            .set_len(10 << 30)
+            .unwrap();
+        fs::write(fs_dir.join("a"), vec![1u8; 5 << 20]).unwrap();
+        fs::hard_link(fs_dir.join("a"), fs_dir.join("b")).unwrap();
+        fs::hard_link(fs_dir.join("a"), fs_dir.join("c")).unwrap();
+        fs::File::open(fs_dir.join("a"))
+            .unwrap()
+            .sync_all()
+            .unwrap();
+
+        let (size, inodes) = engine.usage(&store, "active").unwrap();
+        // The directory, the sparse file and the linked file.
+        assert_eq!(inodes, 3);
+        assert!((5 * MIB..6 * MIB).contains(&size), "{size}");
+
+        engine
+            .commit(&store, "layer", "active", &HashMap::new())
+            .unwrap();
+        assert_eq!(engine.usage(&store, "layer").unwrap(), (size, inodes));
+        engine
+            .view(&store, "view", "layer", &HashMap::new())
+            .unwrap();
+        assert_eq!(engine.usage(&store, "view").unwrap(), (0, 0));
     }
 
     #[test]
