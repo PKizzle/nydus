@@ -140,8 +140,7 @@ impl RafsSuper {
                         inode.ino()
                     )));
                 }
-                for idx in 0..inode.get_child_count() {
-                    let child = inode.get_child_by_index(idx)?;
+                for child in inode.get_children()? {
                     pending.push((path.join(child.name()), child));
                 }
                 continue;

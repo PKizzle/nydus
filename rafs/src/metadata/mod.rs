@@ -245,6 +245,14 @@ pub trait RafsInode: Any {
     /// Directory: get child inode by child index, child index starts from 0.
     fn get_child_by_index(&self, idx: u32) -> RafsResult<Arc<dyn RafsInodeExt>>;
 
+    /// Directory: get all child inodes, in child index order. RAFS v6 has no child index on disk
+    /// and scans the directory for each one, so walking a directory by index is quadratic there.
+    fn get_children(&self) -> RafsResult<Vec<Arc<dyn RafsInodeExt>>> {
+        (0..self.get_child_count())
+            .map(|idx| self.get_child_by_index(idx))
+            .collect()
+    }
+
     /// Directory: get number of child inodes.
     fn get_child_count(&self) -> u32;
 
@@ -1176,8 +1184,7 @@ impl RafsSuper {
         };
         cb(inode.clone(), &path)?;
         if inode.is_dir() {
-            for idx in 0..inode.get_child_count() {
-                let child = inode.get_child_by_index(idx)?;
+            for child in inode.get_children()? {
                 self.do_walk_directory(child, Some(&path), cb)?;
             }
         }
