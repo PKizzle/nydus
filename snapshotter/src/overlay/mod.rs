@@ -15,8 +15,8 @@ mod paths;
 use crate::config::SnapshotterConfig;
 use crate::containerd_lookup::{Claim, ContainerdLookup, namespace_of_key};
 use crate::source::{
-    CRI_IMAGE_REF, LayerKind, NYDUS_META_LAYER, SNAPSHOT_DIFF_ID, classify_layer,
-    target_snapshot_ref,
+    CRI_IMAGE_REF, CRI_LAYER_DIGEST, LayerKind, NYDUS_META_LAYER, SNAPSHOT_DIFF_ID, classify_layer,
+    target_snapshot_ref, unsupported_fs_version,
 };
 use crate::store::{SnapshotKind, SnapshotStore, StoreError};
 use anyhow::{Context, Result, bail};
@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-/// Why a snapshot chain holding a nydus data layer cannot be used.
+/// Why a nydus layer or a snapshot chain holding one cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum ChainError {
     /// A layer would stack on a nydus data layer, which the snapshotter
@@ -46,6 +46,25 @@ pub enum ChainError {
     /// data layers below it.
     #[error("nydus meta snapshot {0} has no usable image reference")]
     NoImageRef(String),
+    /// A bootstrap layer in a format newer than RAFS v6.
+    #[error(
+        "nydus image layer {layer} is in the upstream Nydus v3 format or newer (nydus-fs-version {version}), which this snapshotter does not support; it serves RAFS v5 and v6, so convert the image with this project's nydusify"
+    )]
+    UnsupportedFormat { layer: String, version: String },
+}
+
+/// Refuse a bootstrap layer whose builder marked it as a format newer than RAFS
+/// v6. Without the marker the format shows only when a daemon loads the bootstrap.
+fn check_format(layer: &str, labels: &HashMap<String, String>) -> Result<(), ChainError> {
+    match unsupported_fs_version(labels) {
+        Some(version) if classify_layer(labels) == LayerKind::NydusMeta => {
+            Err(ChainError::UnsupportedFormat {
+                layer: layer.to_string(),
+                version: version.to_string(),
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Check that `target`, the chain ID a nydus data layer is to be committed
@@ -534,7 +553,8 @@ impl OverlayEngine {
     }
 
     /// Check that `parent` is a committed chain a layer described by `labels`
-    /// may stack on.
+    /// may stack on, and that neither is a nydus bootstrap layer in a format
+    /// this snapshotter cannot serve ([`check_format`]).
     ///
     /// A nydus data layer is committed without containerd applying it. On a
     /// chain holding one, an unpack may only add further nydus data
@@ -546,10 +566,15 @@ impl OverlayEngine {
         parent: Option<&str>,
         labels: &HashMap<String, String>,
     ) -> Result<()> {
+        let unpacked = labels.get(CRI_LAYER_DIGEST).map(String::as_str);
+        check_format(unpacked.unwrap_or("being unpacked"), labels)?;
         let Some(parent) = parent else {
             return Ok(());
         };
         let chain = store.parent_chain(parent)?;
+        for snap in &chain {
+            check_format(&snap.key, &snap.labels)?;
+        }
         let Some(data) = chain
             .iter()
             .find(|s| classify_layer(&s.labels) == LayerKind::NydusData)
@@ -1354,5 +1379,57 @@ mod tests {
             engine.prepare(&store, "k3", &base, &labels).unwrap(),
             PrepareOutcome::AlreadyExists { .. }
         ));
+    }
+
+    /// A bootstrap layer in upstream Nydus v3's format is refused when it is
+    /// unpacked, and a chain an older release committed with one when a
+    /// container starts on it. RAFS v5 and v6 markers and a missing one pass.
+    #[test]
+    fn a_nydus_v3_image_is_refused_by_name() {
+        use crate::source::{NYDUS_FS_VERSION, NYDUS_META_LAYER, TARGET_SNAPSHOT_REF};
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        let unpack = |name: &str, version: Option<&str>| {
+            let mut labels = HashMap::from([
+                (TARGET_SNAPSHOT_REF.to_string(), name.to_string()),
+                (NYDUS_META_LAYER.to_string(), "true".to_string()),
+            ]);
+            if let Some(version) = version {
+                labels.insert(NYDUS_FS_VERSION.to_string(), version.to_string());
+            }
+            engine
+                .prepare(&store, &format!("extract-1 {name}"), "", &labels)
+                .map(|_| labels)
+        };
+        for (name, version) in [("none", None), ("v5", Some("5")), ("v6", Some("6"))] {
+            unpack(name, version).unwrap();
+        }
+
+        let assert_refused = |e: anyhow::Error| {
+            assert!(
+                matches!(e.downcast_ref(), Some(ChainError::UnsupportedFormat { version, .. }) if version == "7"),
+                "{e:#}"
+            );
+            assert!(e.to_string().contains("Nydus v3"), "{e:#}");
+        };
+        assert_refused(unpack("v3", Some("7")).unwrap_err());
+        assert!(store.stat("extract-1 v3").is_err());
+
+        let mut labels = unpack("old", None).unwrap();
+        labels.insert(NYDUS_FS_VERSION.to_string(), "7".to_string());
+        engine
+            .commit(&store, "sha256:old", "extract-1 old", &labels)
+            .unwrap();
+        let none = HashMap::new();
+        assert_refused(
+            engine
+                .prepare(&store, "container", "sha256:old", &none)
+                .unwrap_err(),
+        );
+        assert_refused(
+            engine
+                .view(&store, "view", "sha256:old", &none)
+                .unwrap_err(),
+        );
     }
 }
