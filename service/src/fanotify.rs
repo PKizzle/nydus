@@ -52,8 +52,10 @@ use crate::fanotify_sys::{
 const TOKEN_EVENT_WAKER: usize = 1;
 const TOKEN_EVENT_FANOTIFY: usize = 2;
 
-/// Default capacity of the event buffer (must be ≥ `fanotify(7)` minimum of 4096).
-const EVENT_BUF_SIZE: usize = 256 * 1024;
+/// Capacity of an event buffer, the size `fanotify(7)` recommends at least. A pre-content event
+/// takes 48 bytes and blocks its reader, so one read takes the events of 85 readers; every user
+/// reads again until the queue is empty. Each worker of each image keeps one.
+const EVENT_BUF_SIZE: usize = 4096;
 
 /// Maximum number of events to process per poll wakeup.
 const MAX_EVENTS_PER_POLL: usize = 64;
