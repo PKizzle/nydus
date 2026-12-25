@@ -1,3 +1,6 @@
+{{- if and (eq .Values.snapshotterMode "global-default") (ne .Values.deploymentMode "hostSystemd") }}
+{{- fail "snapshotterMode=global-default needs deploymentMode=hostSystemd: after a node reboot containerd cannot start any pod without the default snapshotter, so a snapshotter in a pod never comes back. Set deploymentMode=hostSystemd, whose host service starts before the container runtime, or snapshotterMode=runtime-handler. To move an existing release, see \"Moving global-default from pod to hostSystemd\" in the chart README before you change anything." }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:

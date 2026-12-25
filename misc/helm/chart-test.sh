@@ -40,6 +40,19 @@ render pod-nohostpid.yaml --set daemonset.hostPID=false
 expect "hostPID=false: no init container" pod-nohostpid.yaml "$POD | .initContainers | length" 0
 expect "hostPID=false: no host-systemd ConfigMap" pod-nohostpid.yaml "[$CM] | length" 0
 
+echo "### global-default needs hostSystemd"
+if helm template t "$CHART" --set snapshotterMode=global-default > /dev/null 2> "$WORK/refused"; then
+  fail "pod mode with global-default renders"
+elif grep -q deploymentMode=hostSystemd "$WORK/refused" && grep -q snapshotterMode=runtime-handler "$WORK/refused"; then
+  pass "pod mode with global-default is refused, naming both ways out"
+else
+  fail "refused with another message: $(cat "$WORK/refused")"
+fi
+render host-global.yaml --set snapshotterMode=global-default --set deploymentMode=hostSystemd \
+  --set containerd.install.enable=true
+expect "hostSystemd with global-default renders" host-global.yaml \
+  "$POD | .initContainers[0].env[] | select(.name == \"SNAPSHOTTER_MODE\") | .value" global-default
+
 echo "### hostSystemd mode"
 render host.yaml --set deploymentMode=hostSystemd --set daemonset.hostPID=false \
   --set 'daemonset.env[0].name=RUST_LOG' --set 'daemonset.env[0].value=debug' \

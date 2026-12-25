@@ -207,6 +207,8 @@ runtimeClass:
 #                      This is the more isolated / best-practice option.
 #   global-default  -> the CRI GLOBAL default snapshotter is set to nydus (every pull uses it, with
 #                      overlay fallback). This is what SOCI's official docs do. No RuntimeClass used.
+#                      Needs deploymentMode=hostSystemd: after a node reboot containerd could not start
+#                      a snapshotter that runs in a pod, nor any other pod.
 snapshotterMode: runtime-handler
 
 # Optional cluster/namespace-wide default of runtimeClassName via a mutating admission policy.

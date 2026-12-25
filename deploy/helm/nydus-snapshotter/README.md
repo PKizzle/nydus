@@ -152,7 +152,8 @@ nydus-format images do not, because the annotations stay off.
 Apply by restarting the service (`systemctl restart k3s` or `k3s-agent`; `rke2-server` or
 `rke2-agent`).
 
-Setting the snapshotter globally couples this option to `global-default` mode. Review the
+Setting the snapshotter globally couples this option to `global-default` mode, which needs
+`deploymentMode: hostSystemd`. Review the
 [bootstrap-ordering hazard](#bootstrap-ordering-with-global-default) before adopting it.
 
 #### Option B: upstream Kubernetes (kubeadm / kops / kubespray) and vanilla containerd
@@ -337,6 +338,8 @@ before uninstalling.
 the new pod installs the unit. `hostSystemd` → `pod`: an init container of the `pod` mode DaemonSet
 stops and removes the unit before the in-pod snapshotter starts, so the two never run at once. Both
 switches restart the snapshotter, and the FUSE mounts of running containers do not survive them.
+Where nydus is containerd's default snapshotter, an upgrade cannot switch `pod` → `hostSystemd`; follow
+[these steps](#moving-global-default-from-pod-to-hostsystemd) instead.
 
 ## Snapshotter selection modes
 
@@ -377,6 +380,7 @@ retry once the snapshotter is available.
 
 nydus becomes the CRI default snapshotter for every image pull, with overlay fallback for
 non-accelerated images. This is the model the SOCI snapshotter documents. No RuntimeClass is created.
+It needs `deploymentMode: hostSystemd`; the chart refuses to render it with `pod`.
 
 #### Bootstrap-ordering with global-default
 
@@ -385,16 +389,66 @@ applied. If the runtime is restarted before the nydus snapshotter is running and
 reachable, all image and pod-sandbox operations fail, including the snapshotter's own image pull,
 which produces a node-level deadlock.
 
-Mitigations:
+So the snapshotter has to start before the runtime:
 
-- Prefer `runtime-handler` mode for `pod` mode deployments, where the default snapshotter is unchanged
-  and no ordering constraint exists.
-- For `global-default` mode, ensure the snapshotter starts before the runtime. `deploymentMode:
-  hostSystemd` orders its unit `Before=` the runtime units, which covers node reboots. In `pod` mode
-  there is no equivalent: after a node reboot, containerd cannot start any pod, the snapshotter's
-  included, until nydus is taken out of its configuration. The opt-in installer never restarts the
-  runtime on install in `global-default` mode; restart it manually after confirming the snapshotter
-  is Ready.
+- `deploymentMode: hostSystemd` orders its unit `Before=` the runtime units, which covers node reboots.
+- In `pod` mode there is no equivalent: after a node reboot, containerd cannot start any pod, the
+  snapshotter's included, until nydus is taken out of its configuration. The chart therefore refuses
+  `snapshotterMode: global-default` with `deploymentMode: pod`. Use `hostSystemd`, or
+  `runtime-handler` mode, where the default snapshotter is unchanged and no ordering constraint
+  exists.
+- The chart sees only its own values. A node whose containerd, k3s or RKE2 configuration names nydus as
+  the default snapshotter by other means (`snapshotter: nydus`, for example) has the same problem in
+  `pod` mode, also with `snapshotterMode: runtime-handler`.
+- The opt-in installer never restarts the runtime on install in `global-default` mode; restart it
+  manually after confirming the snapshotter is Ready.
+
+#### Moving global-default from pod to hostSystemd
+
+`helm upgrade` cannot switch a release that runs `global-default` in `pod` mode: the rolling update
+stops the old snapshotter, and containerd then cannot start the pod that installs the host unit. With
+`maxSurge` the unit does not start, because the old snapshotter still holds the metadata store.
+Uninstall and install again, in a maintenance window: from step 1 until the runtime restart in step 2, a
+node starts no new pods, and containers on fanotify or FUSE images break when the snapshotter stops.
+
+1. Remove the release. With `containerd.install.enable=true` this also takes nydus out of the containerd
+   configuration:
+
+   ```bash
+   helm get values nydus -n nydus-system -o yaml > values.yaml
+   helm uninstall nydus -n nydus-system
+   ```
+
+   Remove by hand what you configured by hand, such as `snapshotter: nydus` in the k3s or RKE2
+   configuration. The charts up to 3.6.6 leave the installer's settings in place in `pod` mode; delete
+   that block on every node, on k3s for example with:
+
+   ```bash
+   sed -i '/# BEGIN nydus-snapshotter/,/# END nydus-snapshotter/d' \
+     /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl
+   ```
+
+   For RKE2 the path has `rke2` instead of `k3s`, and for plain containerd it is
+   `/etc/containerd/config.toml`.
+2. Restart the runtime on every node (`systemctl restart k3s`, `k3s-agent`, `containerd`, …), unless
+   `containerd.install.autoRestart=true` did it. Nodes use overlayfs again; running containers keep
+   running. Images in nydus format do not start until step 4.
+3. Install the chart in the new mode, and wait until every pod is Ready:
+
+   ```bash
+   helm install nydus deploy/helm/nydus-snapshotter -n nydus-system -f values.yaml \
+     --set deploymentMode=hostSystemd --wait
+   ```
+
+   Configure by hand again what you removed by hand.
+4. Restart the runtime on every node again. From then on nydus is the default snapshotter, and the host
+   unit starts before the runtime after a reboot.
+
+A node that already cannot start pods, after a reboot or such an upgrade, recovers when nydus leaves its
+configuration: delete the installer's drop-in (`nydus-snapshotter.toml` in `config-v3.toml.d` or
+`/etc/containerd/conf.d`) or its marked block, and restart the runtime. The snapshotter's pod then
+starts and writes the settings back. In `pod` mode, go on with step 1 before the next reboot; in
+`hostSystemd` mode, go on with step 4.
 
 ## Default RuntimeClass injection
 
@@ -450,7 +504,7 @@ underlying config lives at
 | Key | Default | Description |
 | --- | --- | --- |
 | `image.repository` / `image.tag` | `…/nydus-snapshotter` / chart appVersion | Image bundling `containerd-nydus` + `nydus-image`. |
-| `snapshotterMode` | `runtime-handler` | `runtime-handler` (per-pod RuntimeClass) or `global-default` (CRI default). |
+| `snapshotterMode` | `runtime-handler` | `runtime-handler` (per-pod RuntimeClass) or `global-default` (CRI default; needs `deploymentMode: hostSystemd`). |
 | `config.profile` | `k3s` | Deployment profile stamped into the config TOML: `auto`, `k3s`, or `containerd`. Overridable at runtime via `NYDUS_SNAPSHOTTER_PROFILE` / `--profile`. |
 | `config.peerMirror.preset` | `k3s-spegel` | Peer-mirror preset: `k3s-spegel`, `spegel`, or `none`. Canonical key `peer_mirror` (old `spegel_mirror` is a serde alias). |
 | `deploymentMode` | `pod` | `pod` (snapshotter in the pod) or `hostSystemd` (host systemd unit installed by the pod); see [Deployment modes](#deployment-modes). |
