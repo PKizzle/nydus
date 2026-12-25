@@ -719,7 +719,9 @@ impl RafsV6SuperBlockExt {
         }
 
         let mut flags = self.flags();
-        flags &= RafsSuperFlags::HASH_BLAKE3.bits() | RafsSuperFlags::HASH_SHA256.bits();
+        flags &= RafsSuperFlags::HASH_BLAKE3.bits()
+            | RafsSuperFlags::HASH_SHA256.bits()
+            | RafsSuperFlags::HASH_KANGAROOTWELVE.bits();
         if flags.count_ones() != 1 {
             return Err(RafsError::InvalidMetadata(format!(
                 "invalid flags {:#x} related to digest algorithm in Rafs v6 extended superblock",
@@ -885,6 +887,7 @@ impl RafsV6SuperBlockExt {
 
         self.s_flags &= !RafsSuperFlags::HASH_BLAKE3.bits();
         self.s_flags &= !RafsSuperFlags::HASH_SHA256.bits();
+        self.s_flags &= !RafsSuperFlags::HASH_KANGAROOTWELVE.bits();
         self.s_flags |= c.bits();
     }
 
@@ -3160,6 +3163,31 @@ mod tests {
             ext.s_flags & RafsSuperFlags::ENCRYPTION_ASE_128_XTS.bits(),
             0
         );
+    }
+
+    /// The superblock names exactly one digest algorithm; changing it leaves no other bit behind.
+    #[test]
+    fn test_rafs_v6_super_block_ext_digester() {
+        use digest::Algorithm::{Blake3, KangarooTwelve, Sha256};
+        let end = DEVSLOT_TEST_END;
+        let bs = EROFS_BLOCK_SIZE_4096;
+        let sb = test_sb(2, 4 * bs);
+        let mut ext = test_ext_sb(2 * bs, 2);
+        let hashes = RafsSuperFlags::HASH_BLAKE3
+            | RafsSuperFlags::HASH_SHA256
+            | RafsSuperFlags::HASH_KANGAROOTWELVE;
+        for algorithm in [KangarooTwelve, Sha256, KangarooTwelve, Blake3] {
+            ext.set_digester(algorithm);
+            assert_eq!(
+                ext.s_flags & hashes.bits(),
+                RafsSuperFlags::from(algorithm).bits()
+            );
+            ext.validate(end, &sb, bs, 0).unwrap();
+        }
+        ext.s_flags |= RafsSuperFlags::HASH_KANGAROOTWELVE.bits();
+        assert!(ext.validate(end, &sb, bs, 0).is_err());
+        ext.s_flags &= !hashes.bits();
+        assert!(ext.validate(end, &sb, bs, 0).is_err());
     }
 
     #[test]

@@ -4521,8 +4521,13 @@ mod borrow_tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
     fn another_digest_algorithm_rechecks_the_cached_chunks() {
-        use digest::Algorithm::{Blake3, Sha256};
-        for (old, new) in [(Sha256, Blake3), (Blake3, Sha256)] {
+        use digest::Algorithm::{Blake3, KangarooTwelve, Sha256};
+        for (old, new) in [
+            (Sha256, Blake3),
+            (Blake3, Sha256),
+            (Sha256, KangarooTwelve),
+            (KangarooTwelve, Blake3),
+        ] {
             let root = TempDir::new().unwrap();
             let a = Image::fanotify(root.path(), "a", old);
             let old_chunks = chunks(&a.entry.blob_info);

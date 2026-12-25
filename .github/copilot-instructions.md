@@ -144,7 +144,7 @@ pub enum NydusError {
 
 ### Data Integrity
 - Implement end-to-end digest validation
-- Support multiple hash algorithms (SHA256, Blake3)
+- Support multiple hash algorithms (SHA256, Blake3, KangarooTwelve)
 - Verify chunk integrity on read operations
 - Detect and prevent supply chain attacks
 

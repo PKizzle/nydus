@@ -392,10 +392,10 @@ fn prepare_cmd_args(bti_string: &'static str) -> App {
                 .arg(
                     Arg::new("digester")
                         .long("digester")
-                        .help("Algorithm to digest data chunks:")
+                        .help("Algorithm to digest data chunks (unset: sha256 for a ref or tarfs conversion):")
                         .required(false)
                         .default_value("blake3")
-                        .value_parser(["blake3", "sha256"]),
+                        .value_parser(["blake3", "sha256", "kangarootwelve"]),
                 )
                 .arg( arg_config.clone() )
                 .arg(
@@ -859,7 +859,7 @@ fn prepare_cmd_args(bti_string: &'static str) -> App {
                         .help("Algorithm to digest data chunks:")
                         .required(false)
                         .default_value("blake3")
-                        .value_parser(["blake3", "sha256"]),
+                        .value_parser(["blake3", "sha256", "kangarootwelve"]),
                 )
                 .arg(
                     arg_output_json.clone(),
@@ -1217,16 +1217,10 @@ impl Command {
                         conversion_type, compressor
                     );
                 }
-                if matches.value_source("digester") != Some(ValueSource::DefaultValue)
-                    && digester != digest::Algorithm::Sha256
-                {
-                    info!(
-                        "only SHA256 is supported for conversion type {}, use SHA256 instead of {}",
-                        conversion_type, compressor
-                    );
-                }
                 compressor = compress::Algorithm::GZip;
-                digester = digest::Algorithm::Sha256;
+                if matches.value_source("digester") == Some(ValueSource::DefaultValue) {
+                    digester = digest::Algorithm::Sha256;
+                }
                 if blob_storage.is_none() && blob_cache_storage.is_none() {
                     bail!("all of --blob, --blob-dir and --blob-cache-dir are missing");
                 } else if !prefetch.disabled && prefetch.policy == PrefetchPolicy::Blob {
@@ -2672,6 +2666,71 @@ mod tests {
                 err.to_string().contains("--diff-id only applies"),
                 "{ty}: {err:#}"
             );
+        }
+    }
+
+    /// `targz-ref` uses SHA-256 unless `--digester` says otherwise, whatever the layer's
+    /// compression.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support getegid")]
+    fn ref_conversions_honour_an_explicit_digester() {
+        use nydus_utils::compress::{Algorithm as Compression, compress};
+        use nydus_utils::digest::Algorithm::{Blake3, KangarooTwelve, Sha256};
+
+        register_tracer!(TraceClass::Timing, TimingTracerClass);
+        register_tracer!(TraceClass::Event, EventTracerClass);
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut tar = tar::Builder::new(Vec::new());
+        let data = b"some layer content ".repeat(9000);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, "file", data.as_slice())
+            .unwrap();
+        let tar = tar.into_inner().unwrap();
+
+        for compression in [Compression::GZip, Compression::Zstd, Compression::None] {
+            for (digester, expected) in [
+                (None, Sha256),
+                (Some("sha256"), Sha256),
+                (Some("blake3"), Blake3),
+                (Some("kangarootwelve"), KangarooTwelve),
+            ] {
+                let case = format!("{compression}-{}", digester.unwrap_or("default"));
+                let work = dir.path().join(&case);
+                std::fs::create_dir(&work).unwrap();
+                let layer = work.join("layer");
+                std::fs::write(&layer, compress(&tar, compression).unwrap().0).unwrap();
+                let (work, bootstrap) = (work.display().to_string(), work.join("bootstrap"));
+                let mut args = vec![
+                    "nydus-image",
+                    "create",
+                    "--type",
+                    "targz-ref",
+                    "-D",
+                    &work,
+                    "-B",
+                ];
+                args.push(bootstrap.to_str().unwrap());
+                args.extend(digester.iter().flat_map(|d| ["--digester", *d]));
+                args.push(layer.to_str().unwrap());
+                let cmd =
+                    super::prepare_cmd_args(super::BTI_STRING.as_str()).get_matches_from(args);
+                Command::create(cmd.subcommand_matches("create").unwrap(), &super::BTI)
+                    .unwrap_or_else(|e| panic!("{case}: {e:#}"));
+
+                let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(
+                    &bootstrap,
+                    test_config(),
+                    false,
+                )
+                .unwrap();
+                assert_eq!(rs.meta.get_digester(), expected, "{case}");
+                let chunk = rs.superblock.get_chunk_info(0).unwrap();
+                let len = chunk.uncompressed_size() as usize;
+                let digest = nydus_utils::digest::RafsDigest::from_buf(&data[..len], expected);
+                assert_eq!(chunk.chunk_id(), &digest, "{case}");
+            }
         }
     }
 

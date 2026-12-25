@@ -1060,7 +1060,7 @@ fn build_artifact(
         let out_dir = convert_root.join(format!("l{i}-{}", input.slug()));
         fresh_dir(&out_dir)?;
         let bootstrap_i = out_dir.join("bootstrap");
-        let args = match input {
+        let mut args = match input {
             BuildInput::Layer(layer) if request.driver.oci_ref => {
                 targz_ref_args(&layer.path, &bootstrap_i, &out_dir, fs_version)
             }
@@ -1084,6 +1084,10 @@ fn build_artifact(
                 &excludes_for_directory(dir, &request.append_in_bootstrap),
             ),
         };
+        // Before the source, which stays last.
+        if let Some(digester) = &request.driver.digester {
+            args.splice(1..1, ["--digester".into(), digester.into()]);
+        }
         run_nydus_image(
             nydus_image,
             &args,
@@ -2164,7 +2168,8 @@ mod tests {
     }
 
     /// A source manifest that lists one layer digest twice converts in both
-    /// modes, and the merged bootstrap's blob table names that blob once.
+    /// modes, and the merged bootstrap's blob table names that blob once. The bootstrap has the
+    /// chunk digest algorithm asked for, or the default of its mode.
     #[test]
     #[ignore = "needs a nydus-image binary in NYDUS_IMAGE"]
     fn a_repeated_source_layer_converts_to_one_blob() {
@@ -2234,8 +2239,18 @@ mod tests {
         )
         .unwrap();
 
-        for oci_ref in [false, true] {
-            let target = dir.path().join(format!("target-{oci_ref}.tar"));
+        // The digest algorithm bits of the RAFS v6 superblock flags.
+        const BLAKE3: u64 = 0x4;
+        const SHA256: u64 = 0x8;
+        const KANGAROOTWELVE: u64 = 0x400;
+        for (run, oci_ref, digester, flag) in [
+            (0, false, None, BLAKE3),
+            (1, true, None, SHA256),
+            (2, false, Some("kangarootwelve"), KANGAROOTWELVE),
+            (3, true, Some("kangarootwelve"), KANGAROOTWELVE),
+            (4, true, Some("blake3"), BLAKE3),
+        ] {
+            let target = dir.path().join(format!("target-{run}.tar"));
             let mut argv = vec![
                 "nydusify".to_string(),
                 "convert".to_string(),
@@ -2248,6 +2263,7 @@ mod tests {
             if oci_ref {
                 argv.push("--oci-ref".to_string());
             }
+            argv.extend(digester.map(|d| format!("--digester={d}")));
             let crate::cli::Commands::Convert(args) =
                 <crate::cli::Cli as clap::Parser>::parse_from(argv).command
             else {
@@ -2257,7 +2273,7 @@ mod tests {
             // platform plan against the source registry first.
             let plan = crate::commands::convert::plan(&args).unwrap();
             let request = ConvertRequest::from_convert_args(&args, &plan, String::new()).unwrap();
-            let workspace = dir.path().join(format!("work-{oci_ref}"));
+            let workspace = dir.path().join(format!("work-{run}"));
             let pulled =
                 pull_source_from_archive(&request, &source, "linux/amd64", &workspace).unwrap();
             let inputs: Vec<BuildInput> = pulled
@@ -2277,7 +2293,7 @@ mod tests {
             )
             .unwrap();
 
-            let out = dir.path().join(format!("out-{oci_ref}"));
+            let out = dir.path().join(format!("out-{run}"));
             let imported = oci_archive::import(&target, &out, "linux/amd64").unwrap();
             let boot_layer = crate::engine::manifest::find_bootstrap_layer(&imported.manifest)
                 .expect("bootstrap layer");
@@ -2287,6 +2303,14 @@ mod tests {
                 &bootstrap,
             )
             .unwrap();
+            // `s_flags` opens the extended superblock, 128 bytes into the EROFS one at 1024.
+            let flags = std::fs::read(&bootstrap).unwrap()[1152..1160].to_vec();
+            let flags = u64::from_le_bytes(flags.try_into().unwrap());
+            assert_eq!(
+                flags & (BLAKE3 | SHA256 | KANGAROOTWELVE),
+                flag,
+                "run {run}"
+            );
             let report = out.join("check.json");
             let status = std::process::Command::new(&nydus_image)
                 .arg("check")

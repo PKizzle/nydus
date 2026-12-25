@@ -17,6 +17,9 @@ set -u
 NI="${NYDUS_IMAGE:-$(command -v nydus-image || echo ./target/release/nydus-image)}"
 ND="${NYDUSD:-$(command -v nydusd || echo ./target/release/nydusd)}"
 ROOT="${ROOT:-/var/tmp/fan-corrupt}"
+# Chunk digest algorithm (blake3, sha256, kangarootwelve), and the other one case 4 changes to.
+DIGESTER="${DIGESTER:-blake3}"
+OTHER_DIGESTER=sha256; [ "$DIGESTER" != sha256 ] || OTHER_DIGESTER=blake3
 LOG=$ROOT/nydusd.log
 DAEMON="[s]ingleton --config $ROOT/config.json"
 MARK=FANOTIFY_VALIDATE_0123456789ABCDEF
@@ -53,7 +56,7 @@ perl -e "print '$MARK' x 4096" > "$ROOT/src/hello.txt"
 head -c 262144 /dev/urandom > "$ROOT/src/random.bin"
 SRC_HELLO=$(sha256sum "$ROOT/src/hello.txt" | awk '{print $1}')
 SRC_RAND=$(sha256sum "$ROOT/src/random.bin" | awk '{print $1}')
-"$NI" create --fs-version 6 --compressor none -B "$ROOT/out/bootstrap" -D "$ROOT/out" \
+"$NI" create --fs-version 6 --compressor none --digester "$DIGESTER" -B "$ROOT/out/bootstrap" -D "$ROOT/out" \
   "$ROOT/src" >/dev/null || fail "nydus-image create"
 BLOB=$(ls "$ROOT/out" | grep -vE '^bootstrap' | head -1)
 [ -n "$BLOB" ] || fail "no data blob produced"
@@ -124,8 +127,8 @@ echo "$OUT" | grep -q "test result: ok. 1 passed" || fail "the takeover revoke t
 echo "case 3: a successor revokes only over a mount that opened the blob marked"
 
 step "case 4: another chunk digest algorithm over the same cache"
-"$NI" create --fs-version 6 --compressor none --digester sha256 --blob-id "$BLOB" \
-  -B "$ROOT/rehashed" -D "$ROOT/rehashed.d" "$ROOT/src" >/dev/null || fail "nydus-image create --digester sha256"
+"$NI" create --fs-version 6 --compressor none --digester "$OTHER_DIGESTER" --blob-id "$BLOB" \
+  -B "$ROOT/rehashed" -D "$ROOT/rehashed.d" "$ROOT/src" >/dev/null || fail "nydus-image create --digester $OTHER_DIGESTER"
 cmp "$ROOT/rehashed.d/$BLOB" "$ROOT/backend/$BLOB" || fail "the digest algorithm changed the blob"
 start_daemon
 cat "$ROOT/mnt/hello.txt" "$ROOT/mnt/random.bin" > /dev/null

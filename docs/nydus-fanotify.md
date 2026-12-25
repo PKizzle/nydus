@@ -683,7 +683,7 @@ origin, through a **node view** of its bootstrap (`nydus-image node-view`, see
 Residual risks: a kernel bug that corrupts a shared page corrupts it for every image of the
 domain; a page mapped before a chunk is revoked (a cache file corrupted on disk after it was
 verified) stays mapped in every process sharing it until unmapped; and the argument rests on the
-chunk digest (SHA-256 or BLAKE3) and SHA-256 being collision resistant.
+chunk digest (SHA-256, BLAKE3 or KangarooTwelve) and SHA-256 being collision resistant.
 
 ### Which images share, and when
 

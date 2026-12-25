@@ -253,6 +253,7 @@ impl RafsV5SuperBlock {
 
         self.s_flags &= !RafsSuperFlags::HASH_BLAKE3.bits();
         self.s_flags &= !RafsSuperFlags::HASH_SHA256.bits();
+        self.s_flags &= !RafsSuperFlags::HASH_KANGAROOTWELVE.bits();
         self.s_flags |= c.bits();
     }
 

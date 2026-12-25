@@ -324,6 +324,11 @@ bitflags! {
         const INLINED_CHUNK_DIGEST = 0x0000_0100;
         /// RAFS works in Tarfs mode, which directly uses tar streams as data blobs.
         const TARTFS_MODE = 0x0000_0200;
+        /// Use KangarooTwelve (KT128) to calculate digest.
+        ///
+        /// Not one of the `PRESERVED_COMPAT` bits: readers that know no KangarooTwelve accept
+        /// those, and a v5 one would then take the digests for BLAKE3.
+        const HASH_KANGAROOTWELVE = 0x0000_0400;
         /// Data chunks are not encrypted.
         const ENCRYPTION_NONE = 0x0100_0000;
         /// Data chunks are encrypted with AES-128-XTS.
@@ -357,6 +362,9 @@ impl From<RafsSuperFlags> for digest::Algorithm {
         match flags {
             x if x.contains(RafsSuperFlags::HASH_BLAKE3) => digest::Algorithm::Blake3,
             x if x.contains(RafsSuperFlags::HASH_SHA256) => digest::Algorithm::Sha256,
+            x if x.contains(RafsSuperFlags::HASH_KANGAROOTWELVE) => {
+                digest::Algorithm::KangarooTwelve
+            }
             _ => digest::Algorithm::Blake3,
         }
     }
@@ -367,6 +375,7 @@ impl From<digest::Algorithm> for RafsSuperFlags {
         match d {
             digest::Algorithm::Blake3 => RafsSuperFlags::HASH_BLAKE3,
             digest::Algorithm::Sha256 => RafsSuperFlags::HASH_SHA256,
+            digest::Algorithm::KangarooTwelve => RafsSuperFlags::HASH_KANGAROOTWELVE,
         }
     }
 }
@@ -1240,6 +1249,14 @@ mod tests {
         assert_eq!(
             digest::Algorithm::from(RafsSuperFlags::HASH_SHA256),
             digest::Algorithm::Sha256
+        );
+        assert_eq!(
+            digest::Algorithm::from(RafsSuperFlags::HASH_KANGAROOTWELVE),
+            digest::Algorithm::KangarooTwelve
+        );
+        assert_eq!(
+            RafsSuperFlags::from(digest::Algorithm::KangarooTwelve).bits(),
+            0x400
         );
         assert_eq!(
             digest::Algorithm::from(RafsSuperFlags::HASH_SHA256 | RafsSuperFlags::HASH_BLAKE3,),
