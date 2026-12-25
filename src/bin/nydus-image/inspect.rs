@@ -380,9 +380,7 @@ RAFS Blob Size:         {rafs_size}
                         .superblock
                         .get_extended_inode(*parent, false)?;
                     let parent_path = self.rafs_meta.path_from_ino(*parent)?;
-                    let child_count = parent_inode.get_child_count();
-                    for idx in 0..child_count {
-                        let child = parent_inode.get_child_by_index(idx)?;
+                    for child in parent_inode.get_children()? {
                         if child.ino() == ino {
                             file_paths.push(parent_path.join(child.name()));
                             break;
@@ -525,9 +523,7 @@ Blob ID: {}
         if !inode.is_dir() {
             return Ok(());
         }
-        let child_count = inode.get_child_count();
-        for idx in 0..child_count {
-            let child = inode.get_child_by_index(idx)?;
+        for child in inode.get_children()? {
             self.walk_dir_inner(child.as_ref(), Some(&path), Some(inode), cb)?;
         }
         Ok(())
@@ -548,9 +544,7 @@ Blob ID: {}
                         .superblock
                         .get_extended_inode(*parent, false)?;
                     let parent_path = self.rafs_meta.path_from_ino(*parent)?;
-                    let child_count = parent_inode.get_child_count();
-                    for idx in 0..child_count {
-                        let child = parent_inode.get_child_by_index(idx)?;
+                    for child in parent_inode.get_children()? {
                         if child.ino() == ino {
                             let path = parent_path.join(child.name());
                             outln!(r#"{}"#, path.to_string_lossy(),);

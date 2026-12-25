@@ -395,16 +395,17 @@ impl Iterator for RafsIterator<'_> {
             );
         };
         if node.is_dir() {
-            let children = 0..node.get_child_count();
-            for idx in children.rev() {
-                if let Ok(child) = node.get_child_by_index(idx) {
-                    let child_path = path.join(child.name());
-                    self.cursor_stack.push((child, child_path));
-                } else {
-                    error!(
-                        "failed to get child inode from the bootstrap, damaged or malicious file?"
-                    );
+            match node.get_children() {
+                Ok(children) => {
+                    for child in children.into_iter().rev() {
+                        let child_path = path.join(child.name());
+                        self.cursor_stack.push((child, child_path));
+                    }
                 }
+                Err(e) => error!(
+                    "failed to list directory inode {}, damaged or malicious file? {e}",
+                    node.ino()
+                ),
             }
         }
         Some((node, path))
