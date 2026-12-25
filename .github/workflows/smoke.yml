@@ -917,12 +917,18 @@ jobs:
       run: |
         sudo NYDUS_IMAGE=$PWD/target/release/nydus-image NYDUSD=$PWD/target/release/nydusd \
           bash misc/fusedev/file-handles.sh
+    - name: Prefetch stops at unmount
+      if: ${{ !cancelled() }}
+      run: |
+        sudo NYDUS_IMAGE=$PWD/target/release/nydus-image NYDUSD=$PWD/target/release/nydusd \
+          bash misc/fusedev/prefetch-umount.sh
     - name: Dump nydusd log
       if: failure()
       run: |
         sudo cat /var/tmp/fusedev-disk-pressure/nydusd.log || true
         sudo cat /var/tmp/fusedev-file-handles/nydusd.log || true
         sudo cat /var/tmp/fusedev-file-handles/nydusd-api.log || true
+        sudo cat /var/tmp/fusedev-prefetch-umount/nydusd.log || true
 
   takeover-test:
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}

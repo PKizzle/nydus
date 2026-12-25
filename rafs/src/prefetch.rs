@@ -14,13 +14,14 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use nydus_storage::backend::RequestSource;
 use nydus_storage::cache::BlobCache;
 use nydus_storage::device::{BlobChunkInfo, BlobInfo};
+use nydus_storage::factory::BLOB_FACTORY;
 
 use crate::metadata::{RafsInodeExt, RafsSuper};
 
@@ -106,7 +107,6 @@ struct State {
     stop_flag: AtomicBool,
     progress: PrefetchProgress,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
-    thread_cv: Condvar,
     threads_count: usize,
     rate_limiter: Option<Arc<Mutex<RateLimiter>>>,
     max_retry_per_blob: u64,
@@ -145,7 +145,6 @@ impl BlobPrefetcher {
                 stop_flag: AtomicBool::new(false),
                 progress: PrefetchProgress::default(),
                 thread: Mutex::new(None),
-                thread_cv: Condvar::new(),
                 threads_count,
                 rate_limiter,
                 max_retry_per_blob: DEFAULT_MAX_RETRY,
@@ -191,36 +190,21 @@ impl BlobPrefetcher {
                     Err(e) => error!("BlobPrefetcher: failed to build blobs: {:?}", e),
                 }
                 *prefetcher.state.thread.lock().unwrap() = None;
-                prefetcher.state.thread_cv.notify_all();
                 info!("BlobPrefetcher: thread completed");
+                // The image may have been unmounted meanwhile, with this thread the last cache user.
+                drop(prefetcher);
+                BLOB_FACTORY.gc(None);
             })?;
 
         *thread = Some(handle);
         Ok(())
     }
 
-    /// Stop the prefetcher, waiting up to 5 seconds for the thread to finish.
+    /// Stop the prefetcher without waiting for its threads: they exit once the read each has in
+    /// flight returns.
     pub fn stop(&self) {
         info!("BlobPrefetcher: stopping");
         self.state.stop_flag.store(true, Ordering::Release);
-
-        let timeout = Duration::from_secs(5);
-        let deadline = Instant::now() + timeout;
-        let mut thread = self.state.thread.lock().unwrap();
-        while thread.is_some() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                warn!("BlobPrefetcher: timed out waiting, detaching thread");
-                let _ = thread.take();
-                break;
-            }
-            let (guard, _) = self
-                .state
-                .thread_cv
-                .wait_timeout(thread, remaining)
-                .unwrap();
-            thread = guard;
-        }
     }
 
     /// Get progress tracking data.
@@ -754,7 +738,6 @@ mod tests {
             stop_flag: AtomicBool::new(stop),
             progress: PrefetchProgress::default(),
             thread: Mutex::new(None),
-            thread_cv: Condvar::new(),
             threads_count: 2,
             rate_limiter: None,
             max_retry_per_blob: 3,

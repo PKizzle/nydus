@@ -1323,6 +1323,8 @@ impl DaemonSupervisor {
         // Fully torn down: a preserved fd or state blob left behind would
         // revive a daemon nobody references on the next start.
         self.clear_failover_state(&slug_for(image_ref));
+        // Dropping the daemon closes its blob caches, which waits for their worker threads.
+        blocking::unblock(move || drop(inst)).await;
         true
     }
 

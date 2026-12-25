@@ -1206,25 +1206,18 @@ impl BlobCache for FileCacheEntry {
     }
 
     fn stop_prefetch(&self) -> StorageResult<()> {
-        loop {
-            let val = self.prefetch_state.load(Ordering::Acquire);
-            if val > 0
-                && self
-                    .prefetch_state
-                    .compare_exchange(val, val - 1, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_err()
-            {
-                continue;
-            }
-
-            if val == 0 {
-                warn!("storage: inaccurate prefetch status");
-            }
-            if val == 0 || val == 1 {
-                self.workers.flush_pending_prefetch_requests(&self.blob_id);
-                return Ok(());
-            }
+        let previous =
+            self.prefetch_state
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |val| {
+                    val.checked_sub(1)
+                });
+        match previous {
+            Ok(1) => self.workers.flush_pending_prefetch_requests(&self.blob_id),
+            // Another mount sharing the blob still prefetches.
+            Ok(_) => {}
+            Err(_) => warn!("storage: inaccurate prefetch status"),
         }
+        Ok(())
     }
 
     fn is_prefetch_active(&self) -> bool {
@@ -4243,6 +4236,22 @@ mod borrow_tests {
                 );
             }
         }
+    }
+
+    /// Mounts sharing a blob each start its prefetch; one of them stopping leaves it running.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
+    fn prefetch_stops_with_the_last_of_its_users() {
+        let root = TempDir::new().unwrap();
+        let entry = Image::plain(root.path(), "a").entry;
+        entry.start_prefetch().unwrap();
+        entry.start_prefetch().unwrap();
+        entry.stop_prefetch().unwrap();
+        assert!(entry.is_prefetch_active());
+        entry.stop_prefetch().unwrap();
+        assert!(!entry.is_prefetch_active());
+        entry.stop_prefetch().unwrap();
+        assert!(!entry.is_prefetch_active());
     }
 
     #[test]
