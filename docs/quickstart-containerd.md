@@ -10,6 +10,20 @@ below is the same.
 
 ## 1. Build / install the binary
 
+Install the `.deb` or `.rpm` from the [release](https://github.com/PKizzle/nydus/releases/latest) page:
+
+```bash
+sudo apt install ./nydus-static-<version>-linux-<arch>.deb   # Debian, Ubuntu
+sudo dnf install ./nydus-static-<version>-linux-<arch>.rpm   # Fedora, RHEL
+```
+
+It puts the binaries into `/usr/bin` and adds `/etc/nydus/config.toml` (kept across upgrades when
+edited) and the `nydus-snapshotter` systemd unit. The package never enables, starts or restarts the
+unit: do that in step 4, and after an upgrade run `sudo systemctl daemon-reload` and
+`sudo systemctl restart nydus-snapshotter` when you want the new version to take over.
+
+Or build it:
+
 ```bash
 cargo build --release -p nydus-snapshotter --bin containerd-nydus
 sudo install -m0755 target/release/containerd-nydus /usr/local/bin/containerd-nydus
@@ -100,7 +114,7 @@ Restart containerd after editing: `sudo systemctl restart containerd`.
 Start the snapshotter **before** containerd needs it. The reference systemd unit is
 [../misc/performance/nydus-snapshotter.service](../misc/performance/nydus-snapshotter.service)
 (`Type=notify` + a file-descriptor store so container mounts survive a snapshotter restart / hot
-upgrade):
+upgrade). The `.deb` and `.rpm` packages install it, so skip the `cp`:
 
 ```bash
 sudo cp misc/performance/nydus-snapshotter.service /etc/systemd/system/

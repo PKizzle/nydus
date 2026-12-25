@@ -1,6 +1,7 @@
-[**[⬇️ Download]**](https://github.com/dragonflyoss/nydus/releases)
+[**[⬇️ Download]**](https://github.com/PKizzle/nydus/releases/latest)
 [**[📖 Website]**](https://nydus.dev/)
-[**[☸ Quick Start (Kubernetes)**]](https://github.com/containerd/nydus-snapshotter/blob/main/docs/run_nydus_in_kubernetes.md)
+[**[🚀 Quick Start (containerd)**]](./docs/quickstart-containerd.md)
+[**[☸ Quick Start (Kubernetes)**]](./deploy/helm/nydus-snapshotter/README.md)
 [**[🤓 Quick Start (nerdctl)**]](https://github.com/containerd/nerdctl/blob/master/docs/nydus.md)
 [**[❓ FAQs & Troubleshooting]**](https://github.com/dragonflyoss/nydus/wiki/FAQ)
 
@@ -8,17 +9,16 @@
 
 <p><img src="misc/logo.svg" width="170"></p>
 
-[![Release Version](https://img.shields.io/github/v/release/dragonflyoss/nydus?style=flat)](https://github.com/dragonflyoss/nydus/releases)
+[![Release Version](https://img.shields.io/github/v/release/PKizzle/nydus?style=flat)](https://github.com/PKizzle/nydus/releases/latest)
 [![License](https://img.shields.io/crates/l/nydus-rs)](https://crates.io/crates/nydus-rs)
 [![Twitter](https://img.shields.io/twitter/url?style=social&url=https%3A%2F%2Ftwitter.com%2Fdragonfly_oss)](https://twitter.com/dragonfly_oss)
-[![Nydus Stars](https://img.shields.io/github/stars/dragonflyoss/nydus?label=Nydus%20Stars&style=social)](https://github.com/dragonflyoss/nydus)
-[![Nydus DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/dragonflyoss/nydus)
+[![Nydus Stars](https://img.shields.io/github/stars/PKizzle/nydus?label=Nydus%20Stars&style=social)](https://github.com/PKizzle/nydus)
 
-[![Smoke Test](https://github.com/dragonflyoss/nydus/actions/workflows/smoke.yml/badge.svg?event=schedule)](https://github.com/dragonflyoss/nydus/actions/workflows/smoke.yml?query=event%3Aschedule)
-[![Image Conversion](https://github.com/dragonflyoss/nydus/actions/workflows/convert.yml/badge.svg?event=schedule)](https://github.com/dragonflyoss/nydus/actions/workflows/convert.yml?query=event%3Aschedule)
-[![Release Test Daily](https://github.com/dragonflyoss/nydus/actions/workflows/release.yml/badge.svg?event=schedule)](https://github.com/dragonflyoss/nydus/actions/workflows/release.yml?query=event%3Aschedule)
-[![Benchmark](https://github.com/dragonflyoss/nydus/actions/workflows/benchmark.yml/badge.svg?event=schedule)](https://github.com/dragonflyoss/nydus/actions/workflows/benchmark.yml?query=event%3Aschedule)
-[![Coverage](https://codecov.io/gh/dragonflyoss/nydus/branch/master/graph/badge.svg)](https://codecov.io/gh/dragonflyoss/nydus)
+[![Smoke Test](https://github.com/PKizzle/nydus/actions/workflows/smoke.yml/badge.svg?event=schedule)](https://github.com/PKizzle/nydus/actions/workflows/smoke.yml?query=event%3Aschedule)
+[![Image Conversion](https://github.com/PKizzle/nydus/actions/workflows/convert.yml/badge.svg?event=schedule)](https://github.com/PKizzle/nydus/actions/workflows/convert.yml?query=event%3Aschedule)
+[![Release Test Daily](https://github.com/PKizzle/nydus/actions/workflows/release.yml/badge.svg?event=schedule)](https://github.com/PKizzle/nydus/actions/workflows/release.yml?query=event%3Aschedule)
+[![Benchmark](https://github.com/PKizzle/nydus/actions/workflows/benchmark.yml/badge.svg?event=schedule)](https://github.com/PKizzle/nydus/actions/workflows/benchmark.yml?query=event%3Aschedule)
+[![Coverage](https://codecov.io/gh/PKizzle/nydus/branch/production/graph/badge.svg)](https://codecov.io/gh/PKizzle/nydus)
 
 ## Introduction
 Nydus implements a content-addressable file system on the RAFS format, which enhances the current OCI image specification by improving container launch speed, image space and network bandwidth efficiency, and data integrity.
@@ -40,7 +40,7 @@ The following Benchmarking results demonstrate that Nydus images significantly o
 
 - **On-demand Load**: Container images/packages are downloaded on-demand in chunk unit to boost startup.
 - **Chunk Deduplication**: Chunk level data de-duplication cross-layer or cross-image to reduce storage, transport, and memory cost.
-- **Compatible with Ecosystem**: Storage backend support with Registry, OSS, NAS, Shared Disk, and [P2P service](https://d7y.io/). Compatible with the [OCI images](https://github.com/dragonflyoss/nydus/blob/master/docs/nydus-zran.md), and provide native [eStargz images](https://github.com/containerd/stargz-snapshotter) support.
+- **Compatible with Ecosystem**: Storage backend support with Registry, OSS, NAS, Shared Disk, and [P2P service](https://d7y.io/). Compatible with the [OCI images](./docs/nydus-zran.md), and provide native [eStargz images](https://github.com/containerd/stargz-snapshotter) support.
 - **Data Analyzability**: Record accesses, data layout optimization, prefetch, IO amplification, abnormal behavior detection.
 - **POSIX Compatibility**: In-Kernel EROFS or FUSE filesystems together with overlayfs provide full POSIX compatibility
 - **I/O optimization**: Use merged filesystem tree, data prefetching and User I/O amplification to reduce read latency and improve user I/O performance.
@@ -48,13 +48,18 @@ The following Benchmarking results demonstrate that Nydus images significantly o
 ## Ecosystem
 ### Nydus tools
 
-| Tool                                                                                         | Description                                                                                                                                                |
-| -------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [nydusd](https://github.com/dragonflyoss/nydus/blob/master/docs/nydusd.md)                   | Nydus user-space daemon, it processes all fanotify/FUSE messages from the kernel and parses Nydus images to fullfil those requests                          |
-| [nydus-image](https://github.com/dragonflyoss/nydus/blob/master/docs/nydus-image.md)         | Convert a single layer of OCI format container image into a nydus format container image generating meta part file and data part file respectively         |
-| [nydusify](./docs/nydusify-rust.md)                                                          | The Rust converter CLI (`nydusify/` crate). It pulls an OCI image, invokes `nydus-image create` to convert it, and pushes the converted image back to registry and data storage |
-| [nydusctl](https://github.com/dragonflyoss/nydus/blob/master/docs/nydus-image.md)            | Nydusd CLI client (`nydus-image inspect`), query daemon's working status/metrics and configure it                                                          |
-| [nydus-backend-proxy](./contrib/nydus-backend-proxy/README.md)                               | A simple HTTP server to serve local directory as a blob backend for nydusd                                                                                 |
+| Tool                                                           | Description                                                                                                                                                                     |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [containerd-nydus](./docs/quickstart-containerd.md)            | The containerd snapshotter (`snapshotter/` crate). It prepares container root filesystems from Nydus images and runs the nydusd services in-process                             |
+| [nydusd](./docs/nydusd.md)                                     | Nydus user-space daemon, it processes all fanotify/FUSE messages from the kernel and parses Nydus images to fulfill those requests                                              |
+| [nydus-image](./docs/nydus-image.md)                           | Convert a single layer of OCI format container image into a nydus format container image generating meta part file and data part file respectively                              |
+| [nydusify](./docs/nydusify-rust.md)                            | The Rust converter CLI (`nydusify/` crate). It pulls an OCI image, invokes `nydus-image create` to convert it, and pushes the converted image back to registry and data storage |
+| [nydusctl](./src/bin/nydusctl)                                 | Nydusd CLI client, query daemon's working status/metrics and configure it                                                                                                       |
+| [nydus-credential-bridge](./docs/credentials.md)               | Hands registry credentials to the snapshotter's in-memory auth store, for example from a kubelet credential provider                                                            |
+| [nydus-migrate](./snapshotter/src/bin/nydus-migrate.rs)        | Migrate and repair the snapshot metadata of a legacy Go snapshotter                                                                                                             |
+| [nydus-backend-proxy](./contrib/nydus-backend-proxy/README.md) | A simple HTTP server to serve local directory as a blob backend for nydusd (source only)                                                                                        |
+
+The [releases](https://github.com/PKizzle/nydus/releases/latest) ship these binaries for Linux as `.tgz` (amd64, arm64, ppc64le, riscv64), `.deb`, `.rpm` and `.zip` (amd64, arm64). The macOS `.tgz` (amd64, arm64) contains `nydusd`, `nydusctl`, `nydus-image` and `nydusify`.
 
 ### Supported platforms
 
@@ -65,9 +70,9 @@ The following Benchmarking results demonstrate that Nydus images significantly o
 | Distribution  | [Dragonfly](https://github.com/dragonflyoss/dragonfly)                                                          | Improve the runtime performance of Nydus image even further with the Dragonfly P2P data distribution system                                                  | ✅      |
 | Build         | [Buildkit](https://github.com/nydusaccelerator/buildkit/blob/master/docs/nydus.md)                              | Provides the ability to build and export Nydus images directly from Dockerfile                                                                               | ✅      |
 | Build/Runtime | [Nerdctl](https://github.com/containerd/nerdctl/blob/master/docs/nydus.md)                                      | The containerd client to build or run (requires nydus snapshotter) Nydus image                                                                               | ✅      |
-| Runtime       | [Docker / Moby](https://github.com/dragonflyoss/nydus/blob/master/docs/docker-env-setup.md)                     | Run Nydus image in Docker container with containerd and nydus-snapshotter                                                                                    | ✅      |
-| Runtime       | [Kubernetes](https://github.com/containerd/nydus-snapshotter/blob/main/docs/run_nydus_in_kubernetes.md)         | Run Nydus image using CRI interface                                                                                                                          | ✅      |
-| Runtime       | [Containerd](https://github.com/containerd/nydus-snapshotter)                                                   | Nydus Snapshotter, a containerd remote plugin to run Nydus image                                                                                             | ✅      |
+| Runtime       | [Docker / Moby](./docs/docker-env-setup.md)                                                                     | Run Nydus image in Docker container with containerd and nydus-snapshotter                                                                                    | ✅      |
+| Runtime       | [Kubernetes](./deploy/helm/nydus-snapshotter/README.md)                                                         | Run Nydus image using CRI interface                                                                                                                          | ✅      |
+| Runtime       | [Containerd](./docs/quickstart-containerd.md)                                                                   | `containerd-nydus`, a containerd remote plugin to run Nydus image                                                                                            | ✅      |
 | Runtime       | [CRI-O / Podman](https://github.com/containers/nydus-storage-plugin)                                            | Run Nydus image with CRI-O or Podman                                                                                                                         | 🚧      |
 | Runtime       | [KataContainers](https://github.com/kata-containers/kata-containers/blob/main/docs/design/kata-nydus-design.md) | Run Nydus image in KataContainers as a native solution                                                                                                       | ✅      |
 | Runtime       | [EROFS](https://www.kernel.org/doc/html/latest/filesystems/erofs.html)                                          | Run Nydus image directly in-kernel EROFS for even greater performance improvement                                                                            | ✅      |
@@ -93,23 +98,21 @@ Build Nydus image from Dockerfile directly: [Buildkit](https://github.com/nydusa
 Build Nydus layer from various sources: [Nydus Image Builder](./docs/nydus-image.md).
 
 #### Image prefetch optimization
-To further reduce container startup time, a nydus image with a prefetch list can be built using the NRI plugin (containerd >=1.7): [Container Image Optimizer](https://github.com/containerd/nydus-snapshotter/blob/main/docs/optimize_nydus_image.md)
+To further reduce container startup time, a nydus image with a prefetch list can be built using the NRI plugin (containerd >=1.7): [nydus-optimizer-nri-plugin](./snapshotter/src/bin/nydus-optimizer-nri-plugin.rs)
 
 ## Run
 ### Quick Start
 
-For more details on how to lazily start a container with `nydus-snapshotter` and nydus image on Kubernetes nodes or locally use `nerdctl` rather than CRI, please refer to [Nydus Setup](./docs/containerd-env-setup.md)
+For more details on how to lazily start a container with `containerd-nydus` and nydus image on Kubernetes nodes or locally use `nerdctl` rather than CRI, please refer to [Nydus Setup](./docs/containerd-env-setup.md)
 
 ### Run Nydus Snapshotter
 
-Nydus-snapshotter is a non-core sub-project of containerd.
-
-Check out its code and tutorial from [Nydus-snapshotter repository](https://github.com/containerd/nydus-snapshotter).
+The snapshotter `containerd-nydus` is part of this repository ([snapshotter/](./snapshotter)). The `.deb` and `.rpm` packages install it with a systemd unit and a default configuration; follow the [quickstart](./docs/quickstart-containerd.md) to set it up, or use the [Helm chart](./deploy/helm/nydus-snapshotter/README.md) on Kubernetes.
 It works as a `containerd` remote snapshotter to help setup container rootfs with nydus images, which handles nydus image format when necessary. When running without nydus images, it is identical to the containerd's builtin overlayfs snapshotter.
 
 ### Run Nydusd Daemon
 
-Normally, users do not need to start `nydusd` by hand. It is started by `nydus-snapshotter` when a container rootfs is prepared.
+Normally, users do not need to start `nydusd` by hand. `containerd-nydus` runs the same services in-process when it prepares a container rootfs.
 
 Run Nydusd Daemon to serve Nydus image: [Nydusd](./docs/nydusd.md).
 
@@ -141,7 +144,7 @@ Nydus can also run with macfuse(a.k.a osxfuse). For more details please read [ny
 
 ### Run eStargz image (with lazy pulling)
 
-The containerd remote snapshotter plugin [nydus-snapshotter](https://github.com/containerd/nydus-snapshotter) can be used to run nydus images, or to run [eStargz](https://github.com/containerd/stargz-snapshotter) images directly by appending `--enable-stargz` command line option.
+The Go snapshotter [containerd/nydus-snapshotter](https://github.com/containerd/nydus-snapshotter) can be used to run nydus images, or to run [eStargz](https://github.com/containerd/stargz-snapshotter) images directly by appending `--enable-stargz` command line option.
 
 In the future, `zstd::chunked` can work in this way as well.
 
@@ -151,9 +154,9 @@ Using the key features of nydus as native in your project without preparing and 
 
 ## Documentation
 
-Please visit [**Wiki**](https://github.com/dragonflyoss/nydus/wiki), or [**docs**](./docs)
+Please visit [**docs**](./docs), or the upstream [**Wiki**](https://github.com/dragonflyoss/nydus/wiki).
 
-There is also a very nice [Devin](https://devin.ai/) generated document available at [**deepwiki**](https://deepwiki.com/dragonflyoss/nydus).
+There is also a very nice [Devin](https://devin.ai/) generated document of the upstream project available at [**deepwiki**](https://deepwiki.com/dragonflyoss/nydus).
 
 ## Community
 

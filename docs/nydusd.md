@@ -11,7 +11,7 @@
 
 ### Get binary from release page
 
-Get `nydusd` binary from [release](https://github.com/dragonflyoss/nydus/releases/latest) page.
+Get `nydusd` binary from [release](https://github.com/PKizzle/nydus/releases/latest) page.
 
 ## Run Nydusd Daemon
 
@@ -43,7 +43,7 @@ EOF
 ```
 
 ### Run With FUSE
-If no `/path/to/bootstrap` is available, please refer to [nydus-image.md](https://github.com/dragonflyoss/nydus/blob/master/docs/nydus-image.md) for more details.
+If no `/path/to/bootstrap` is available, please refer to [nydus-image.md](./nydus-image.md) for more details.
 
 ``` shell
 sudo mkdir -p /var/lib/nydus/blobs/
@@ -75,7 +75,7 @@ mount either through the API; a virtio-fs daemon started without a bootstrap or 
 which serves passthrough mounts, does not offer `EXPORT_SUPPORT`. `misc/fusedev/file-handles.sh` checks the handle behaviour end to end.
 
 ### Run With Virtio-FS
-If no `/path/to/bootstrap` is available, please refer to [nydus-image.md](https://github.com/dragonflyoss/nydus/blob/master/docs/nydus-image.md) for more details.
+If no `/path/to/bootstrap` is available, please refer to [nydus-image.md](./nydus-image.md) for more details.
 
 Virtio-fs is supported by both [QEMU](https://www.qemu.org/) and [Cloud-hypervisor](https://github.com/cloud-hypervisor/cloud-hypervisor). To run `nydusd` with virtio-fs support, first start it with `--sock` option to expose a virtio-fs socket endpoint.
 
