@@ -274,3 +274,11 @@ cyper-core = { path = "third_party/cyper-core" }
 # (currently 0.14.0) — same [[patch.unused]] trap as compio-executor above. Drop trigger:
 # upstream releases the fix; see docs/dependencies.md.
 fuse-backend-rs = { path = "third_party/fuse-backend-rs" }
+
+# Local fix for building nydus-format 3.0.1 on macOS, which `nydus-image` and `nydusify` are
+# released for. It compares a file mode as `u32` with libc's `S_IF*` constants, which are 16 bits
+# wide there; the vendored copy compares as `mode_t`. The vendored `version` MUST track the
+# requirement in builder/Cargo.toml and nydusify/Cargo.toml (currently 3.0.1) — same
+# [[patch.unused]] trap as compio-executor above. Drop trigger: an upstream release that builds
+# on macOS; see docs/dependencies.md.
+nydus-format = { path = "third_party/nydus-format" }

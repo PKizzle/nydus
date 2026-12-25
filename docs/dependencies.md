@@ -151,6 +151,23 @@ cuts a release that lets us switch to a version requirement.
   that release and delete `third_party/fuse-backend-rs/` + the
   `[patch.crates-io]` entry.
 
+### nydus-format (patches 3.0.1)
+
+- **Upstream**: https://github.com/dragonflyoss/nydus (directory `nydus-format`)
+- **Local copy**: `third_party/nydus-format/`
+- **Patch target**: `[patch.crates-io]` in `Cargo.toml` (root). The vendored
+  `version` must track the requirement in `builder/Cargo.toml` and
+  `nydusify/Cargo.toml` (same [[patch.unused]] trap as compio-executor).
+- **Bug fixed**: the crate does not compile on macOS. `ErofsDirent::file_type_from_mode`
+  compares a file mode as `u32` with libc's `S_IF*` constants, which have the
+  type `mode_t`: 32 bits on Linux, 16 bits on macOS. The vendored copy compares
+  as `mode_t` (see the "NYDUS LOCAL PATCH" comment in
+  `third_party/nydus-format/src/erofs/dirent.rs`).
+- **Upstream PR/issue status**: **NOT YET FILED.**
+- **Drop trigger**: upstream publishes a release that builds on macOS; bump the
+  requirement to it and delete `third_party/nydus-format/` + the
+  `[patch.crates-io]` entry.
+
 ## Git-pinned dependencies (not on crates.io versions)
 
 ### containerd-snapshots

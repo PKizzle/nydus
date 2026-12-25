@@ -3518,8 +3518,6 @@ dependencies = [
 [[package]]
 name = "nydus-format"
 version = "3.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f02d36943f86cbad3e03996323d813755156531bb19694f21a51304f7d885c17"
 dependencies = [
  "blake3",
  "crc32c",
