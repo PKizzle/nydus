@@ -947,7 +947,7 @@ impl AutoAccelDiscovery {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_support {
     use super::*;
     use crate::peer_mirror::test_support;
