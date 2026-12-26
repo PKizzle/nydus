@@ -1,6 +1,6 @@
 # nydus-storage
 
-The core storage subsystem for [Nydus Image Service](https://nydus.dev/) to:
+The core storage subsystem for Eutykos, a fork of [Nydus Image Service](https://github.com/dragonflyoss/nydus) to:
 - Fetch blob objects from storage backend such as Registry, OSS, S3, local disk and file systems etc.
 - Load data from storage backend on demand.
 - Cache blob objects on local storage.

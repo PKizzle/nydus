@@ -1,11 +1,11 @@
-# Nydus Architecture
+# Eutykos Architecture
 
 > **Version:** 3.0 (Rust snapshotter rewrite)
 > **Status:** Implementation in progress
 
 ## Overview
 
-Nydus is a high-performance container image service that implements a content-addressable filesystem on the RAFS format. It enhances the OCI image specification with on-demand loading, chunk-level deduplication, and improved container startup performance.
+Eutykos is a fork of [Nydus](https://github.com/dragonflyoss/nydus). It is a high-performance container image service that implements a content-addressable filesystem on the RAFS format. It enhances the OCI image specification with on-demand loading, chunk-level deduplication, and improved container startup performance.
 
 Starting with v3.0, the **containerd remote snapshotter** (formerly a separate Go project at `containerd/nydus-snapshotter`) has been rewritten in Rust and merged into this repository as the `snapshotter/` crate. The snapshotter and nydusd daemon now ship as a **single binary** (`containerd-nydus`), with nydus-service linked in-process rather than spawned as a child process.
 

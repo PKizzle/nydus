@@ -69,6 +69,12 @@ pub enum ConnectionError {
     /// A network failure described only by a message.
     #[error("network error, {0}")]
     ErrorWithMsg(String),
+    /// The server answered 404. A dedicated variant, because `retry_op` does not retry it.
+    #[error("network error, {0}")]
+    NotFound(String),
+    /// The server answered 401 or 403. A dedicated variant, because `retry_op` retries it once.
+    #[error("network error, {0}")]
+    AccessDenied(String),
     /// A failure reported by the HTTP client.
     #[error("network error, {0}")]
     Common(#[source] cyper::Error),
@@ -84,6 +90,17 @@ pub enum ConnectionError {
     /// The calling thread could not create the compio runtime that drives the request.
     #[error("{0}")]
     Runtime(#[from] crate::compio_rt::RuntimeUnavailable),
+}
+
+impl ConnectionError {
+    /// The error for a response whose status fails the request.
+    pub(crate) fn from_status(status: StatusCode, msg: String) -> Self {
+        match status {
+            StatusCode::NOT_FOUND => ConnectionError::NotFound(msg),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ConnectionError::AccessDenied(msg),
+            _ => ConnectionError::ErrorWithMsg(msg),
+        }
+    }
 }
 
 /// Specialized `Result` for network communication.
@@ -369,7 +386,8 @@ pub(crate) fn respond(resp: Response, catch_status: bool) -> ConnectionResult<Re
     if !catch_status || is_success_status(resp.status()) {
         Ok(resp)
     } else {
-        Err(ConnectionError::ErrorWithMsg(resp.text()))
+        let status = resp.status();
+        Err(ConnectionError::from_status(status, resp.text()))
     }
 }
 
@@ -412,9 +430,10 @@ pub(crate) fn check_range_status(
             )
         })
         .unwrap_or_default();
-    Err(ConnectionError::ErrorWithMsg(format!(
-        "unexpected HTTP {status} response to Range {range}{content_range}"
-    )))
+    Err(ConnectionError::from_status(
+        status,
+        format!("unexpected HTTP {status} response to Range {range}{content_range}"),
+    ))
 }
 
 /// A network connection to communicate with remote server.

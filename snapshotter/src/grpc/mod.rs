@@ -1398,12 +1398,13 @@ impl snapshots::Snapshotter for NydusSnapshotter {
         let timer = self.metrics.start_snapshot_operation("commit");
         let result = async {
             info!(name, key, ?labels, "commit snapshot");
-            let store = self.store.as_ref();
             // Commit consumes the active key, so no remove(key) will ever
             // release what it held.
             let holds = self.daemon_holds(&key);
-            self.overlay
-                .commit(store, &name, &key, &labels)
+            let (overlay, store) = (self.overlay.clone(), Arc::clone(&self.store));
+            let (commit_name, commit_key) = (name.clone(), key.clone());
+            blocking::unblock(move || overlay.commit(&store, &commit_name, &commit_key, &labels))
+                .await
                 .map_err(|e| {
                     warn!(name, key, error = %e, "commit snapshot failed");
                     grpc_error(&e)
@@ -1756,6 +1757,10 @@ pub async fn serve_with_supervisor(
     let overlay =
         OverlayEngine::new(config.clone()).with_containerd_lookup(Some(containerd_lookup));
 
+    // Not `nydus_storage::utils::boot_id`, which takes an unreadable ID for a new boot.
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+    let leftover_dirs = overlay.leftover_dirs(&store, &boot_id)?;
+
     if config.snapshotter.sysctl.enable {
         let sysctl_path = config.snapshotter.sysctl.address.clone();
         let controller = crate::sysctl::SystemControllerBuilder::new(
@@ -1790,7 +1795,9 @@ pub async fn serve_with_supervisor(
     )
     .with_slow_interval(parse_duration(&config.snapshotter.cache.gc_period)?)
     .with_cache_gc(cache_manager, cache_gc_policy)
-    .with_refcount_recon(Arc::new(overlay.clone()));
+    .with_refcount_recon(Arc::new(overlay.clone()))
+    .with_disk_metrics(metrics.clone())
+    .with_leftover_dirs(leftover_dirs);
     if config.snapshotter.recon.mount_probe {
         reconciler = reconciler.with_mount_probe(parse_duration(
             &config.snapshotter.recon.mount_probe_timeout,
@@ -2297,6 +2304,58 @@ pub(crate) mod tests {
         assert!(metrics.contains(
             "snapshotter_snapshot_operation_total{snapshot_operation=\"prepare\",status=\"already_exists\"}"
         ));
+    }
+
+    /// A Commit or Remove cut off between its directory and its record leaves
+    /// a directory without a record, which must not block the next pull.
+    #[compio::test]
+    async fn a_directory_without_a_record_does_not_block_a_pull() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshotter = test_snapshotter(dir.path());
+        let target = "sha256:target-chain-id";
+        let pull = async |key: &str| {
+            let err = snapshotter
+                .prepare(key.to_string(), String::new(), nydus_blob_labels(target))
+                .await
+                .unwrap_err();
+            assert_eq!(status_code(err), snapshots::tonic::Code::AlreadyExists);
+            assert!(snapshotter.store.exists(target).unwrap());
+        };
+        pull("active-1").await;
+        // Remove: the record is gone, the directory is not.
+        snapshotter.store.remove(target).unwrap();
+        pull("active-2").await;
+        snapshotter.remove(target.to_string()).await.unwrap();
+
+        // Commit: the directory has its new name, the record does not.
+        let snapshot_dir = |key: &str| {
+            dir.path()
+                .join("snapshots")
+                .join(crate::overlay::snapshot_dir_name(key))
+        };
+        snapshotter
+            .prepare("active-3".to_string(), String::new(), HashMap::new())
+            .await
+            .unwrap();
+        std::fs::rename(snapshot_dir("active-3"), snapshot_dir(target)).unwrap();
+        pull("active-4").await;
+    }
+
+    /// Cleanup finishes a Remove that was cut off while deleting the tree.
+    #[compio::test]
+    async fn cleanup_finishes_an_interrupted_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut snapshotter = test_snapshotter(dir.path());
+        snapshotter.reconciler = Arc::new(refcount_reconciler(&snapshotter));
+        let removed = dir.path().join("snapshots").join(format!(
+            "rm-{}",
+            crate::overlay::snapshot_dir_name("sha256:gone")
+        ));
+        std::fs::create_dir_all(removed.join("fs/etc")).unwrap();
+        std::fs::write(removed.join("fs/etc/passwd"), b"x").unwrap();
+
+        snapshotter.clear().await.unwrap();
+        assert!(!removed.exists());
     }
 
     #[compio::test]
