@@ -17,8 +17,9 @@ use fjall::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::instrument;
+use tracing::{instrument, warn};
 
 /// The store outcomes containerd tells apart by gRPC status code.
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +37,11 @@ const SNAPSHOTS_KEYSPACE: &str = "snapshots";
 pub struct SnapshotStore {
     db: SingleWriterTxDatabase,
     snapshots: SingleWriterTxKeyspace,
+    /// Number of records naming each key as their parent; keys without a child
+    /// are absent. `None` until every record could be read, since an unreadable
+    /// one may be a child. Locked before a transaction that adds or removes a
+    /// child starts, until that transaction committed.
+    children: Arc<Mutex<Option<HashMap<String, usize>>>>,
 }
 
 impl SnapshotStore {
@@ -89,7 +95,18 @@ impl SnapshotStore {
             .keyspace(SNAPSHOTS_KEYSPACE, KeyspaceCreateOptions::default)
             .context("failed to open fjall snapshots keyspace")?;
 
-        Ok(Self { db, snapshots })
+        let store = Self {
+            db,
+            snapshots,
+            children: Arc::default(),
+        };
+        match store.scan_children() {
+            Ok(children) => *store.children.lock().unwrap() = Some(children),
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "cannot read every snapshot record; no snapshot can be removed");
+            }
+        }
+        Ok(store)
     }
 
     /// Explicitly persist the journal to disk. Called by the
@@ -162,6 +179,7 @@ impl SnapshotStore {
         };
         let encoded = encode_snapshot(&info)?;
 
+        let mut children = self.children.lock().unwrap();
         let mut tx = self.db.write_tx();
         if tx
             .get(&self.snapshots, key.as_bytes())
@@ -173,12 +191,15 @@ impl SnapshotStore {
         tx.insert(&self.snapshots, key.as_bytes().to_vec(), encoded);
         tx.commit()
             .with_context(|| format!("failed to create snapshot {key}"))?;
+        add_child(&mut children, parent);
+        drop(children);
         self.persist()?;
 
         Ok(())
     }
 
-    /// Commit an active snapshot under a new committed name.
+    /// Commit an active snapshot under a new committed name. The parent keeps
+    /// one child, so the child counts stay as they are.
     #[instrument(level = "debug", skip(self, labels), err)]
     pub fn commit(&self, name: &str, key: &str, labels: &HashMap<String, String>) -> Result<()> {
         let mut tx = self.db.write_tx();
@@ -228,20 +249,26 @@ impl SnapshotStore {
     /// Remove a snapshot row and its labels.
     #[instrument(level = "debug", skip(self), err)]
     pub fn remove(&self, key: &str) -> Result<()> {
-        let mut tx = self.db.write_tx();
-        if self.child_count_with_reader(&tx, key)? != 0 {
+        let mut children = self.children.lock().unwrap();
+        if children.is_none() {
+            *children = Some(self.scan_children()?);
+        }
+        if children.as_ref().is_some_and(|c| c.contains_key(key)) {
             bail!("snapshot {key} has child snapshots");
         }
-        if tx
+        let mut tx = self.db.write_tx();
+        let value = tx
             .get(&self.snapshots, key.as_bytes())
             .with_context(|| format!("failed to read snapshot {key}"))?
-            .is_none()
-        {
-            return Err(StoreError::NotFound(key.to_string()).into());
-        }
+            .ok_or_else(|| StoreError::NotFound(key.to_string()))?;
+        let parent = decode_snapshot(&value)
+            .with_context(|| format!("failed to decode snapshot {key}"))?
+            .parent;
         tx.remove(&self.snapshots, key.as_bytes().to_vec());
         tx.commit()
             .with_context(|| format!("failed to remove snapshot {key}"))?;
+        remove_child(&mut children, parent.as_deref());
+        drop(children);
         self.persist()?;
         Ok(())
     }
@@ -264,12 +291,6 @@ impl SnapshotStore {
     pub fn is_empty(&self) -> Result<bool> {
         let read_tx = self.db.read_tx();
         Ok(read_tx.iter(&self.snapshots).next().is_none())
-    }
-
-    /// Count snapshots that directly use `key` as their parent.
-    pub fn child_count(&self, key: &str) -> Result<i64> {
-        let read_tx = self.db.read_tx();
-        self.child_count_with_reader(&read_tx, key)
     }
 
     /// Return parent chain from nearest parent to oldest ancestor.
@@ -368,6 +389,7 @@ impl SnapshotStore {
         SnapshotKind::from_store_str(&info.kind)
             .with_context(|| format!("snapshot {} has unsupported kind {}", info.key, info.kind))?;
 
+        let mut children = self.children.lock().unwrap();
         let mut tx = self.db.write_tx();
         if tx
             .get(&self.snapshots, info.key.as_bytes())
@@ -383,20 +405,19 @@ impl SnapshotStore {
         );
         tx.commit()
             .with_context(|| format!("failed to import snapshot {}", info.key))?;
+        add_child(&mut children, info.parent.as_deref());
+        drop(children);
         self.persist()?;
         Ok(())
     }
 
-    fn child_count_with_reader<R: Readable>(&self, reader: &R, key: &str) -> Result<i64> {
-        let mut count = 0i64;
-        for item in reader.iter(&self.snapshots) {
-            let value = item.value().context("failed to read snapshot value")?;
-            let info = decode_snapshot(&value).context("failed to decode snapshot")?;
-            if info.parent.as_deref() == Some(key) {
-                count += 1;
-            }
+    /// Count the children of every snapshot from the records.
+    fn scan_children(&self) -> Result<HashMap<String, usize>> {
+        let mut children = Some(HashMap::new());
+        for snap in self.list()? {
+            add_child(&mut children, snap.parent.as_deref());
         }
-        Ok(count)
+        Ok(children.unwrap_or_default())
     }
 
     fn persist(&self) -> Result<()> {
@@ -471,6 +492,23 @@ pub struct SnapshotInfo {
     pub usage: Option<(i64, i64)>,
 }
 
+fn add_child(children: &mut Option<HashMap<String, usize>>, parent: Option<&str>) {
+    if let (Some(children), Some(parent)) = (children, parent) {
+        *children.entry(parent.to_string()).or_default() += 1;
+    }
+}
+
+fn remove_child(children: &mut Option<HashMap<String, usize>>, parent: Option<&str>) {
+    if let (Some(children), Some(parent)) = (children, parent)
+        && let Some(count) = children.get_mut(parent)
+    {
+        *count -= 1;
+        if *count == 0 {
+            children.remove(parent);
+        }
+    }
+}
+
 fn encode_snapshot(info: &SnapshotInfo) -> Result<Vec<u8>> {
     serde_json::to_vec(info).context("failed to serialize snapshot record")
 }
@@ -494,12 +532,191 @@ impl SnapshotStore {
         tx.insert(&self.snapshots, key.as_bytes().to_vec(), value.to_vec());
         tx.commit().unwrap();
     }
+
+    /// Delete the record `key` whatever it holds.
+    fn delete_raw(&self, key: &str) {
+        let mut tx = self.db.write_tx();
+        tx.remove(&self.snapshots, key.as_bytes().to_vec());
+        tx.commit().unwrap();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// Whatever sequence of calls ran, failed ones included, the counts are
+    /// those of the records, and `remove` refuses exactly the parents.
+    #[test]
+    fn child_counts_match_the_records() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metadata.fjall");
+        let mut store = SnapshotStore::open(&path).unwrap();
+        let labels = HashMap::new();
+        // xorshift64: the same sequence in every run.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let (mut removed, mut refused) = (0, 0);
+        for step in 0..4000 {
+            // Few keys, so calls often hit an existing or a missing one.
+            let key = format!("s{}", below(40));
+            let other = format!("s{}", below(40));
+            let parent = (below(4) > 0).then_some(other.as_str());
+            match below(8) {
+                0..3 => {
+                    let kind = SnapshotKind::Active;
+                    let _ = store.create(&key, parent, kind, "fusedev", None, &labels);
+                }
+                3 => {
+                    let _ = store.commit(&other, &key, &labels);
+                }
+                4 => {
+                    if let Ok(mut info) = store.stat(&key) {
+                        info.key = other.clone();
+                        let _ = store.import_snapshot(info);
+                    }
+                }
+                5 => {
+                    let _ = store.update(&key, &[("a".to_string(), step.to_string())]);
+                }
+                _ => {
+                    let exists = store.exists(&key).unwrap();
+                    let parents = store.scan_children().unwrap();
+                    let result = store.remove(&key);
+                    assert_eq!(result.is_ok(), exists && !parents.contains_key(&key));
+                    removed += usize::from(result.is_ok());
+                    refused += usize::from(exists && result.is_err());
+                }
+            }
+            if step % 500 == 499 {
+                drop(store);
+                store = SnapshotStore::open(&path).unwrap();
+            }
+            let counts = store.children.lock().unwrap().clone();
+            assert_eq!(counts, Some(store.scan_children().unwrap()), "step {step}");
+        }
+        assert!(removed > 100 && refused > 100, "{removed} {refused}");
+    }
+
+    #[test]
+    fn child_counts_match_after_concurrent_calls() {
+        let dir = tempdir().unwrap();
+        let store = SnapshotStore::open(&dir.path().join("metadata.fjall")).unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let store = &store;
+                scope.spawn(move || {
+                    let labels = HashMap::new();
+                    for i in 0..50 {
+                        let key = format!("{t}-{i}");
+                        let kind = SnapshotKind::Active;
+                        store
+                            .create(&key, Some("base"), kind, "fusedev", None, &labels)
+                            .unwrap();
+                        if i % 2 == 0 {
+                            store.remove(&key).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let counts = store.children.lock().unwrap().clone().unwrap();
+        assert_eq!(counts, HashMap::from([("base".to_string(), 100)]));
+        assert_eq!(counts, store.scan_children().unwrap());
+    }
+
+    /// An unreadable record may be a child of anything: the store opens, but
+    /// nothing can be removed.
+    #[test]
+    fn unreadable_record_blocks_removal() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metadata.fjall");
+        let labels = HashMap::new();
+        {
+            let store = SnapshotStore::open(&path).unwrap();
+            store
+                .create("k", None, SnapshotKind::Active, "fusedev", None, &labels)
+                .unwrap();
+            store.insert_raw("corrupt", b"not json");
+        }
+        let store = SnapshotStore::open(&path).unwrap();
+        assert!(store.remove("k").is_err());
+        assert!(store.exists("k").unwrap());
+        store
+            .create(
+                "c",
+                Some("k"),
+                SnapshotKind::Active,
+                "fusedev",
+                None,
+                &labels,
+            )
+            .unwrap();
+
+        store.delete_raw("corrupt");
+        assert!(store.remove("k").is_err());
+        store.remove("c").unwrap();
+        store.remove("k").unwrap();
+    }
+
+    /// A write the store accepted but could not sync is still visible, and one
+    /// it refused is not: the counts follow. Runs in a process of its own, for
+    /// a file size limit that makes journal writes fail.
+    #[test]
+    fn child_counts_match_after_failed_writes() {
+        const CHILD: &str = "NYDUS_TEST_FAILED_WRITES";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "store::tests::child_counts_match_after_failed_writes",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        let dir = tempdir().unwrap();
+        let store = SnapshotStore::open(&dir.path().join("metadata.fjall")).unwrap();
+        let labels = HashMap::new();
+        let create = |key: &str, parent: Option<&str>| {
+            store.create(key, parent, SnapshotKind::Active, "fusedev", None, &labels)
+        };
+        create("base", None).unwrap();
+        create("other", None).unwrap();
+        create("kept", Some("base")).unwrap();
+        let limit = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: plain libc calls with valid arguments, in a process running only this test.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+
+        assert!(create("unsynced", Some("base")).is_err());
+        assert!(store.exists("unsynced").unwrap());
+        assert!(create("refused", Some("other")).is_err());
+        assert!(!store.exists("refused").unwrap());
+        assert!(store.remove("kept").is_err());
+        assert!(store.exists("kept").unwrap());
+
+        let counts = store.children.lock().unwrap().clone().unwrap();
+        assert_eq!(counts, HashMap::from([("base".to_string(), 2)]));
+        assert_eq!(counts, store.scan_children().unwrap());
+        assert!(store.remove("base").is_err());
+    }
 
     #[test]
     fn open_creates_empty_store() {
