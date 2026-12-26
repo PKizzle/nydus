@@ -28,6 +28,11 @@ pub const NYDUS_DATA_LAYER: &str = "containerd.io/snapshot/nydus-blob";
 /// Marks a layer as a Nydus bootstrap (metadata) layer.
 pub const NYDUS_META_LAYER: &str = "containerd.io/snapshot/nydus-bootstrap";
 
+/// Set by image builders on a bootstrap layer: the image's format version.
+/// "5" and "6" are RAFS v5 and v6; upstream Nydus v3 writes "7". Builders may
+/// leave it out, as this project's `nydusify` does.
+pub const NYDUS_FS_VERSION: &str = "containerd.io/snapshot/nydus-fs-version";
+
 /// Marks a layer as a Nydus referenced (foreign) blob.
 pub const NYDUS_REF_LAYER: &str = "containerd.io/snapshot/nydus-ref";
 
@@ -106,6 +111,16 @@ pub fn classify_layer(labels: &HashMap<String, String>) -> LayerKind {
     } else {
         LayerKind::Other
     }
+}
+
+/// The [`NYDUS_FS_VERSION`] of a bootstrap layer's labels or annotations if it
+/// names a format newer than RAFS v6, the newest one served here.
+pub fn unsupported_fs_version(labels: &HashMap<String, String>) -> Option<&str> {
+    let version = labels.get(NYDUS_FS_VERSION)?;
+    version
+        .parse::<u32>()
+        .is_ok_and(|v| v > 6)
+        .then_some(version)
 }
 
 /// Return the target committed snapshot key the unpacker is preparing, if any.

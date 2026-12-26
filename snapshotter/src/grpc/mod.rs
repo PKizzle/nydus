@@ -1398,12 +1398,13 @@ impl snapshots::Snapshotter for NydusSnapshotter {
         let timer = self.metrics.start_snapshot_operation("commit");
         let result = async {
             info!(name, key, ?labels, "commit snapshot");
-            let store = self.store.as_ref();
             // Commit consumes the active key, so no remove(key) will ever
             // release what it held.
             let holds = self.daemon_holds(&key);
-            self.overlay
-                .commit(store, &name, &key, &labels)
+            let (overlay, store) = (self.overlay.clone(), Arc::clone(&self.store));
+            let (commit_name, commit_key) = (name.clone(), key.clone());
+            blocking::unblock(move || overlay.commit(&store, &commit_name, &commit_key, &labels))
+                .await
                 .map_err(|e| {
                     warn!(name, key, error = %e, "commit snapshot failed");
                     grpc_error(&e)
@@ -1573,6 +1574,9 @@ fn create_private_dirs(root: &Path) -> Result<()> {
 pub fn open_store_for_config(config: &SnapshotterConfig) -> Result<Arc<SnapshotStore>> {
     let root = PathBuf::from(&config.snapshotter.root);
     create_private_dirs(&root)?;
+    // Runs before READY at startup: opening replays the journal, which has no timeout of its own.
+    let step_timeout = config.snapshotter.daemon.startup_timeout()?;
+    crate::fdstore::extend_start_timeout(step_timeout);
     let store = Arc::new(SnapshotStore::open(&root.join("metadata.fjall"))?);
     // Import a legacy Go-snapshotter bbolt `metadata.db` (if one sits under
     // the root and the fjall store is fresh) so operators don't have to run
@@ -1601,7 +1605,7 @@ pub fn open_store_for_config(config: &SnapshotterConfig) -> Result<Arc<SnapshotS
                 crate::config::FsDriverType::Tarfs => "tarfs",
             })
             .unwrap_or("fusedev");
-        crate::migrate::auto_migrate_at_startup(&root, &store, fs_driver);
+        crate::migrate::auto_migrate_at_startup(&root, &store, fs_driver, step_timeout);
     }
     Ok(store)
 }
@@ -1753,6 +1757,10 @@ pub async fn serve_with_supervisor(
     let overlay =
         OverlayEngine::new(config.clone()).with_containerd_lookup(Some(containerd_lookup));
 
+    // Not `nydus_storage::utils::boot_id`, which takes an unreadable ID for a new boot.
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+    let leftover_dirs = overlay.leftover_dirs(&store, &boot_id)?;
+
     if config.snapshotter.sysctl.enable {
         let sysctl_path = config.snapshotter.sysctl.address.clone();
         let controller = crate::sysctl::SystemControllerBuilder::new(
@@ -1787,7 +1795,9 @@ pub async fn serve_with_supervisor(
     )
     .with_slow_interval(parse_duration(&config.snapshotter.cache.gc_period)?)
     .with_cache_gc(cache_manager, cache_gc_policy)
-    .with_refcount_recon(Arc::new(overlay.clone()));
+    .with_refcount_recon(Arc::new(overlay.clone()))
+    .with_disk_metrics(metrics.clone())
+    .with_leftover_dirs(leftover_dirs);
     if config.snapshotter.recon.mount_probe {
         reconciler = reconciler.with_mount_probe(parse_duration(
             &config.snapshotter.recon.mount_probe_timeout,
@@ -1897,14 +1907,34 @@ pub async fn serve_with_supervisor(
 
     let app = tonic::service::Routes::new(grpc)
         .add_service(health_service)
-        .into_axum_router();
+        .into_axum_router()
+        .layer(axum::middleware::from_fn(run_to_completion));
     cyper_axum::serve(listener, app.into_make_service()).await?;
 
     Ok(())
 }
 
+/// Axum middleware running each request on its own task, so a client that gives up cannot stop
+/// it halfway: hyper drops a cancelled request's future at whatever await it reached, which for a
+/// `Prepare` starting or healing a daemon leaves the daemon untracked and its mount unserved.
+/// A streamed response body stays with the connection and still ends with the client.
+pub(crate) async fn run_to_completion(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let (tx, rx) = futures::channel::oneshot::channel();
+    compio::runtime::spawn(async move {
+        // Nobody receives the response of a cancelled request.
+        let _ = tx.send(next.run(request).await);
+    })
+    .detach();
+    rx.await
+        .unwrap_or_else(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn create_private_dirs_creates_and_tightens_0700() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2276,6 +2306,58 @@ mod tests {
         ));
     }
 
+    /// A Commit or Remove cut off between its directory and its record leaves
+    /// a directory without a record, which must not block the next pull.
+    #[compio::test]
+    async fn a_directory_without_a_record_does_not_block_a_pull() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshotter = test_snapshotter(dir.path());
+        let target = "sha256:target-chain-id";
+        let pull = async |key: &str| {
+            let err = snapshotter
+                .prepare(key.to_string(), String::new(), nydus_blob_labels(target))
+                .await
+                .unwrap_err();
+            assert_eq!(status_code(err), snapshots::tonic::Code::AlreadyExists);
+            assert!(snapshotter.store.exists(target).unwrap());
+        };
+        pull("active-1").await;
+        // Remove: the record is gone, the directory is not.
+        snapshotter.store.remove(target).unwrap();
+        pull("active-2").await;
+        snapshotter.remove(target.to_string()).await.unwrap();
+
+        // Commit: the directory has its new name, the record does not.
+        let snapshot_dir = |key: &str| {
+            dir.path()
+                .join("snapshots")
+                .join(crate::overlay::snapshot_dir_name(key))
+        };
+        snapshotter
+            .prepare("active-3".to_string(), String::new(), HashMap::new())
+            .await
+            .unwrap();
+        std::fs::rename(snapshot_dir("active-3"), snapshot_dir(target)).unwrap();
+        pull("active-4").await;
+    }
+
+    /// Cleanup finishes a Remove that was cut off while deleting the tree.
+    #[compio::test]
+    async fn cleanup_finishes_an_interrupted_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut snapshotter = test_snapshotter(dir.path());
+        snapshotter.reconciler = Arc::new(refcount_reconciler(&snapshotter));
+        let removed = dir.path().join("snapshots").join(format!(
+            "rm-{}",
+            crate::overlay::snapshot_dir_name("sha256:gone")
+        ));
+        std::fs::create_dir_all(removed.join("fs/etc")).unwrap();
+        std::fs::write(removed.join("fs/etc/passwd"), b"x").unwrap();
+
+        snapshotter.clear().await.unwrap();
+        assert!(!removed.exists());
+    }
+
     #[compio::test]
     async fn update_masked_merge_preserves_gc_labels() {
         use crate::store::SnapshotKind;
@@ -2457,7 +2539,9 @@ mod tests {
                     ready_tx.send(()).unwrap();
                     let snapshotter = test_snapshotter(&server_root);
                     let grpc = snapshots::server(Arc::new(snapshotter));
-                    let app = snapshots::tonic::service::Routes::new(grpc).into_axum_router();
+                    let app = snapshots::tonic::service::Routes::new(grpc)
+                        .into_axum_router()
+                        .layer(axum::middleware::from_fn(run_to_completion));
                     cyper_axum::serve(listener, app.into_make_service())
                         .await
                         .unwrap();
@@ -2554,6 +2638,79 @@ mod tests {
         (meta, bootstrap)
     }
 
+    /// Serve a snapshotter with `config` on a Unix socket from its own thread, as production
+    /// does. Its store holds the chain of a nydus image `image_ref` with `bootstrap`. Returns
+    /// the socket, the supervisor and the key to prepare a container's rootfs on.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn serve_nydus_image(
+        config: SnapshotterConfig,
+        image_ref: &str,
+        bootstrap: &Path,
+    ) -> (PathBuf, Arc<DaemonSupervisor>, String) {
+        let root = config.snapshotter.root.clone();
+        std::fs::create_dir_all(&root).unwrap();
+        let lookup = Arc::new(crate::containerd_lookup::ContainerdLookup::new_cli_only());
+        let mut snapshotter = test_snapshotter_with_config(&root, config);
+        snapshotter.overlay = snapshotter
+            .overlay
+            .clone()
+            .with_containerd_lookup(Some(lookup.clone()));
+        snapshotter.containerd_lookup = Some(lookup.clone());
+        let (meta, staged) = commit_nydus_chain(&snapshotter);
+        std::fs::copy(bootstrap, staged).unwrap();
+        let chain = parent_chain_digest(&meta).unwrap();
+        lookup.seed("k8s.io", "sha256:t1", &[image_ref], 1, &[chain]);
+        let supervisor = snapshotter.supervisor.clone();
+        let socket = root.join("grpc.sock");
+        let path = socket.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(async move {
+                    let listener = compio::net::UnixListener::bind(&path).await.unwrap();
+                    ready_tx.send(()).unwrap();
+                    let app = snapshots::tonic::service::Routes::new(snapshots::server(Arc::new(
+                        snapshotter,
+                    )))
+                    .into_axum_router()
+                    .layer(axum::middleware::from_fn(run_to_completion));
+                    cyper_axum::serve(listener, app.into_make_service())
+                        .await
+                        .unwrap();
+                });
+        });
+        ready_rx.recv().unwrap();
+        (socket, supervisor, meta)
+    }
+
+    /// A client that drops a `List` stream ends it on the server: `run_to_completion` detaches
+    /// the handler, never the response body.
+    #[compio::test]
+    async fn a_dropped_client_ends_a_streamed_response() {
+        use futures::StreamExt as _;
+        use tower::ServiceExt as _;
+        let alive = Arc::new(());
+        let held = alive.clone();
+        let app = axum::Router::new()
+            .fallback(move || async move {
+                axum::body::Body::from_stream(futures::stream::repeat_with(move || {
+                    let _held = &held;
+                    Ok::<_, std::io::Error>("x")
+                }))
+            })
+            .layer(axum::middleware::from_fn(run_to_completion));
+        let response = app
+            .oneshot(axum::extract::Request::new(axum::body::Body::empty()))
+            .await
+            .unwrap();
+        let mut body = response.into_body().into_data_stream();
+        assert!(body.next().await.is_some());
+        assert_eq!(Arc::strong_count(&alive), 2);
+        drop(body);
+        assert_eq!(Arc::strong_count(&alive), 1);
+    }
+
     fn lowerdir_of(mounts: &[snapshots::api::types::Mount]) -> String {
         mounts[0]
             .options
@@ -2614,6 +2771,202 @@ mod tests {
         assert_eq!(holders().await, 1);
         snapshotter.remove("k8s.io/5/c2".into()).await.unwrap();
         assert_eq!(holders().await, 0);
+    }
+
+    async fn holders_of(snapshotter: &NydusSnapshotter, image_ref: &str) -> usize {
+        snapshotter
+            .supervisor
+            .daemon_record(image_ref)
+            .await
+            .map_or(0, |record| record.holders)
+    }
+
+    /// A reconciler that runs its slow steps, refcounts included, on every pass.
+    fn refcount_reconciler(snapshotter: &NydusSnapshotter) -> Reconciler {
+        Reconciler::new(
+            snapshotter.supervisor.clone(),
+            snapshotter.store.clone(),
+            std::time::Duration::ZERO,
+        )
+        .with_refcount_recon(Arc::new(snapshotter.overlay.clone()))
+    }
+
+    /// A `Prepare` whose client gives up is dropped at an await. Dropped between
+    /// taking its daemon reference and stamping the snapshot, it leaves a holder
+    /// `remove()` cannot find: the reconciler keeps it while the snapshot exists
+    /// and drops it, stopping the daemon, once the snapshot is gone.
+    #[compio::test]
+    async fn a_prepare_cancelled_before_its_stamp_does_not_pin_the_daemon() {
+        use crate::auto_zran::{
+            AUTO_ACCEL_MANIFEST_VERSION, AutoAccelDescriptor, AutoAccelManifest, OciConfigRootfs,
+            auto_accel_image_name,
+        };
+        use crate::test_containerd::{FakeContainerd, config, image, serve};
+        const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+
+        let digest = |n: u32| format!("sha256:{n:064x}");
+        let (manifest, image_config, layer, chain) = (digest(1), digest(2), digest(3), digest(4));
+        let (sidecar, sidecar_config, bootstrap) = (digest(5), digest(6), digest(7));
+        let image_ref = "reg/app:1";
+        let accel = AutoAccelManifest {
+            version: AUTO_ACCEL_MANIFEST_VERSION,
+            subject_manifest_digest: manifest.clone(),
+            image_ref: image_ref.to_string(),
+            bootstrap: AutoAccelDescriptor {
+                digest: bootstrap.clone(),
+                size: 1,
+            },
+            zran_indexes: Vec::new(),
+            prefetch_blob: None,
+            architecture: "amd64".to_string(),
+            os: "linux".to_string(),
+            rootfs: OciConfigRootfs {
+                kind: "layers".to_string(),
+                diff_ids: Vec::new(),
+            },
+        };
+        let json = |value: serde_json::Value| Ok(value.to_string().into_bytes());
+        let fake = FakeContainerd {
+            images: vec![
+                image(image_ref, MANIFEST, &manifest),
+                image(&auto_accel_image_name(&manifest), MANIFEST, &sidecar),
+            ],
+            blobs: HashMap::from([
+                (
+                    manifest.clone(),
+                    json(serde_json::json!({
+                        "config": { "digest": image_config },
+                        "layers": [{
+                            "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                            "digest": layer,
+                        }],
+                    })),
+                ),
+                (
+                    image_config.clone(),
+                    json(
+                        serde_json::json!({ "rootfs": { "type": "layers", "diff_ids": [chain] } }),
+                    ),
+                ),
+                (
+                    sidecar.clone(),
+                    json(serde_json::json!({ "config": { "digest": sidecar_config } })),
+                ),
+                (
+                    sidecar_config.clone(),
+                    Ok(serde_json::to_vec(&accel).unwrap()),
+                ),
+            ]),
+            ..Default::default()
+        };
+
+        let dir = tempdir().unwrap();
+        let socket = dir.path().join("containerd.sock");
+        serve(&socket, fake);
+        let client =
+            crate::content_store::ContentStoreClient::new(&config(&socket, dir.path())).unwrap();
+        std::fs::create_dir_all(dir.path().join("blobs/sha256")).unwrap();
+        for blob in [&layer, &bootstrap] {
+            std::fs::write(client.blob_path(blob).unwrap(), b"blob").unwrap();
+        }
+        let lookup = Arc::new(crate::containerd_lookup::ContainerdLookup::new(
+            client.clone(),
+        ));
+        let mut snapshotter = claims_snapshotter(dir.path(), &lookup);
+        snapshotter.containerd_content_root = Some(dir.path().to_path_buf());
+        snapshotter.auto_accel_discovery =
+            Some(crate::auto_accel_sidecar::AutoAccelDiscovery::new(
+                client,
+                dir.path(),
+                &Default::default(),
+            ));
+        let store = snapshotter.store.as_ref();
+        let parent = format!("k8s.io/2/{chain}");
+        snapshotter
+            .overlay
+            .prepare(store, "k8s.io/1/x", "", &HashMap::new())
+            .unwrap();
+        snapshotter
+            .overlay
+            .commit(store, &parent, "k8s.io/1/x", &HashMap::new())
+            .unwrap();
+        let slug = crate::auto_accel_sidecar::slug_for_digest(&manifest).unwrap();
+        snapshotter
+            .supervisor
+            .insert_test_instance_serving(
+                image_ref,
+                dir.path().join("daemons/app/mnt"),
+                &dir.path()
+                    .join("auto-accel")
+                    .join(slug)
+                    .join("stage/bootstrap"),
+            )
+            .await;
+
+        let key = "k8s.io/3/c";
+        let mut prepare = snapshotter.prepare(key.into(), parent, HashMap::new());
+        while holders_of(&snapshotter, image_ref).await == 0 {
+            let polled = futures::poll!(&mut prepare);
+            assert!(polled.is_pending(), "not cancelled: {polled:?}");
+            compio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        drop(prepare);
+        assert!(stamp_of(&store.stat(key).unwrap().labels).is_none());
+
+        let reconciler = refcount_reconciler(&snapshotter);
+        reconciler.run_once().await.unwrap();
+        assert_eq!(
+            holders_of(&snapshotter, image_ref).await,
+            1,
+            "a snapshot that exists keeps its daemon"
+        );
+        snapshotter.remove(key.into()).await.unwrap();
+        reconciler.run_once().await.unwrap();
+        assert_eq!(
+            holders_of(&snapshotter, image_ref).await,
+            0,
+            "the cancelled prepare still pins the daemon"
+        );
+    }
+
+    /// A `Remove` dropped after its row went and before it released the daemon
+    /// leaves the same kind of holder; a retry finds no row and releases nothing.
+    #[compio::test]
+    async fn a_remove_cancelled_before_its_release_does_not_pin_the_daemon() {
+        let dir = tempdir().unwrap();
+        let lookup = Arc::new(crate::containerd_lookup::ContainerdLookup::new_cli_only());
+        let snapshotter = claims_snapshotter(dir.path(), &lookup);
+        let (meta, bootstrap) = commit_nydus_chain(&snapshotter);
+        let chain = parent_chain_digest(&meta).unwrap();
+        lookup.seed("k8s.io", "sha256:t1", &["reg/app:v1"], 1, &[chain]);
+        snapshotter
+            .supervisor
+            .insert_test_instance_serving(
+                "reg/app:v1",
+                dir.path().join("daemons/app/mnt"),
+                &bootstrap,
+            )
+            .await;
+        let key = "k8s.io/4/c1";
+        snapshotter
+            .prepare(key.into(), meta, HashMap::new())
+            .await
+            .unwrap();
+
+        let mut remove = snapshotter.remove(key.into());
+        assert!(futures::poll!(&mut remove).is_pending());
+        while snapshotter.store.stat(key).is_ok() {
+            compio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        drop(remove);
+        assert_eq!(holders_of(&snapshotter, "reg/app:v1").await, 1);
+
+        refcount_reconciler(&snapshotter).run_once().await.unwrap();
+        assert_eq!(
+            holders_of(&snapshotter, "reg/app:v1").await,
+            0,
+            "the cancelled remove still pins the daemon"
+        );
     }
 
     /// An unpack prepare (containerd applying a layer) gets the plain overlay

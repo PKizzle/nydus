@@ -1,6 +1,6 @@
-# Nydus on-demand mounts with fanotify pre-content hooks
+# On-demand mounts with fanotify pre-content hooks
 
-Nydus serves RAFS v6 images on demand by mounting them as in-kernel **EROFS** filesystems and
+Eutykos serves RAFS v6 images on demand by mounting them as in-kernel **EROFS** filesystems and
 filling blob data lazily through **`fanotify` pre-content** events. This replaces the deprecated
 EROFS + `fscache` (`cachefiles`) on-demand path, which has been removed.
 
@@ -276,8 +276,8 @@ no remount, no unanswered event (`DaemonSupervisor::heal_daemons_missing_auth`).
 with credentials is never touched, so refreshing them churns nothing. FUSE daemons have no
 equivalent: their registry credentials are part of the RAFS mount command, which the snapshotter
 does not replace under a live FUSE mount, so a FUSE daemon started without credentials keeps failing until it
-is restarted. These images get no page cache sharing domain: only bootstraps this node built
-qualify.
+is restarted. When sharing is enabled they are mounted through a node view of their bootstrap
+and share pages like any other fanotify image (see [Page cache sharing](#page-cache-sharing)).
 
 A process that dies between reading a permission event and answering it (`kill -9`, an abort,
 the OOM killer) leaves the event on the group, which systemd's fd store keeps alive, and its reader
@@ -395,10 +395,12 @@ and run only in the 4K-page virtme-ng job.
 
 ### File-backed EROFS partial-folio metadata bug
 
-Linux 7.3 (from e587a984d332) reads the metadata of a file-backed EROFS mount one page-cache folio
+Linux 7.3.0 to 7.3.4 (from e587a984d332) read the metadata of a file-backed EROFS mount one page-cache folio
 at a time and fails the read with `EIO` ("failed to read inode meta block") when that folio runs
 past the end of the image file. Fixed upstream by `52dceb88082b` ("erofs: fix metadata reads at the
-end of file-backed images", 7.4-rc1, marked for stable); 7.3.1 does not carry it. The metadata
+end of file-backed images", 7.4-rc1), backported to 7.3.5 as `b4fa91e396c6`; 6.18.y never had the
+bug. Nodes on the 7.3.y line may run 7.3.0–7.3.4, so the padding below stays until no supported
+kernel lacks the fix. The metadata
 folio is always one page, so the trigger is any image whose length is not a multiple of the host
 page size:
 
@@ -561,8 +563,8 @@ the blob and which of its chunks that image has read.
 image's `FAN_PRE_ACCESS` mark. An ordinary read of it would raise events in the other image's
 handler, which would fetch the range, answer `EIO` if it has failed, or deadlock with a handler
 borrowing back. Every lender is therefore opened once, through `open_without_events`
-(`FMODE_NONOTIFY` via a private `FAN_OPEN_PERM` group), and shared by all caches of the process
-for as long as the file is linked. Where fanotify permission events are unavailable (no fanotify,
+(`FMODE_NONOTIFY` via a private `FAN_OPEN_PERM` group, bounded by `reopen_timeout_secs`), and
+shared by all caches of the process for as long as the file is linked. Where fanotify permission events are unavailable (no fanotify,
 a kernel without them, or no privilege to create a group) no pre-content mark can exist, and the
 lender is opened plainly. `misc/fanotify/borrow-test.sh` checks that borrowing from a marked file,
 and `SEEK_DATA` on it, raise no event on the marking group.
@@ -616,7 +618,8 @@ one page cache across all mounts of the domain, so a library used by many images
 The handler asks for it only when the bootstrap declares fingerprints and every byte its caches
 serve is verified (see below); otherwise, and when a kernel rejects the options (`EINVAL`, before
 7.0), it mounts without them and logs why at `info`. Shared mmaps need the fix "erofs: hold real
-inodes for shared files" (mainline `7259fb011c14`, 7.4; or a backport): without it, a page fault
+inodes for shared files" (mainline `7259fb011c14`, 7.4-rc1; in 7.3.4 as `6d5225432209`, or a
+distro backport): without it, a page fault
 on a mapping whose file was closed and whose real inode was evicted dereferences a NULL inode, a
 kernel oops. `misc/fanotify/inode-share-test.sh` checks the sharing in the kernel.
 
@@ -631,8 +634,10 @@ origin, through a **node view** of its bootstrap (`nydus-image node-view`, see
 - **Computed where:** on the node, from the bootstrap alone (no layer data is read), in a
   subprocess confined like the auto-accel converter (`[snapshotter.auto_zran]` `nydus_image`,
   `sandbox`) that may write only a scratch dir, never the cache files beside it. It runs at
-  normal priority, since the image's first mount waits for it, and is killed after 30 s plus
-  1 s per MiB of bootstrap. The snapshotter then trusts nothing the subprocess claims: it
+  normal priority, since the image's first mount waits for it, and is killed after
+  `[snapshotter.cache]` `node_view_timeout_secs` (default 30) plus
+  `node_view_timeout_secs_per_mib` (default 1) per MiB of source bootstrap; see
+  [operations.md](operations.md#timeouts-of-the-fanotify-path). The snapshotter then trusts nothing the subprocess claims: it
   recomputes every fingerprint from the view's chunk table and compares it with the xattr each
   inode stores (`kernel_layout::check_node_view`), and discards the view on any difference. The
   view is a RAFS v6 bootstrap at 4 KiB blocks; it replaces the image's own bootstrap as the EROFS
@@ -678,10 +683,16 @@ its staged view (the view is rebuilt only when the image's bootstrap changes, re
 `stage/bootstrap.view-of`). A fresh start of an image whose stage dir is still there mounts the
 view staged before without building or checking it again only while `stage/bootstrap.view-of`
 matches the SHA-256 of the image's bootstrap and `stage/bootstrap.view-checked` holds the SHA-256
-of the staged view, the version of the running snapshotter and the host page size. That record is
-written only after `check_node_view` and the layout checks passed, so the view a mount uses was
-checked by this release, in this or an earlier process, padded to this page size, and its bytes
-are unchanged since; anything else builds the view again. `bootstrap.view-of` stays while a view
+of the staged view, the node view format (`NODE_VIEW_FORMAT`), the snapshotter version and the
+host page size. That record is written only after `check_node_view` and the layout checks passed.
+A record that differs only in the snapshotter version (another release checked the view) makes
+the running release run those checks on the staged view again: it is mounted, and the record
+rewritten, only if they pass. The record of 3.6.3 and 3.6.4 names no format; their views are
+format 1 byte for byte, so it is read as format 1 and goes through the same checks. Older
+releases wrote another EROFS uuid, and their views are built again. So the view a mount uses was built as this view format, checked by
+this release, padded to this page size, and its bytes are unchanged since; anything else builds
+the view again. The builder test `node_view_golden` pins the view of a fixture to the format, so a
+change to what the builder writes fails until the format is bumped. `bootstrap.view-of` stays while a view
 is rebuilt, so an interrupted rebuild never makes the stage look staged from another source. A
 staged padded copy of the bootstrap is likewise kept while it is still a copy of it, and padded to
 the current page size. Sharing therefore starts with a fresh mount: a fresh cache qualifies

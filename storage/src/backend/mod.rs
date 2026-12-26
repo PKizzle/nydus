@@ -90,6 +90,8 @@ impl fmt::Display for RequestSource {
 pub struct BackendContext {
     /// Whether this request is on-demand or prefetch.
     pub request_source: RequestSource,
+    /// Whether the backend reads local storage, where a failed read has no outage to wait out.
+    pub local: bool,
     /// HTTP method of the request (e.g., "GET").
     pub method: String,
     /// Request URL for logs, passed through [`redact_url`]: a presigned redirect
@@ -109,7 +111,9 @@ pub struct BackendContext {
 
 pub use nydus_api::redact_url;
 
-/// Global QPS limiter for source backend fallback, limited to 1 QPS.
+/// Global QPS limiter for requests falling back from a proxy to the source backend, limited to
+/// 1 QPS. The proxy absorbs the load of a whole cluster, which must not reach the origin at once
+/// when it fails. Requests that never used a proxy are not limited.
 pub static BACKEND_QPS_LIMITER: std::sync::LazyLock<self::qps::QpsLimiter> =
     std::sync::LazyLock::new(|| self::qps::QpsLimiter::new(1.0));
 /// Global pauser for backend requests, allows pausing all requests.
@@ -227,19 +231,56 @@ impl BackendError {
             feature = "backend-s3",
             feature = "backend-http-proxy",
         ))]
-        {
-            let mut err: Option<&(dyn std::error::Error + 'static)> = Some(self);
-            while let Some(e) = err {
-                if matches!(
-                    e.downcast_ref::<self::connection::ConnectionError>(),
-                    Some(self::connection::ConnectionError::Disconnected)
-                ) {
-                    return true;
-                }
-                err = e.source();
-            }
+        if let Some(self::connection::ConnectionError::Disconnected) = self.connection_error() {
+            return true;
         }
         false
+    }
+
+    /// Returns true if the server answered that the blob does not exist (404).
+    pub fn is_not_found(&self) -> bool {
+        #[cfg(any(
+            feature = "backend-oss",
+            feature = "backend-registry",
+            feature = "backend-s3",
+            feature = "backend-http-proxy",
+        ))]
+        if let Some(self::connection::ConnectionError::NotFound(_)) = self.connection_error() {
+            return true;
+        }
+        false
+    }
+
+    /// Returns true if the server refused access (401 or 403).
+    pub fn is_access_denied(&self) -> bool {
+        #[cfg(any(
+            feature = "backend-oss",
+            feature = "backend-registry",
+            feature = "backend-s3",
+            feature = "backend-http-proxy",
+        ))]
+        if let Some(self::connection::ConnectionError::AccessDenied(_)) = self.connection_error() {
+            return true;
+        }
+        false
+    }
+
+    /// The connection error in this error's chain, if any.
+    #[cfg(any(
+        feature = "backend-oss",
+        feature = "backend-registry",
+        feature = "backend-s3",
+        feature = "backend-http-proxy",
+    ))]
+    fn connection_error(&self) -> Option<&self::connection::ConnectionError> {
+        let mut err: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(e) = err {
+            if let Some(e) = e.downcast_ref() {
+                return Some(e);
+            }
+            err = e.source();
+        }
+        None
     }
 
     /// Returns true if this is a proxy SDK internal error.
@@ -280,11 +321,17 @@ fn random_duration(min_millis: u64, max_millis: u64) -> Duration {
 /// Retry policy:
 /// - On-demand requests get 3 retries, prefetch gets 1
 /// - Proxy-forbidden (403): return immediately, no retry (no origin fallback)
+/// - Not found (404) when no attempt used a proxy: return immediately, the origin does not have
+///   the blob
+/// - Access denied (401, 403) when no attempt used a proxy: at most one more retry
 /// - Proxy rate-limited (429) + prefetch: return immediately
 /// - Proxy rate-limited + on-demand: disable proxy, apply QPS limiter, retry via source
 /// - SDK internal error: disable SDK, retry via HTTP proxy
-/// - Last retry: disable proxy and apply QPS limiter for source fallback
-/// - Prefetch retries: random sleep 100ms-1s between attempts
+/// - Last on-demand retry after a proxied attempt: disable proxy and apply QPS limiter for
+///   source fallback
+/// - Retries without a proxy, and prefetch retries: random sleep 100ms-1s, doubled for each
+///   further retry, so they outlast a brief outage and do not hit the recovering server at once
+/// - On-demand retries of a local backend: no wait
 pub fn retry_op<T, F>(
     metrics: &BackendMetrics,
     context: &mut BackendContext,
@@ -296,6 +343,10 @@ where
 {
     let is_prefetch = context.request_source == RequestSource::Prefetch;
     let mut retry_count: u32 = if is_prefetch { 1 } else { 3 };
+    // The waits give the server time to recover, so they do not depend on the speed of this
+    // machine. Three waits, each up to twice the last, take at most 7 s, far less than readers of
+    // the same chunk wait for this fill (`SINGLE_INFLIGHT_WAIT_TIMEOUT`).
+    let mut backoff_factor = 1;
 
     loop {
         context.using_proxy_sdk = false;
@@ -363,19 +414,33 @@ where
                     }
                 }
 
+                // `disable_proxy` is set only by an earlier fallback from the proxy.
+                let proxied = context.using_proxy || context.disable_proxy;
+
+                // A registry read already renewed its token and an expired blob link, so a
+                // refusal is almost always permanent. One retry covers a server that refuses a
+                // valid request by mistake.
+                if err.is_access_denied() && !proxied {
+                    retry_count = retry_count.min(1);
+                }
+
                 // Do not retry for:
                 // 1. No remaining retry count
                 // 2. Proxy forbidden
                 // 3. Proxy limited + prefetch
                 // 4. A shut-down connection, which fails every retry too: retrying it only
-                //    holds the caller (and any lock it holds) through the QPS limiter's waits.
-                let final_error =
-                    proxy_forbidden || (proxy_limited && is_prefetch) || err.is_disconnected();
+                //    holds the caller (and any lock it holds) through the waits between them.
+                // 5. A blob the origin does not have. A proxy's 404 says nothing about the origin.
+                let final_error = proxy_forbidden
+                    || (proxy_limited && is_prefetch)
+                    || err.is_disconnected()
+                    || (err.is_not_found() && !proxied);
                 if retry_count > 0 && !final_error {
                     retry_count -= 1;
 
-                    // Last retry or rate-limited on-demand: disable proxy, use QPS limiter
-                    if (retry_count == 0 || proxy_limited) && !is_prefetch {
+                    // Proxied on-demand request, last retry or rate-limited: disable proxy, use
+                    // QPS limiter
+                    if (retry_count == 0 || proxy_limited) && proxied && !is_prefetch {
                         warn!(
                             "retry via source backend with QPS limiter, remains: {}",
                             retry_count
@@ -387,15 +452,19 @@ where
                         }
                     } else {
                         context.disable_proxy = false;
-                        if is_prefetch {
-                            let duration = random_duration(100, 1000);
+                        if is_prefetch || !(proxied || context.local) {
+                            let duration = random_duration(100, 1000) * backoff_factor;
+                            backoff_factor *= 2;
                             warn!(
-                                "retry prefetch, remains: {}, sleep: {:?}",
-                                retry_count, duration
+                                "retry {}, remains: {}, sleep: {:?}",
+                                context.request_source, retry_count, duration
                             );
                             sleep(duration);
                         } else {
-                            warn!("retry via proxy, remains: {}", retry_count);
+                            warn!(
+                                "retry at once, proxy: {}, remains: {}",
+                                proxied, retry_count
+                            );
                         }
                     }
                 } else {
@@ -439,7 +508,8 @@ pub trait BlobReader: Send + Sync {
     /// Whether `read()` should enforce that the backend returns exactly the
     /// requested number of bytes. Remote backends return `true` (default) so
     /// that short reads are retried as transient errors. Local backends
-    /// override this to return `false`, since short reads at EOF are expected.
+    /// override this to return `false`, since short reads at EOF are expected; their failed
+    /// on-demand reads are also retried without a wait.
     fn expect_exact_read(&self) -> bool {
         true
     }
@@ -467,12 +537,13 @@ pub trait BlobReader: Send + Sync {
         offset: u64,
         source: RequestSource,
     ) -> BackendResult<usize> {
+        let strict = self.expect_exact_read();
         let mut ctx = BackendContext {
             request_source: source,
+            local: !strict,
             ..Default::default()
         };
         let buf_len = buf.len();
-        let strict = self.expect_exact_read();
         retry_op(self.metrics(), &mut ctx, buf_len, |ctx| {
             let size = self.try_read_ctx(buf, offset, Some(ctx))?;
             if strict && size != buf_len {
@@ -504,7 +575,10 @@ pub trait BlobReader: Send + Sync {
         let mut left = buf.len();
 
         while left > 0 {
-            let mut ctx = BackendContext::default();
+            let mut ctx = BackendContext {
+                local: !self.expect_exact_read(),
+                ..Default::default()
+            };
             let current_off = off;
             let cnt = retry_op(self.metrics(), &mut ctx, left, |ctx| {
                 self.try_read_ctx(
@@ -926,6 +1000,113 @@ mod tests {
         assert_eq!(attempt, 3);
     }
 
+    /// Without a proxy, readers that met a brief outage must not queue behind the limiter that
+    /// protects the origin from proxy fallbacks: it would release them one per second.
+    #[test]
+    fn test_retry_op_readers_recover_together_after_an_outage() {
+        const READERS: u32 = 8;
+        let start = std::time::Instant::now();
+        // Shorter than the shortest sum of the three waits, so every reader outlasts it.
+        let outage = Duration::from_millis(500);
+
+        let results: Vec<_> = std::thread::scope(|s| {
+            let readers: Vec<_> = (0..READERS)
+                .map(|_| {
+                    s.spawn(|| {
+                        let metrics = BackendMetrics::new("test-retry-outage", "test");
+                        let mut ctx = BackendContext::default();
+                        retry_op(&metrics, &mut ctx, 1024, |_ctx| {
+                            if start.elapsed() < outage {
+                                return Err(BackendError::Unsupported("outage".to_string()));
+                            }
+                            Ok(1024usize)
+                        })
+                    })
+                })
+                .collect();
+            readers.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+
+        // The longest wait that starts within the outage is the third one, 4 s. The limiter
+        // would need READERS - 1 = 7 s.
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "readers took {elapsed:?} to recover from an outage of {outage:?}"
+        );
+        assert!(results.iter().all(|r| r.is_ok()), "{results:?}");
+    }
+
+    #[test]
+    fn test_retry_op_limits_the_fallback_from_a_proxy() {
+        const READERS: u32 = 3;
+        let start = std::time::Instant::now();
+
+        std::thread::scope(|s| {
+            for _ in 0..READERS {
+                s.spawn(|| {
+                    let metrics = BackendMetrics::new("test-retry-proxy-fallback", "test");
+                    let mut ctx = BackendContext::default();
+                    let result = retry_op(&metrics, &mut ctx, 1024, |ctx| {
+                        ctx.using_proxy = !ctx.disable_proxy;
+                        if ctx.using_proxy {
+                            return Err(BackendError::Unsupported("proxy down".to_string()));
+                        }
+                        Ok(1024usize)
+                    });
+                    assert_eq!(result.unwrap(), 1024);
+                });
+            }
+        });
+
+        // The limiter holds at most one token, so every further reader waits a second.
+        assert!(start.elapsed() >= Duration::from_secs(1) * (READERS - 1));
+    }
+
+    /// A proxy that rate-limits the second attempt must not get the last one: the origin does.
+    #[test]
+    #[cfg(all(feature = "backend-dragonfly-proxy", feature = "backend-registry"))]
+    fn test_retry_op_last_retry_after_a_failed_fallback_goes_to_the_origin() {
+        let metrics = BackendMetrics::new("test-retry-failed-fallback", "test");
+        let mut ctx = BackendContext::default();
+
+        let mut direct = Vec::new();
+        let result: BackendResult<usize> = retry_op(&metrics, &mut ctx, 1024, |ctx| {
+            ctx.using_proxy = !ctx.disable_proxy;
+            direct.push(ctx.disable_proxy);
+            if direct.len() == 2 {
+                return Err(BackendError::Request(self::request::RequestError::Proxy(
+                    self::proxy::ProxyError::TooManyRequests("busy".to_string()),
+                )));
+            }
+            Err(BackendError::Unsupported("down".to_string()))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(direct, [false, false, true, true]);
+    }
+
+    #[test]
+    fn test_retry_op_local_backend_fails_without_waiting() {
+        let metrics = BackendMetrics::new("test-retry-local", "test");
+        let mut ctx = BackendContext {
+            local: true,
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+
+        let mut attempt = 0;
+        let result: BackendResult<usize> = retry_op(&metrics, &mut ctx, 1024, |_ctx| {
+            attempt += 1;
+            Err(BackendError::Unsupported("bad disk".to_string()))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(attempt, 4);
+        // The shortest wait before the third retry alone is 400 ms.
+        assert!(start.elapsed() < Duration::from_millis(400));
+    }
+
     #[test]
     #[cfg(feature = "backend-registry")]
     fn test_retry_op_does_not_retry_a_shut_down_connection() {
@@ -945,6 +1126,38 @@ mod tests {
         assert!(result.unwrap_err().is_disconnected());
         assert_eq!(attempt, 1);
         assert!(!BackendError::Unsupported("test".to_string()).is_disconnected());
+    }
+
+    /// A refusal is retried once without a proxy, and through a proxy like any other failure.
+    #[test]
+    #[cfg(feature = "backend-registry")]
+    fn test_retry_op_retries_a_refusal_once() {
+        use self::connection::ConnectionError;
+        use http::StatusCode;
+
+        for (status, using_proxy, attempts) in [
+            (StatusCode::UNAUTHORIZED, false, 2),
+            (StatusCode::FORBIDDEN, false, 2),
+            (StatusCode::FORBIDDEN, true, 4),
+        ] {
+            let metrics = BackendMetrics::new("test-retry-refused", "test");
+            let mut ctx = BackendContext::default();
+
+            let mut attempt = 0;
+            let result: BackendResult<usize> = retry_op(&metrics, &mut ctx, 1024, |ctx| {
+                attempt += 1;
+                ctx.using_proxy = using_proxy && !ctx.disable_proxy;
+                Err(BackendError::Registry(
+                    self::registry::RegistryBackendError::Request(ConnectionError::from_status(
+                        status,
+                        "refused".to_string(),
+                    )),
+                ))
+            });
+
+            assert!(result.unwrap_err().is_access_denied());
+            assert_eq!(attempt, attempts, "{status}, proxy: {using_proxy}");
+        }
     }
 
     #[test]

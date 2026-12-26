@@ -11,8 +11,8 @@ running containers must keep their rootfs mounts working while the process bounc
 
 ## How failover works
 
-1. When a nydus image is mounted with `recover_policy = "failover"`, the supervisor snapshots the
-   daemon's state (`daemon.save()`), writes it atomically to
+1. When a nydus image is mounted over FUSE, the supervisor snapshots the daemon's state
+   (`daemon.save()`), writes it atomically to
    `<root>/daemons/<slug>/upgrade.state`, and parks the mount's `/dev/fuse` descriptor in
    **systemd's file-descriptor store** via `sd_notify(FDSTORE=1, FDNAME=<slug>)`
    (`snapshotter/src/fdstore.rs`, `snapshotter/src/failover.rs`).
@@ -23,6 +23,11 @@ running containers must keep their rootfs mounts working while the process bounc
    (`LISTEN_FDS`/`LISTEN_FDNAMES`). `DaemonSupervisor::restore_from_store` matches each fd to its
    persisted `upgrade.state` + daemon record, restores the in-process daemon around the live fd,
    and containers resume without a remount.
+4. When a mount's last user is gone, the daemon is stopped, its mount unmounted, and the fd evicted
+   with `FDSTOREREMOVE=1`, which systemd handles asynchronously. Until then its copy keeps a
+   fanotify group open that nobody reads, and the kernel would hold every read of the same cache
+   files until that group answers. The daemon therefore drops its marks right after the unmount
+   (`FanotifyHandler::release_marks`), never while the mount is still up.
 
 Every state file involved (`upgrade.state`, the per-daemon records under
 `<root>/daemons/records/`, the tarfs verity sidecars) is written via temp-file + fsync + rename,
@@ -32,11 +37,10 @@ so a crash mid-write can never leave a truncated record that silently disables t
 
 ### Snapshotter config
 
-```toml
-[snapshotter.daemon]
-# "none", "restart", or "failover" (the default).
-recover_policy = "failover"
-```
+Nothing to set: every FUSE daemon is parked. `[snapshotter.daemon] recover_policy` is deprecated:
+it is still accepted so older configs load, but it changes nothing, and startup logs
+`recover_policy is ignored; FUSE/fanotify failover is always on` with its value. It will be removed
+in a later minor release; delete it from your config.
 
 ### systemd unit
 
@@ -76,6 +80,21 @@ Because nydusd is in-process, upgrading nydusd **is** upgrading the snapshotter:
 With the fd store armed, running containers keep their mounts across the restart; the new binary
 adopts them via `restore_from_store`. This replaces the old "hot upgrade nydusd" flow entirely.
 
+A read in flight on a FUSE mount when the old process stops is answered by the new one. This needs
+Linux >= 6.9 (`FUSE_NOTIFY_RESEND`): on older kernels such a read stays blocked, and the snapshotter
+logs a warning at every FUSE takeover.
+
+When a fanotify takeover fails (the saved state is missing or cannot be decoded, for example after
+a rollback, or the daemon does not reach RUNNING in time), the snapshotter logs `fanotify takeover
+failed; denying its reads until the record rebuild` and keeps the parked group open, answering its
+events with `EIO`. The group also stays in the fd store, so a crash in between leaves it to the next
+takeover. It is closed once a new daemon of the image has armed its marks on the same cache files,
+normally the record rebuild that follows; reads of data never fetched fail until then instead of
+returning the sparse holes' zeros. If the rebuild fails too, the mount is detached lazily and the
+group keeps denying for as long as the process runs, since a container's overlay may still read
+through it; it is closed when a later start of the image arms the same cache files, and kept when
+their files changed.
+
 ## Replacing live daemons via the API
 
 The sysctl API (default socket `/run/containerd-nydus/containerd-nydus-api.sock`) exposes a
@@ -105,4 +124,4 @@ The response reports `attempted`/`upgraded`/`skipped`/`failed` per daemon.
   container's rootfs is still readable and `journalctl -u nydus-snapshotter` shows
   `resumed nydus daemons from preserved fuse descriptors` after the restart.
 - CI: the takeover smoke test (`.github/workflows/smoke.yml`, `takeover-test`) exercises the
-  full kill/adopt loop with `recover_policy = "failover"` on every PR.
+  full kill/adopt loop on every PR.

@@ -14,7 +14,7 @@ Therefore, a RAFS file system may consist of the following parts:
 
 ## Installation
 
-Get latest `nydus-image` binary from [release](https://github.com/dragonflyoss/nydus/releases/latest) page.
+Get latest `nydus-image` binary from [release](https://github.com/PKizzle/eutykos/releases/latest) page.
 
 ## Nydus Image Builder
 

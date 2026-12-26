@@ -406,10 +406,7 @@ mod tests {
             let s3 = S3::new(&config, Some("test-s3-range")).unwrap();
             let reader = s3.get_reader("blob").unwrap();
             let mut buf = vec![0u8; len];
-            let res = reader
-                .try_read(&mut buf, offset)
-                .map(|n| buf[..n].to_vec())
-                .map_err(|e| e.to_string());
+            let res = reader.try_read(&mut buf, offset).map(|n| buf[..n].to_vec());
             shutdown.store(true, Ordering::Relaxed);
             res
         };
@@ -420,7 +417,7 @@ mod tests {
         );
 
         assert_eq!(read_at(full.clone(), 0, 5).unwrap(), &BLOB[..5]);
-        let err = read_at(full, 10, 5).unwrap_err();
+        let err = read_at(full, 10, 5).unwrap_err().to_string();
         assert!(err.contains("200"), "{err}");
 
         let partial = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-14/20\r\n\
@@ -431,11 +428,11 @@ mod tests {
         let wrong_partial = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/20\r\n\
                              Content-Length: 5\r\nConnection: close\r\n\r\n01234"
             .to_string();
-        let err = read_at(wrong_partial, 10, 5).unwrap_err();
+        let err = read_at(wrong_partial, 10, 5).unwrap_err().to_string();
         assert!(err.contains("bytes 0-4/20"), "{err}");
 
         let missing =
             "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
-        assert!(read_at(missing, 0, 5).is_err());
+        assert!(read_at(missing, 0, 5).unwrap_err().is_not_found());
     }
 }

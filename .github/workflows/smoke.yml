@@ -12,9 +12,11 @@ on:
   push:
     branches: [master, production, "stable/**"]
     paths-ignore: [ '**.md', '**.png', '**.jpg', '**.svg', '**/docs/**' ]
+  # No path filter on pull requests: production requires checks from this workflow
+  # (nydus-build (amd64), nydus-unit-test, cargo-deny), and a workflow its filter
+  # skips reports nothing, which leaves a docs-only pull request blocked for good.
   pull_request:
     branches: ["**", "stable/**"]
-    paths-ignore: [ '**.md', '**.png', '**.jpg', '**.svg', '**/docs/**' ]
   schedule:
     # Run daily sanity check at 03:00 clock UTC
     - cron: "0 03 * * *"
@@ -856,9 +858,29 @@ jobs:
     - name: Prepare Nydus Container Environment
       run: |
         sudo bash misc/prepare.sh
-    - name: Snapshotter E2E
+    # Embeds the Go converter of nydus-snapshotter (pkg/converter). It only converts an image:
+    # misc/prepare.sh explains why another nerdctl runs it.
+    - name: Install nerdctl v2 for the image conversion
+      env:
+        NERDCTL_VERSION: 2.4.5
+        NERDCTL_SHA256: 95ca9df6e7f87f0ead6408a4394078bc15df10ac3c7dee694ff09fd36a8ea343
       run: |
-        sudo FS_DRIVER=${{ matrix.fs_driver }} bash misc/snapshotter-e2e.sh
+        tarball="nerdctl-${NERDCTL_VERSION}-linux-amd64.tar.gz"
+        curl -fsSLO --retry 5 "https://github.com/containerd/nerdctl/releases/download/v${NERDCTL_VERSION}/${tarball}"
+        echo "${NERDCTL_SHA256}  ${tarball}" | sha256sum -c
+        mkdir nerdctl-v2
+        tar -xzf "$tarball" -C nerdctl-v2 nerdctl
+    # The oldest containerd the Helm chart supports and the newest release, both with the config the
+    # chart writes. In one job, because a run takes seconds and a runner of its own minutes.
+    - name: Snapshotter E2E on containerd 1.7.30
+      run: |
+        sudo bash misc/use-containerd.sh 1.7.30
+        sudo FS_DRIVER=${{ matrix.fs_driver }} NERDCTL_CONVERT="$PWD/nerdctl-v2/nerdctl" bash misc/snapshotter-e2e.sh
+    - name: Snapshotter E2E on containerd 2.4.4
+      if: ${{ !cancelled() }}
+      run: |
+        sudo bash misc/use-containerd.sh 2.4.4
+        sudo FS_DRIVER=${{ matrix.fs_driver }} NERDCTL_CONVERT="$PWD/nerdctl-v2/nerdctl" bash misc/snapshotter-e2e.sh
     - name: Dump nydus-snapshotter logs
       if: always()
       run: |
@@ -915,12 +937,24 @@ jobs:
       run: |
         sudo NYDUS_IMAGE=$PWD/target/release/nydus-image NYDUSD=$PWD/target/release/nydusd \
           bash misc/fusedev/file-handles.sh
+    - name: Prefetch stops at unmount
+      if: ${{ !cancelled() }}
+      run: |
+        sudo NYDUS_IMAGE=$PWD/target/release/nydus-image NYDUSD=$PWD/target/release/nydusd \
+          bash misc/fusedev/prefetch-umount.sh
+    # A registry that fails in the middle of a read.
+    - name: Registry faults
+      if: ${{ !cancelled() }}
+      run: |
+        sudo NYDUS_IMAGE=$PWD/target/release/nydus-image NYDUSD=$PWD/target/release/nydusd \
+          bash misc/fusedev/registry-faults.sh
     - name: Dump nydusd log
       if: failure()
       run: |
         sudo cat /var/tmp/fusedev-disk-pressure/nydusd.log || true
         sudo cat /var/tmp/fusedev-file-handles/nydusd.log || true
         sudo cat /var/tmp/fusedev-file-handles/nydusd-api.log || true
+        sudo cat /var/tmp/fusedev-prefetch-umount/nydusd.log || true
 
   takeover-test:
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
@@ -940,7 +974,7 @@ jobs:
         path: target/release
     - name: Prepare Nydus Container Environment
       run: |
-        sudo bash misc/prepare.sh takeover_test
+        sudo bash misc/prepare.sh
     - name: Takeover Test
       run: |
         export NEW_NYDUSD_BINARY_PATH=target/release/nydusd

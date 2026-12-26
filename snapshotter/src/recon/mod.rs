@@ -11,6 +11,7 @@
 
 use crate::cache::{CacheGcPolicy, CacheManager};
 use crate::daemon::DaemonSupervisor;
+use crate::metrics::{CpuTask, SnapshotterMetrics};
 use crate::store::SnapshotStore;
 use anyhow::{Context, Result, bail};
 use compio::time;
@@ -78,6 +79,11 @@ pub struct Reconciler {
     /// Overlay engine for resolving which daemon a snapshot would release on
     /// `remove()`; `None` disables refcount reconciliation.
     refcount_recon: Option<Arc<crate::overlay::OverlayEngine>>,
+    /// Receives the disk usage each slow pass measures; `None` disables the measurement.
+    disk_metrics: Option<Arc<SnapshotterMetrics>>,
+    /// Snapshot directories from before this boot that had no record at startup
+    /// (`OverlayEngine::leftover_dirs`).
+    leftover_dirs: HashSet<String>,
     /// Slugs the last mount-health pass found dead, so each one is logged
     /// when it dies and when it recovers rather than on every tick.
     dead_mounts: std::sync::Mutex<HashSet<String>>,
@@ -93,6 +99,11 @@ pub struct Reconciler {
     unchecked_live_mounts: std::sync::Mutex<HashSet<String>>,
     /// Sidecar-named image records whose tag is no sha256 digest, each logged once.
     odd_sidecar_names: std::sync::Mutex<HashSet<String>>,
+}
+
+/// `blocking::unblock`, with the CPU time of `f` counted as the reconciler's.
+async fn unblock<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    blocking::unblock(move || CpuTask::Reconcile.measure(f)).await
 }
 
 impl Reconciler {
@@ -114,6 +125,8 @@ impl Reconciler {
             last_slow_pass: std::sync::Mutex::new(None),
             mount_probe_timeout: None,
             refcount_recon: None,
+            disk_metrics: None,
+            leftover_dirs: HashSet::new(),
             dead_mounts: std::sync::Mutex::new(HashSet::new()),
             retained_sizes: std::sync::Mutex::new(HashMap::new()),
             kept_live_sidecars: std::sync::Mutex::new(HashSet::new()),
@@ -124,9 +137,23 @@ impl Reconciler {
     }
 
     /// Reconcile daemon refcounts against the snapshot store on the slow
-    /// cadence, resolving holders with the same logic `remove()` uses.
+    /// cadence, resolving holders with the same logic `remove()` uses, and
+    /// delete the directories of removed snapshots every tick.
     pub fn with_refcount_recon(mut self, overlay: Arc<crate::overlay::OverlayEngine>) -> Self {
         self.refcount_recon = Some(overlay);
+        self
+    }
+
+    /// Measure the disk usage by category on the slow cadence, into `metrics`.
+    pub fn with_disk_metrics(mut self, metrics: Arc<SnapshotterMetrics>) -> Self {
+        self.disk_metrics = Some(metrics);
+        self
+    }
+
+    /// Also delete `dirs`, found by `OverlayEngine::leftover_dirs`, with the
+    /// engine of [`Self::with_refcount_recon`].
+    pub fn with_leftover_dirs(mut self, dirs: HashSet<String>) -> Self {
+        self.leftover_dirs = dirs;
         self
     }
 
@@ -218,11 +245,17 @@ impl Reconciler {
         self.reconcile().await
     }
 
+    /// [`Self::reconcile_steps`], with the CPU time of its polls counted.
+    async fn reconcile(&self) -> Result<()> {
+        let mut steps = std::pin::pin!(self.reconcile_steps());
+        std::future::poll_fn(|cx| CpuTask::Reconcile.measure(|| steps.as_mut().poll(cx))).await
+    }
+
     /// Perform a single reconciliation pass. Cheap passes run every tick; the
     /// expensive ones (cache GC, auto-zran sweep, sidecar GC — image
     /// enumeration and cache-tree walks) only when `slow_interval` has passed
     /// since their last run.
-    async fn reconcile(&self) -> Result<()> {
+    async fn reconcile_steps(&self) -> Result<()> {
         debug!("starting reconciliation pass");
         // A failing step must not starve the steps after it, so every step
         // runs and the failures are reported together at the end.
@@ -237,8 +270,14 @@ impl Reconciler {
         // 1. Recover failed daemon instances.
         note("recover daemons", self.supervisor.recover().await.map(drop));
 
+        // 1b. Stop the unheld daemons whose mount is no longer in use.
+        self.supervisor.retry_kept_daemons().await;
+
         // 2. Check for orphan overlay mounts under the snapshots root.
         note("orphan mounts", self.check_orphan_mounts().await);
+
+        // 2b. Finish interrupted snapshot removals and drop leftover directories.
+        note("snapshot dirs", self.check_snapshot_dirs().await);
 
         let run_slow = {
             let mut last = self.last_slow_pass.lock().unwrap();
@@ -281,6 +320,9 @@ impl Reconciler {
 
             // 9. Re-enqueue the optimize stage for images stuck at Base.
             self.check_stuck_optimizes().await;
+
+            // 10. Measure what the passes above left on disk.
+            self.check_disk_usage().await;
         }
 
         if !failed.is_empty() {
@@ -302,7 +344,7 @@ impl Reconciler {
         };
         let manager = Arc::clone(manager);
         let store = store.clone();
-        let submitted = blocking::unblock(move || manager.retry_stuck_optimizes(&store)).await;
+        let submitted = unblock(move || manager.retry_stuck_optimizes(&store)).await;
         if submitted > 0 {
             debug!(
                 profiles = submitted,
@@ -345,20 +387,24 @@ impl Reconciler {
     }
 
     /// Build the observed holder map (image_ref -> snapshot keys that would
-    /// release it on `remove()`) and clamp daemon refcounts to it. Aborts
-    /// without touching anything if the store cannot be enumerated or any
-    /// snapshot's daemon resolution *errors* — a holder we fail to resolve
-    /// must never be clamped away. (A snapshot that legitimately resolves to
-    /// no daemon — a plain overlay image — is simply not a holder.)
+    /// release it on `remove()`), clamp daemon refcounts to it and drop the
+    /// holders whose snapshot is gone. Aborts without touching anything if the
+    /// store cannot be enumerated or any snapshot's daemon resolution *errors*
+    /// — a holder we fail to resolve must never be clamped away. (A snapshot
+    /// that legitimately resolves to no daemon — a plain overlay image — is
+    /// simply not a holder.)
     async fn check_refcounts(&self) {
         let Some(overlay) = &self.refcount_recon else {
             return;
         };
         let overlay = overlay.clone();
         let store = self.store.clone();
+        // Holders acquired from here on may belong to snapshots the listing misses.
+        let listed_at = std::time::Instant::now();
         // Sync fjall reads + parent-chain walks — off the reactor.
-        let observed = blocking::unblock(move || -> Result<HashMap<String, HashSet<String>>> {
+        let listing = unblock(move || -> Result<_> {
             let mut observed: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut snapshots = HashSet::new();
             for snap in store.list().context("list snapshots for refcount recon")? {
                 let stamped = snap
                     .labels
@@ -375,20 +421,27 @@ impl Reconciler {
                     },
                 };
                 if let Some(image_ref) = resolved {
-                    observed.entry(image_ref).or_default().insert(snap.key);
+                    observed
+                        .entry(image_ref)
+                        .or_default()
+                        .insert(snap.key.clone());
                 }
+                snapshots.insert(snap.key);
             }
-            Ok(observed)
+            Ok((observed, snapshots))
         })
         .await;
-        let observed = match observed {
-            Ok(observed) => observed,
+        let (observed, snapshots) = match listing {
+            Ok(listing) => listing,
             Err(e) => {
                 warn!(error = %e, "skipping refcount reconciliation; holder resolution incomplete");
                 return;
             }
         };
-        let report = self.supervisor.reconcile_refcounts(&observed).await;
+        let report = self
+            .supervisor
+            .reconcile_refcounts(&observed, &snapshots, listed_at)
+            .await;
         if report.clamped > 0 || report.stopped > 0 {
             info!(
                 checked = report.checked,
@@ -578,7 +631,7 @@ impl Reconciler {
         };
         let records = records.clone();
         let list_root = root.clone();
-        let candidates = blocking::unblock(move || {
+        let candidates = unblock(move || {
             // Left by a removal a crash cut short; nothing uses a detached dir.
             for (_, trash) in accel_trash_dirs(&list_root) {
                 if let Err(e) = remove_measured(&trash) {
@@ -600,10 +653,8 @@ impl Reconciler {
             let trash = root.join(format!("{ACCEL_TRASH_PREFIX}{slug}-{}", unix_now()));
             let supervisor = self.supervisor.clone();
             let detach = (dir.clone(), trash.clone());
-            match blocking::unblock(move || {
-                supervisor.detach_accel_work_dir(&slug, &detach.0, &detach.1)
-            })
-            .await
+            match unblock(move || supervisor.detach_accel_work_dir(&slug, &detach.0, &detach.1))
+                .await
             {
                 Ok(true) => {}
                 // A Prepare took it, or a daemon serves it, since the live set was read.
@@ -613,7 +664,7 @@ impl Reconciler {
                     continue;
                 }
             }
-            match blocking::unblock(move || remove_measured(&trash).map_err(|e| (trash, e))).await {
+            match unblock(move || remove_measured(&trash).map_err(|e| (trash, e))).await {
                 Ok(bytes) => {
                     removed += 1;
                     deps.metrics.record_accel_dir_removed(bytes);
@@ -656,7 +707,7 @@ impl Reconciler {
             })
             .collect();
         let daemons_root = self.supervisor.daemons_root();
-        let (missing, unchecked) = blocking::unblock(move || {
+        let (missing, unchecked) = unblock(move || {
             let mut missing = HashSet::new();
             let mut unchecked = HashMap::new();
             for (slug, work_dir) in live {
@@ -706,6 +757,63 @@ impl Reconciler {
             }
         }
         *seen = missing;
+    }
+
+    /// Set `snapshotter_disk_bytes`. A category that cannot be measured keeps its last value.
+    async fn check_disk_usage(&self) {
+        let Some(metrics) = self.disk_metrics.clone() else {
+            return;
+        };
+        if let Some(deps) = &self.sidecar_gc {
+            let role = crate::auto_accel_sidecar::LABEL_ROLE;
+            let filter = vec![format!("labels.\"{role}\"")];
+            match deps.content_store.list_with_filters(filter).await {
+                Ok(blobs) => {
+                    metrics.set_disk_bytes("sidecars", blobs.iter().map(|b| b.size).sum());
+                }
+                Err(e) => debug!(error = %format!("{e:#}"), "recon: sidecar blobs not measured"),
+            }
+        }
+        let cache = self.cache_gc.as_ref().map(|(manager, _)| manager.clone());
+        let conversions = self.auto_zran_sweep.as_ref().map(|(dir, ..)| dir.clone());
+        let accel_stages = self
+            .supervisor
+            .daemons_root()
+            .parent()
+            .map(|r| r.join("auto-accel"));
+        let store = self.store.clone();
+        unblock(move || {
+            // Not `scan_recent`: its result may predate the GC of this pass.
+            match cache.map(|c| c.scan()) {
+                Some(Ok(usage)) => {
+                    let stages = usage
+                        .entries
+                        .iter()
+                        .filter(|e| e.pinned)
+                        .map(|e| e.size)
+                        .sum();
+                    metrics.set_disk_bytes("stages", stages);
+                    metrics.set_disk_bytes("cache", usage.total_bytes - stages);
+                }
+                Some(Err(e)) => warn!(error = %e, "recon: cache usage not measured"),
+                None => {}
+            }
+            if let Some(dir) = accel_stages {
+                metrics.set_disk_bytes("accel_stages", allocated(&dir));
+            }
+            if let Some(dir) = conversions {
+                metrics.set_disk_bytes("conversions", allocated(&dir));
+            }
+            match store.list() {
+                Ok(snapshots) => {
+                    let sizes = snapshots.iter().filter_map(|s| s.usage);
+                    let bytes = sizes.map(|(size, _)| size.max(0) as u64).sum();
+                    metrics.set_disk_bytes("snapshots", bytes);
+                }
+                Err(e) => warn!(error = %e, "recon: snapshot usage not measured"),
+            }
+        })
+        .await;
     }
 
     /// Scan `/proc/mounts` for overlay or fuse mounts rooted under the
@@ -776,14 +884,26 @@ impl Reconciler {
         Ok(())
     }
 
+    /// Delete the snapshot directories no record stands for (`OverlayEngine::sweep_dirs`).
+    async fn check_snapshot_dirs(&self) -> Result<()> {
+        let Some(overlay) = self.refcount_recon.clone() else {
+            return Ok(());
+        };
+        let store = self.store.clone();
+        let leftovers = self.leftover_dirs.clone();
+        let deleted = blocking::unblock(move || overlay.sweep_dirs(&store, &leftovers)).await?;
+        if deleted > 0 {
+            info!(deleted, "recon: snapshot dir sweep completed");
+        }
+        Ok(())
+    }
+
     /// Sweep `{root}/l/` short links whose snapshot directory is gone.
     ///
     /// `OverlayEngine::remove` unlinks a snapshot's short link best-effort:
-    /// aborting a removal over a derived symlink would strand the snapshot
-    /// DIRECTORY, whose name is the committed chain id, and `commit` refuses a
-    /// destination that already exists -- so the layer could never be pulled
-    /// again. The cost of that choice is a link that can outlive its snapshot,
-    /// which this reclaims. It also clears the only lasting form of an FNV
+    /// the snapshot is gone by then, so a derived symlink must not fail the
+    /// removal. The cost of that choice is a link that can outlive its
+    /// snapshot, which this reclaims. It also clears the only lasting form of an FNV
     /// short-name collision: a stale link that would otherwise make a
     /// colliding key's mounts fail until an operator intervened.
     async fn check_orphan_short_links(&self) -> Result<()> {
@@ -883,7 +1003,7 @@ impl Reconciler {
     ) -> std::io::Result<(Vec<RecordDirs>, Option<String>)> {
         let supervisor = self.supervisor.clone();
         let root = daemons_root.to_path_buf();
-        blocking::unblock(move || {
+        unblock(move || {
             let read = supervisor.try_read_persisted_records()?;
             let bad = (!read.complete()).then(|| {
                 format!(
@@ -935,9 +1055,7 @@ impl Reconciler {
             let stage = daemons_root.join(&record.slug).join("stage");
             let measured = match memo {
                 Some((at, _)) if at == record.updated_at => None,
-                _ => Some(
-                    blocking::unblock(move || crate::cache::allocated_tree_bytes(&stage)).await,
-                ),
+                _ => Some(unblock(move || crate::cache::allocated_tree_bytes(&stage)).await),
             };
             if let Some(Ok(bytes)) = &measured {
                 self.retained_sizes
@@ -962,13 +1080,13 @@ impl Reconciler {
             .retain(|slug, _| retained.iter().any(|r| &r.slug == slug));
 
         let root = daemons_root.to_path_buf();
-        let mut fs = blocking::unblock(move || filesystem_of(&root))
+        let mut fs = unblock(move || filesystem_of(&root))
             .await
             .with_context(|| format!("failed to statvfs {}", daemons_root.display()))?;
         let mut cache_excess = match (&self.cache_gc, slow) {
             (Some((manager, gc)), true) if gc.max_bytes.is_some() && !gc.dry_run => {
                 let manager = manager.clone();
-                let total = blocking::unblock(move || manager.scan().map(|u| u.total_bytes))
+                let total = unblock(move || manager.scan().map(|u| u.total_bytes))
                     .await
                     .context("failed to scan the cache")?;
                 total.saturating_sub(gc.max_bytes.unwrap_or(u64::MAX))
@@ -1439,14 +1557,21 @@ fn dead_mount_transitions<'a>(
 /// without it. Anything the blob table does not name is not opened.
 fn unopenable_blobs(bootstrap: &Path, backend: &Path, cache_dir: &Path) -> Result<Vec<String>> {
     use nydus_storage::device::BlobFeatures;
-    let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(
-        bootstrap,
-        Arc::new(nydus_api::ConfigV2::default()),
-        false,
+    let blobs = crate::source::contain_parse(
+        || {
+            nydus_rafs::metadata::RafsSuper::load_from_file(
+                bootstrap,
+                Arc::new(nydus_api::ConfigV2::default()),
+                false,
+            )
+            .map(|(rs, _)| rs.superblock.get_blob_infos())
+            .map_err(anyhow::Error::new)
+        },
+        || anyhow::anyhow!("the bootstrap parser panicked"),
     )
     .with_context(|| format!("load bootstrap {}", bootstrap.display()))?;
     let mut ids = Vec::new();
-    for blob in rs.superblock.get_blob_infos() {
+    for blob in blobs {
         ids.push(blob.raw_blob_id().to_string());
         // As `source::trust::check_blob_binding` names the separate meta blob.
         if blob.has_feature(BlobFeatures::SEPARATE)
@@ -1531,22 +1656,25 @@ fn accel_trash_dirs(root: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// Bytes `path` and everything under it allocate. Symlinks are not followed, and what cannot be
+/// read, or vanishes meanwhile, counts as zero.
+fn allocated(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    let own = meta.blocks() * 512;
+    if !meta.is_dir() {
+        return own;
+    }
+    let children = std::fs::read_dir(path)
+        .map(|entries| entries.flatten().map(|e| allocated(&e.path())).sum())
+        .unwrap_or(0);
+    own + children
+}
+
 /// Remove `dir` and return the bytes its files allocated (symlinks are not followed).
 fn remove_measured(dir: &Path) -> std::io::Result<u64> {
-    use std::os::unix::fs::MetadataExt;
-    fn allocated(path: &Path) -> u64 {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return 0;
-        };
-        let own = meta.blocks() * 512;
-        if !meta.is_dir() {
-            return own;
-        }
-        let children = std::fs::read_dir(path)
-            .map(|entries| entries.flatten().map(|e| allocated(&e.path())).sum())
-            .unwrap_or(0);
-        own + children
-    }
     let bytes = allocated(dir);
     std::fs::remove_dir_all(dir)?;
     Ok(bytes)
@@ -2585,6 +2713,52 @@ proc /proc proc rw,nosuid 0 0
         assert_eq!(sidecar_names(&f), want);
     }
 
+    /// Each category counts its own dir, and a stage's hardlinked device files count once.
+    #[test]
+    fn disk_usage_is_split_by_category() {
+        let mut f = sweep_fixture(&[], None);
+        let subject = format!("sha256:{:064x}", 7);
+        accel_work_dir_with(&f.root, &subject, &[1; 8192], true);
+        let stage = f.root.join("daemons/app/stage");
+        let cache = f.root.join("cache/app");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(stage.join("x.blob.data"), [1; 65536]).unwrap();
+        std::fs::hard_link(stage.join("x.blob.data"), stage.join("blob_0")).unwrap();
+        std::fs::write(cache.join("y.blob.data"), [1; 4096]).unwrap();
+        let store = f.reconciler.store.clone();
+        let kind = crate::store::SnapshotKind::Active;
+        store
+            .create("active", None, kind, "overlay", None, &HashMap::new())
+            .unwrap();
+        store.commit("base", "active", &HashMap::new()).unwrap();
+        store.record_usage("base", (1234, 1)).unwrap();
+        let manager =
+            CacheManager::new(f.root.join("cache")).with_daemon_stages(f.root.join("daemons"));
+        f.reconciler = f
+            .reconciler
+            .with_cache_gc(manager, CacheGcPolicy::default())
+            .with_disk_metrics(f.metrics.clone());
+
+        let before = CpuTask::Reconcile.seconds();
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(f.reconciler.check_disk_usage());
+        let body = render(&f.metrics);
+        for (category, bytes) in [
+            ("stages", allocated(&stage.join("x.blob.data"))),
+            ("cache", allocated(&cache.join("y.blob.data"))),
+            ("accel_stages", allocated(&f.root.join("auto-accel"))),
+            ("sidecars", 0),
+            ("snapshots", 1234),
+        ] {
+            let line = format!("snapshotter_disk_bytes{{category=\"{category}\"}} {bytes}\n");
+            assert!(body.contains(&line), "{line}{body}");
+        }
+        assert!(!body.contains("conversions\"}"), "{body}");
+        assert!(CpuTask::Reconcile.seconds() > before);
+    }
+
     fn render(metrics: &crate::metrics::SnapshotterMetrics) -> String {
         metrics.render_prometheus(crate::metrics::CacheMetricSnapshot::default())
     }
@@ -2636,6 +2810,14 @@ proc /proc proc rw,nosuid 0 0
             "{body}"
         );
         assert!(body.contains("snapshotter_auto_accel_live_mounts_unchecked 1\n"));
+    }
+
+    #[test]
+    fn a_bootstrap_parser_panic_fails_only_the_blob_count() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::source::tests::panic_at_parse(1);
+        let counted = unopenable_blobs(&dir.path().join("bootstrap"), dir.path(), dir.path());
+        assert!(format!("{:#}", counted.unwrap_err()).contains("panicked"));
     }
 
     /// The blob table of a real bootstrap: an empty backend misses its blob, a link to an

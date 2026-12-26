@@ -8,6 +8,7 @@
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd};
 
 use sha2::{Digest, Sha256};
 
@@ -114,6 +115,8 @@ struct MockRegistry {
     tokens: std::sync::atomic::AtomicUsize,
     /// Method and range of every served blob request, in order.
     log: std::sync::Mutex<Vec<String>>,
+    /// While write-locked, reads of [`LARGE_READ`] bytes or more are logged but not answered.
+    hold: std::sync::RwLock<()>,
 }
 
 impl MockRegistry {
@@ -131,6 +134,7 @@ fn serve_registry(dir: PathBuf, auth: RegistryAuth) -> Arc<MockRegistry> {
         refused: Default::default(),
         tokens: Default::default(),
         log: Default::default(),
+        hold: Default::default(),
     });
     let shared = registry.clone();
     std::thread::spawn(move || {
@@ -143,6 +147,9 @@ fn serve_registry(dir: PathBuf, auth: RegistryAuth) -> Arc<MockRegistry> {
     });
     registry
 }
+
+/// The size from which [`MockRegistry::hold`] holds a read back.
+const LARGE_READ: u64 = 512 << 10;
 
 /// An anonymous [`MockRegistry`]; returns the `host:port` it listens on.
 fn serve_blobs(dir: PathBuf) -> String {
@@ -259,6 +266,9 @@ fn serve_registry_request(
         None => ("200 OK", 0, size - 1),
     };
     let len = end + 1 - start;
+    if method != "HEAD" && len >= LARGE_READ {
+        drop(registry.hold.read().unwrap());
+    }
     let mut head = format!(
         "HTTP/1.1 {status}\r\nContent-Length: {len}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n"
     );
@@ -1081,4 +1091,341 @@ fn registry_credentials_survive_restart_and_heal() {
     let leaked = files_holding_secrets(&root);
     assert!(leaked.is_empty(), "credentials on disk: {leaked:#?}");
     println!("NO_SECRETS_ON_DISK_OK");
+}
+
+/// The client half of the cancelled-`Prepare` tests: containerd's calls over the socket.
+struct Client(
+    containerd_snapshots::api::snapshots::v1::snapshots_client::SnapshotsClient<
+        crate::containerd_grpc::ContainerdChannel,
+    >,
+);
+
+impl Client {
+    fn new(socket: &Path) -> Self {
+        let channel = crate::containerd_grpc::ContainerdChannel::new(socket, "k8s.io");
+        Self(
+            containerd_snapshots::api::snapshots::v1::snapshots_client::SnapshotsClient::new(
+                channel,
+            ),
+        )
+    }
+
+    async fn prepare(&self, key: &str, parent: &str) {
+        let labels = [(
+            crate::source::labels::NYDUS_FS_DRIVER.to_string(),
+            "fanotify".to_string(),
+        )];
+        let request = containerd_snapshots::api::snapshots::v1::PrepareSnapshotRequest {
+            key: key.to_string(),
+            parent: parent.to_string(),
+            labels: labels.into(),
+            ..Default::default()
+        };
+        self.0.clone().prepare(request).await.unwrap();
+    }
+
+    async fn remove(&self, key: &str) {
+        let request = containerd_snapshots::api::snapshots::v1::RemoveSnapshotRequest {
+            key: key.to_string(),
+            ..Default::default()
+        };
+        self.0.clone().remove(request).await.unwrap();
+    }
+}
+
+/// Wait until `holders` snapshots hold the running daemon of `image_ref`.
+async fn wait_for_holders(supervisor: &DaemonSupervisor, image_ref: &str, holders: usize) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let held = {
+            let instances = supervisor.instances.read().await;
+            instances.get(image_ref).map(|inst| {
+                let held = inst.holders.lock().unwrap().len();
+                (inst.daemon.get_state(), held)
+            })
+        };
+        if held == Some((DaemonState::RUNNING, holders)) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{image_ref}: expected a running daemon with {holders} holders, got {held:?}"
+        );
+        compio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// How long a cancelled call's reset gets to reach the server before the call may go on.
+const CANCEL_DELIVERY: Duration = Duration::from_millis(500);
+
+/// A client that cancels its `Prepare` over the socket while the daemon starts leaves a tracked
+/// daemon: it serves its files, and removing the snapshot stops it and unmounts the image.
+/// `NYDUS_E2E_ROOT` as for [`registry_credentials_survive_restart_and_heal`].
+#[test]
+#[ignore = "needs root, Linux >= 6.14 and an ext4 work dir; run misc/fanotify/cancelled-prepare-test.sh"]
+fn a_prepare_cancelled_while_its_daemon_starts_keeps_the_daemon_tracked() {
+    let root = e2e_root();
+    let image_ref = format!("{}/e2e/start:1", serve_blobs(root.join("blobs")));
+    let (socket, supervisor, parent) = crate::grpc::tests::serve_nydus_image(
+        registry_config(&root.join("cancel-start")),
+        &image_ref,
+        &root.join("bootstrap"),
+    );
+    let slug = slug_for(&image_ref);
+    let mountpoint = supervisor.daemons_root().join(&slug).join("mnt");
+    // A start reads the image's record after its last look at `instances`. A FIFO there stops it
+    // at that point until the write end is opened and closed again.
+    let record = supervisor.record_path(&slug);
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    nix::unistd::mkfifo(&record, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let client = Client::new(&socket);
+        let mut prepare = Box::pin(client.prepare("k8s.io/9/c1", &parent));
+        let start = blocking::unblock(move || fs::OpenOptions::new().write(true).open(record));
+        let start = match futures::future::select(&mut prepare, start).await {
+            futures::future::Either::Left(_) => panic!("the prepare read no record"),
+            futures::future::Either::Right((start, _)) => start.unwrap(),
+        };
+        // The started daemon cannot be tracked while this is held.
+        let untracked = supervisor.instances.read().await;
+        drop(start);
+        while !is_mounted_at(&mountpoint) {
+            assert!(futures::poll!(&mut prepare).is_pending());
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(prepare);
+        compio::time::sleep(CANCEL_DELIVERY).await;
+        drop(untracked);
+
+        wait_for_holders(&supervisor, &image_ref, 1).await;
+        let (src, mnt) = (root.join("src"), mountpoint.clone());
+        blocking::unblock(move || assert_same_files(&src, &mnt)).await;
+        client.remove("k8s.io/9/c1").await;
+        assert!(!is_mounted_at(&mountpoint), "the mount outlived its daemon");
+    });
+}
+
+/// A client that cancels its `Prepare` over the socket while it heals the image's failed daemon
+/// in place stops neither the heal nor the daemon's tracking: the healed daemon serves every
+/// file and keeps both containers as holders.
+/// `NYDUS_E2E_ROOT` as for [`registry_credentials_survive_restart_and_heal`].
+#[test]
+#[ignore = "needs root, Linux >= 6.14 and an ext4 work dir; run misc/fanotify/cancelled-prepare-test.sh"]
+fn a_prepare_cancelled_while_it_heals_a_daemon_finishes_the_heal() {
+    let root = e2e_root();
+    let image_ref = format!("{}/e2e/heal:1", serve_blobs(root.join("blobs")));
+    let (socket, supervisor, parent) = crate::grpc::tests::serve_nydus_image(
+        registry_config(&root.join("cancel-heal")),
+        &image_ref,
+        &root.join("bootstrap"),
+    );
+    let mountpoint = supervisor
+        .daemons_root()
+        .join(slug_for(&image_ref))
+        .join("mnt");
+
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let client = Client::new(&socket);
+        client.prepare("k8s.io/9/c1", &parent).await;
+        wait_for_holders(&supervisor, &image_ref, 1).await;
+        nydus_service::fanotify::inject_panic_on_next_event(&mountpoint);
+        let first = mountpoint.join(&regular_files(&root.join("src"))[0]);
+        let err = fs::read(first).expect_err("the injected panic was not hit");
+        assert_eq!(err.raw_os_error(), Some(libc::EIO), "{err}");
+
+        let (healing_tx, healing_rx) = async_channel::bounded(1);
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        *super::tests::TAKEOVER_GAP_HOOK.lock().unwrap() = Some(Box::new(move || {
+            healing_tx.send_blocking(()).unwrap();
+            let _ = go_rx.recv();
+        }));
+        let mut prepare = Box::pin(client.prepare("k8s.io/9/c2", &parent));
+        match futures::future::select(&mut prepare, Box::pin(healing_rx.recv())).await {
+            futures::future::Either::Left(_) => panic!("the prepare did not heal the daemon"),
+            futures::future::Either::Right((healing, _)) => healing.unwrap(),
+        }
+        // The healed daemon cannot be tracked while this is held.
+        let untracked = supervisor.instances.read().await;
+        go_tx.send(()).unwrap();
+        drop(prepare);
+        compio::time::sleep(CANCEL_DELIVERY).await;
+        drop(untracked);
+
+        wait_for_holders(&supervisor, &image_ref, 2).await;
+        let (src, mnt) = (root.join("src"), mountpoint.clone());
+        blocking::unblock(move || assert_same_files(&src, &mnt)).await;
+        client.remove("k8s.io/9/c1").await;
+        assert!(is_mounted_at(&mountpoint), "a held daemon was stopped");
+        client.remove("k8s.io/9/c2").await;
+        assert!(!is_mounted_at(&mountpoint), "the mount outlived its daemon");
+    });
+}
+
+/// Releasing an image served by an in-process FUSE daemon stops its prefetch: the release
+/// returns while the registry answers none of the reads in flight, no read follows them, and
+/// then neither a cache file nor a prefetch thread is left. An image acquired again right after
+/// that prefetches again and reads right. `NYDUS_E2E_ROOT` holds `src/data` (the prefetched
+/// files, 1 MiB each), `bootstrap` and `blobs/<blob id>`.
+#[test]
+#[ignore = "needs root and FUSE; run misc/fanotify/release-prefetch-test.sh"]
+fn fusedev_release_stops_prefetch() {
+    let root = e2e_root();
+    let registry = serve_registry(root.join("blobs"), RegistryAuth::None);
+    let image_ref = format!("{}/e2e/prefetch:1", registry.addr);
+    crate::prefetch_profile::set_runtime_prefetch([(image_ref.clone(), vec!["/data".to_string()])])
+        .unwrap();
+    let config = registry_config(&root);
+    let cache = config.snapshotter.cache.work_dir.clone();
+    let supervisor = DaemonSupervisor::new(config);
+    let runtime = compio::runtime::Runtime::new().unwrap();
+    let acquire = || {
+        runtime
+            .block_on(supervisor.ensure_instance(
+                &image_ref,
+                &root.join("bootstrap"),
+                "k1",
+                Some(FsDriverType::Fusedev),
+            ))
+            .unwrap_or_else(|e| panic!("fusedev start: {e:#}"))
+    };
+    let release = || {
+        runtime
+            .block_on(supervisor.release(&image_ref, "k1"))
+            .unwrap()
+    };
+    let eventually = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let large_reads = || {
+        let log = registry.log.lock().unwrap();
+        log.iter()
+            .filter_map(|line| line.strip_prefix("GET bytes=")?.split_once('-'))
+            .filter(|(a, b)| {
+                b.parse::<u64>().unwrap() + 1 - a.parse::<u64>().unwrap() >= LARGE_READ
+            })
+            .count()
+    };
+    let cache_files_open = || {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|fd| fs::read_link(fd.unwrap().path()).ok())
+            .filter(|target| target.starts_with(&cache))
+            .count()
+    };
+    let prefetch_threads = || {
+        fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| fs::read_to_string(task.unwrap().path().join("comm")).ok())
+            .filter(|comm| comm.starts_with("nydus_storage_w"))
+            .count()
+    };
+
+    let hold = registry.hold.write().unwrap();
+    let handle = acquire();
+    eventually("prefetch never started", &|| large_reads() > 0);
+    drop(handle);
+    release();
+    let in_flight = large_reads();
+    drop(hold);
+    eventually("the released image still has open cache files", &|| {
+        cache_files_open() == 0
+    });
+    eventually("the released image still has prefetch threads", &|| {
+        prefetch_threads() == 0
+    });
+    assert_eq!(
+        large_reads(),
+        in_flight,
+        "prefetch went on after the release"
+    );
+
+    let handle = acquire();
+    eventually("prefetch did not start again", &|| {
+        large_reads() > in_flight
+    });
+    assert_same_files(&root.join("src"), handle.mountpoint());
+    drop(handle);
+    release();
+    eventually("cache files left open", &|| cache_files_open() == 0);
+}
+
+/// A file read the predecessor took from the FUSE device and never answered, as a snapshotter
+/// killed mid-read leaves it, is answered after the takeover. This test stands in for systemd's
+/// fd store, and for the dying predecessor once its workers are stopped. `NYDUS_E2E_ROOT` holds
+/// `src/data/f1`, `bootstrap` and `blobs/<blob id>`.
+#[test]
+#[ignore = "needs root, FUSE and Linux >= 6.9; run misc/fanotify/fuse-takeover-test.sh"]
+fn fusedev_takeover_answers_a_read_in_flight() {
+    const FUSE_READ: u32 = 15;
+    let root = e2e_root();
+    let notify_path = root.join("notify.sock");
+    let notify = std::os::unix::net::UnixDatagram::bind(&notify_path).unwrap();
+    // SAFETY: the script runs this test alone, and nothing else reads the environment yet.
+    unsafe { std::env::set_var("NOTIFY_SOCKET", &notify_path) };
+    let image_ref = format!("{}/e2e/takeover:1", serve_blobs(root.join("blobs")));
+    let runtime = compio::runtime::Runtime::new().unwrap();
+
+    let old = DaemonSupervisor::new(registry_config(&root));
+    let handle = runtime
+        .block_on(old.ensure_instance(
+            &image_ref,
+            &root.join("bootstrap"),
+            "k1",
+            Some(FsDriverType::Fusedev),
+        ))
+        .unwrap();
+    let fuse = loop {
+        let (mut buf, mut fds) = ([0u8; 256], [-1; 1]);
+        if sendfd::RecvWithFd::recv_with_fd(&notify, &mut buf, &mut fds)
+            .unwrap()
+            .1
+            == 1
+        {
+            // SAFETY: the descriptor was just received and is owned only by this test.
+            break unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+        }
+    };
+    let mut file = fs::File::open(handle.mountpoint().join("data/f1")).unwrap();
+    let daemon = runtime.block_on(old.instances.read())[&image_ref]
+        .daemon
+        .clone();
+    daemon.stop();
+    daemon.wait_service().unwrap();
+
+    let (answered_tx, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut data = Vec::new();
+        answered_tx.send(file.read_to_end(&mut data).map(|_| data))
+    });
+    let mut queued = libc::pollfd {
+        fd: fuse.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `queued` is one valid `pollfd`.
+    assert_eq!(unsafe { libc::poll(&mut queued, 1, 10_000) }, 1);
+    let mut request = vec![0u8; 2 << 20];
+    // SAFETY: `request` is writable for its length.
+    let len = unsafe { libc::read(queued.fd, request.as_mut_ptr().cast(), request.len()) };
+    assert!(len > 8, "{}", io::Error::last_os_error());
+    assert_eq!(request[4..8], FUSE_READ.to_ne_bytes());
+
+    let new = DaemonSupervisor::new(registry_config(&root));
+    let records = new.read_persisted_records();
+    runtime
+        .block_on(new.restore_instance(&records[0], fuse.as_raw_fd()))
+        .unwrap();
+    let data = answered
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the read in flight was never answered")
+        .unwrap();
+    assert!(data == fs::read(root.join("src/data/f1")).unwrap());
+    // Dropping the predecessor would unmount what the successor serves.
+    std::mem::forget((old, handle, daemon));
+    runtime.block_on(new.release(&image_ref, "k1")).unwrap();
 }

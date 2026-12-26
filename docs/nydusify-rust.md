@@ -167,7 +167,7 @@ The pattern file uses the same schema and validation as `convert --prefetch-patt
 where they are — `nydus-image optimize` range-reads the chunks the pattern names straight out of
 the source registry rather than downloading every blob — and the pushed image reuses every
 original data layer, appending one new blob holding the prefetched bytes plus a rewritten
-bootstrap whose prefetch table points at it.
+bootstrap that reads those files from it.
 
 Unlike the optimize step folded into `convert`, which warns and publishes an un-optimized image
 when it fails, this command exists only to optimize: any failure is fatal and nothing is pushed.
@@ -214,6 +214,10 @@ whole file:
   ]
 }
 ```
+
+A path may name a directory, here and in `--prefetch-dir` and `--prefetch-patterns`: it stands for
+every file below it. Paths the image lacks are skipped with a warning. If nothing with data is left,
+or with `--oci-ref`, whose data stays in the original layers, the optimize step fails.
 
 The document is validated before any conversion work starts — `version` must be present and `v1`,
 `files` must be non-empty, paths must be absolute inside the image, and `ranges` must have the
@@ -274,8 +278,8 @@ Useful flags (see `--help` for the full list; `nydusify/src/cli.rs` is the sourc
 - `--fs-version {5,6}` (default `6`), `--compressor` (default `zstd`), `--fs-chunk-size` /
   `--chunk-size` (default `0x100000`).
 - `--prefetch-dir` / `--prefetch-patterns` (read patterns from stdin) / `--prefetch-pattern-file`
-  — honored via `nydus-image optimize --prefetch-files` in both modes, baking prefetch hints into
-  the bootstrap. The three are mutually exclusive. See [Prefetch pattern files](#prefetch-pattern-files).
+  — honored via `nydus-image optimize --prefetch-files`, which packs the listed files into a data
+  blob of their own; not with `--oci-ref`. The three are mutually exclusive. See [Prefetch pattern files](#prefetch-pattern-files).
 - `--backend-type {registry,oss,s3,localfs}` + `--backend-config`/`--backend-config-file` — **only
   `registry` (the default) is implemented today**; other backend types are validated but rejected
   with an honest "not yet supported" error, not silently ignored.

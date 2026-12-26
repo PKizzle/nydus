@@ -1,6 +1,6 @@
 name: Feature request
 title: "[Feature] Feature title"
-description: Suggest an idea for nydus
+description: Suggest an idea for Eutykos
 labels: [ "feature"]
 body:
   - type: markdown

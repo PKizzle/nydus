@@ -37,7 +37,7 @@ use crate::cache::worker::{AsyncPrefetchConfig, AsyncPrefetchMessage, AsyncWorke
 use crate::cache::{BlobCache, BlobIoMergeState, CasMgr};
 use crate::device::{
     BlobChunkInfo, BlobInfo, BlobIoDesc, BlobIoRange, BlobIoSegment, BlobIoTag, BlobIoVec,
-    BlobObject, BlobPrefetchRequest, ChunkDigestEntry,
+    BlobObject, BlobPrefetchRequest, ChunkDigestEntry, FillOutcome,
 };
 use crate::meta::{BlobCompressionContextInfo, BlobMetaChunk, MetaResult};
 use crate::utils::{AlignedBuf, MemSliceCursor, alloc_buf, copyv, readv};
@@ -45,6 +45,11 @@ use crate::{RAFS_BATCH_SIZE_TO_GAP_SHIFT, RAFS_DEFAULT_CHUNK_SIZE, StorageError,
 
 const DOWNLOAD_META_RETRY_COUNT: u32 = 5;
 const DOWNLOAD_META_RETRY_DELAY: u64 = 400;
+/// The sum of the waits between the attempts. An attempt on a remote backend also waits between
+/// its own retries, so the load ends once this much time has passed, whatever attempts are left:
+/// a read of an unreachable backend fails only after the load gave up.
+const DOWNLOAD_META_RETRY_BUDGET: Duration =
+    Duration::from_millis(DOWNLOAD_META_RETRY_DELAY * ((1 << DOWNLOAD_META_RETRY_COUNT) - 1));
 const RELOAD_META_COOLDOWN: Duration = Duration::from_secs(5);
 const ENCRYPTION_PAGE_SIZE: usize = 4096;
 
@@ -133,6 +138,7 @@ impl FileCacheMeta {
             let spawned = std::thread::Builder::new()
                 .name("blob-meta-loader".to_string())
                 .spawn(move || {
+                    let started = Instant::now();
                     let mut retry = 0;
                     let mut delayer = Delayer::new(
                         DelayType::BackOff,
@@ -151,6 +157,9 @@ impl FileCacheMeta {
                             }
                             Err(e) => {
                                 info!("temporarily failed to get blob.meta, {}", e);
+                                if started.elapsed() >= DOWNLOAD_META_RETRY_BUDGET {
+                                    break;
+                                }
                                 delayer.delay();
                                 retry += 1;
                             }
@@ -1206,25 +1215,18 @@ impl BlobCache for FileCacheEntry {
     }
 
     fn stop_prefetch(&self) -> StorageResult<()> {
-        loop {
-            let val = self.prefetch_state.load(Ordering::Acquire);
-            if val > 0
-                && self
-                    .prefetch_state
-                    .compare_exchange(val, val - 1, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_err()
-            {
-                continue;
-            }
-
-            if val == 0 {
-                warn!("storage: inaccurate prefetch status");
-            }
-            if val == 0 || val == 1 {
-                self.workers.flush_pending_prefetch_requests(&self.blob_id);
-                return Ok(());
-            }
+        let previous =
+            self.prefetch_state
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |val| {
+                    val.checked_sub(1)
+                });
+        match previous {
+            Ok(1) => self.workers.flush_pending_prefetch_requests(&self.blob_id),
+            // Another mount sharing the blob still prefetches.
+            Ok(_) => {}
+            Err(_) => warn!("storage: inaccurate prefetch status"),
         }
+        Ok(())
     }
 
     fn is_prefetch_active(&self) -> bool {
@@ -1681,14 +1683,14 @@ impl BlobObject for FileCacheEntry {
         if chunks.is_empty() {
             Ok(())
         } else {
-            self.do_fetch_chunks(&chunks, true)
+            self.do_fetch_chunks(&chunks, true).map(|_| ())
         }
     }
 
-    fn fetch_range_uncompressed(&self, offset: u64, size: u64) -> StorageResult<()> {
+    fn fetch_range_uncompressed(&self, offset: u64, size: u64) -> StorageResult<FillOutcome> {
         // Assume data from tar file is always ready.
         if self.is_tarfs {
-            return Ok(());
+            return Ok(FillOutcome::Ready);
         }
 
         let meta = self
@@ -1712,23 +1714,31 @@ impl BlobObject for FileCacheEntry {
         // and allowing the read would serve its hole. Unreferenced chunks stay unfilled, inside
         // the request too: a large page or a readahead window spans them next to referenced
         // ones, and no file data is read from them (`is_unreferenced`).
-        if let Some(c) = chunks.iter().find(|c| {
+        let mut requested = chunks.iter().filter(|c| {
             c.uncompressed_offset() < end
                 && c.uncompressed_end() > offset
-                && self.expected_chunk_digest(c.as_ref()).is_none()
                 && !self.is_unreferenced(c.as_ref())
-        }) {
+        });
+        if let Some(c) = requested
+            .clone()
+            .find(|c| self.expected_chunk_digest(c.as_ref()).is_none())
+        {
             return Err(StorageError::InvalidData(format!(
                 "blob {} chunk {} has no digest to validate it against",
                 self.blob_id,
                 c.id()
             )));
         }
+        // The chunks behind the request only widen a fetch it needs anyway: a reader of cached
+        // data must neither wait for them nor fail with them.
+        if requested.all(|c| matches!(self.chunk_map.is_ready(c.as_ref()), Ok(true))) {
+            return Ok(FillOutcome::Ready);
+        }
         if let Some(meta) = self.get_blob_meta_info()? {
             chunks = self.strip_ready_chunks(meta, None, chunks);
         }
         if chunks.is_empty() {
-            Ok(())
+            Ok(FillOutcome::Ready)
         } else {
             self.do_fetch_chunks(&chunks, false)
         }
@@ -1762,6 +1772,20 @@ impl BlobObject for FileCacheEntry {
     }
 }
 
+/// What a fill that claimed none of the `count` chunks from `start` did: nothing when they are
+/// all ready, or wait for the fills of others that hold them.
+fn unclaimed_outcome(
+    bitmap: &dyn RangeMap<I = u32>,
+    start: u32,
+    count: u32,
+) -> StorageResult<FillOutcome> {
+    Ok(if bitmap.is_range_ready(start, count)? {
+        FillOutcome::Ready
+    } else {
+        FillOutcome::Waited
+    })
+}
+
 impl FileCacheEntry {
     /// Fetch `chunks`, which have consecutive indexes. With bootstrap digests, chunks no
     /// bootstrap references are left out: they would fail validation, and a fill must not fail
@@ -1770,23 +1794,24 @@ impl FileCacheEntry {
         &self,
         chunks: &[Arc<dyn BlobChunkInfo>],
         prefetch: bool,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<FillOutcome> {
         if self.bootstrap_digests.is_none() {
             return self.fetch_chunk_run(chunks, prefetch);
         }
+        let mut outcome = FillOutcome::Ready;
         for run in chunks.split(|c| self.expected_chunk_digest(c.as_ref()).is_none()) {
             if !run.is_empty() {
-                self.fetch_chunk_run(run, prefetch)?;
+                outcome = outcome.and(self.fetch_chunk_run(run, prefetch)?);
             }
         }
-        Ok(())
+        Ok(outcome)
     }
 
     fn fetch_chunk_run(
         &self,
         chunks: &[Arc<dyn BlobChunkInfo>],
         prefetch: bool,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<FillOutcome> {
         // Validate input parameters.
         assert!(!chunks.is_empty());
 
@@ -1798,7 +1823,7 @@ impl FileCacheEntry {
         let count = chunks.len() as u32;
         let owner = PendingOwner::new();
         let pending = match bitmap.check_range_ready_and_mark_pending(chunk_index, count, owner)? {
-            None => return Ok(()),
+            None => return unclaimed_outcome(bitmap, chunk_index, count),
             Some(v) => v,
         };
 
@@ -1813,6 +1838,12 @@ impl FileCacheEntry {
         for chunk_id in pending.iter() {
             status.pending[(*chunk_id - chunk_index) as usize] = true;
         }
+        // Chunks this call claimed are its own fill.
+        let mut outcome = if pending.is_empty() {
+            unclaimed_outcome(bitmap, chunk_index, count)?
+        } else {
+            FillOutcome::Filled { bytes: 0 }
+        };
         if self.bootstrap_digests.is_some() {
             // Before anything is fetched; fails the fill, its errno intact, if the map cannot
             // record that it is unsealed. Each ready bit checks again.
@@ -1867,6 +1898,10 @@ impl FileCacheEntry {
                             .iter()
                             .zip(&mut status.pending[start_idx..=end_idx])
                         {
+                            // Read from the backend whether this call claimed it or not.
+                            outcome = outcome.and(FillOutcome::Filled {
+                                bytes: chunk.uncompressed_size() as u64,
+                            });
                             if *pending {
                                 self.update_chunk_persist_status(chunk.as_ref(), &res, owner);
                                 *pending = false;
@@ -1889,6 +1924,10 @@ impl FileCacheEntry {
                                 Some(Ok(v)) => v,
                             };
                             self.backend_served.store(true, Ordering::Release);
+                            // Decoded from the backend whether this call claimed it or not.
+                            outcome = outcome.and(FillOutcome::Filled {
+                                bytes: chunk.uncompressed_size() as u64,
+                            });
 
                             if *pending {
                                 if self.dio_enabled {
@@ -1943,12 +1982,15 @@ impl FileCacheEntry {
                         let res = self.persist_chunk_data(chunk.as_ref(), &buf, owner);
                         mark.resolve_all();
                         res?;
+                        outcome = outcome.and(FillOutcome::Filled {
+                            bytes: chunk.uncompressed_size() as u64,
+                        });
                     }
                 }
             }
         }
 
-        Ok(())
+        Ok(outcome)
     }
 
     /// Fill `chunk`, which `owner` marked pending, from a lender's cache file of this blob,
@@ -3617,6 +3659,25 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
+    fn a_fill_that_claims_nothing_found_its_chunks_ready_or_waited() {
+        use crate::cache::state::{BlobStateMap, IndexedChunkMap};
+        use tempfile::TempDir;
+
+        let tmpdir = TempDir::new().unwrap();
+        let path = tmpdir.path().join("blob-state");
+        let map = BlobStateMap::from(
+            IndexedChunkMap::new(path.as_os_str().to_str().unwrap(), 4, false).unwrap(),
+        );
+        map.set_range_ready_and_clear_pending(0, 2).unwrap();
+        assert_eq!(unclaimed_outcome(&map, 0, 2).unwrap(), FillOutcome::Ready);
+        // Chunks another fill holds are waited for.
+        map.check_range_ready_and_mark_pending(2, 2, PendingOwner::new())
+            .unwrap();
+        assert_eq!(unclaimed_outcome(&map, 0, 4).unwrap(), FillOutcome::Waited);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
     fn test_entries_count_metric_increment() {
         use crate::cache::state::{BlobStateMap, IndexedChunkMap};
         use std::sync::Arc;
@@ -3796,15 +3857,15 @@ mod tests {
         drop(meta);
         release.send(()).unwrap();
 
-        // The reader is dropped when the loader ends. That attempt reads the metadata four
-        // times (read_metadata retries three times); a loader that kept going after the
-        // cache was gone would have made its further attempts first.
+        // The reader is dropped when the loader ends. That attempt reads the metadata once; a
+        // loader that kept going after the cache was gone would have made its further attempts
+        // first.
         dropped
             .recv_timeout(Duration::from_secs(60))
             .expect("the loader never ended");
         assert_eq!(
             reads.load(Ordering::SeqCst),
-            4,
+            1,
             "the load kept retrying for a cache that was gone"
         );
     }
@@ -4192,6 +4253,22 @@ mod borrow_tests {
                 );
             }
         }
+    }
+
+    /// Mounts sharing a blob each start its prefetch; one of them stopping leaves it running.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support file-backed mmap")]
+    fn prefetch_stops_with_the_last_of_its_users() {
+        let root = TempDir::new().unwrap();
+        let entry = Image::plain(root.path(), "a").entry;
+        entry.start_prefetch().unwrap();
+        entry.start_prefetch().unwrap();
+        entry.stop_prefetch().unwrap();
+        assert!(entry.is_prefetch_active());
+        entry.stop_prefetch().unwrap();
+        assert!(!entry.is_prefetch_active());
+        entry.stop_prefetch().unwrap();
+        assert!(!entry.is_prefetch_active());
     }
 
     #[test]

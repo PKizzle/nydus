@@ -16,6 +16,7 @@ NI="${NYDUS_IMAGE:-$(command -v nydus-image || echo ./target/release/nydus-image
 CARGO="${CARGO:-cargo}"
 ROOT="${ROOT:-/var/tmp/export-block}"
 BLOCK_SIZE="${BLOCK_SIZE:-4096}"
+BATCH_SIZE="${BATCH_SIZE:-0}"      # pack small chunks into frames of up to this size; 0 packs none
 
 step() { echo; echo "### $* ###"; }
 cleanup() { sudo umount "$ROOT/mnt" 2>/dev/null; }
@@ -38,8 +39,8 @@ echo "subdir-small-file-marker" > "$ROOT/src/sub/small.txt"
 mkdir -p "$ROOT/src/many"
 for i in $(seq 1 1400); do : > "$ROOT/src/many/$(printf '%040d' "$i")"; done
 
-step "nydus-image create (RAFS v6, compressor none, block-size $BLOCK_SIZE)"
-"$NI" create --fs-version 6 --compressor none --block-size "$BLOCK_SIZE" \
+step "nydus-image create (RAFS v6, compressor none, block-size $BLOCK_SIZE, batch-size $BATCH_SIZE)"
+"$NI" create --fs-version 6 --compressor none --block-size "$BLOCK_SIZE" --batch-size "$BATCH_SIZE" \
   -B "$ROOT/out/bootstrap" -D "$ROOT/out" "$ROOT/src" || fail "nydus-image create"
 "$NI" check -B "$ROOT/out/bootstrap" --blob-dir "$ROOT/out" >/dev/null || fail "nydus-image check"
 

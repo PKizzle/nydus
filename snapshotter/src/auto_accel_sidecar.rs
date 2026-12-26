@@ -42,7 +42,8 @@ use crate::peer_mirror::{
 };
 use crate::source::trust::validate_digest;
 
-const LABEL_ROLE: &str = "containerd.io/snapshot/nydus.auto-accel.role";
+/// On every blob of a sidecar, its manifest included.
+pub(crate) const LABEL_ROLE: &str = "containerd.io/snapshot/nydus.auto-accel.role";
 const LABEL_SUBJECT: &str = "containerd.io/gc.ref.content.subject";
 const LABEL_DISTRIBUTION_SOURCE: &str = "containerd.io/distribution.source.nydus.auto-accel.local";
 const LABEL_LAYER_DIGEST: &str = "containerd.io/snapshot/nydus.auto-accel.layer-digest";

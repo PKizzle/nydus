@@ -6,13 +6,13 @@
 > current architecture see [ARCHITECTURE.md](../ARCHITECTURE.md).
 
 
-This document describes the design and implementation of nydus's integration
+This document describes the design and implementation of Eutykos' integration
 with [Dragonfly](https://d7y.io/) for P2P-accelerated container image
 distribution.
 
 ## Overview
 
-Nydus supports routing storage backend requests through Dragonfly's dfdaemon
+Eutykos supports routing storage backend requests through Dragonfly's dfdaemon
 to enable peer-to-peer data distribution. This reduces bandwidth pressure on
 source registries and improves pull performance in large-scale deployments.
 
@@ -171,7 +171,7 @@ Additional headers defined but used by Dragonfly internally:
 
 ### Request Priority
 
-Nydus maps its internal `RequestSource` to Dragonfly priority levels:
+Eutykos maps its internal `RequestSource` to Dragonfly priority levels:
 
 - **Prefetch** (background reads for startup optimization): priority 3 (lower
   urgency). Dragonfly can schedule these with more aggressive P2P, tolerating
@@ -253,7 +253,7 @@ pub enum ProxyError {
 
 ### Error Classification in retry_op()
 
-`BackendError` provides three classification methods that `retry_op()` uses to
+`BackendError` provides these classification methods that `retry_op()` uses to
 determine the retry strategy:
 
 - `is_proxy_forbidden()` -- Detects `ProxyError::Forbidden`. The proxy has
@@ -271,6 +271,17 @@ determine the retry strategy:
   has failed (not the upstream). Disable the SDK and fall back to the HTTP proxy
   path for subsequent retries.
 
+- `is_not_found()` -- The server answered 404. Final if no attempt used a proxy,
+  because the origin does not have the blob. A 404 through a proxy says nothing
+  about the origin and is retried.
+
+- `is_access_denied()` -- The server answered 401 or 403. Retried at most once if
+  no attempt used a proxy: the registry backend has already renewed the token and
+  an expired blob link by then.
+
+- `is_disconnected()` -- The connection was shut down with its filesystem. Final,
+  because every retry fails the same way.
+
 ## Retry Strategy
 
 `retry_op()` orchestrates retries with proxy-aware fallback. The retry budget
@@ -280,10 +291,17 @@ and behavior differ based on the request source:
 |---|-----------|----------|
 | Retry budget | 3 retries | 1 retry |
 | After SDK non-internal error | Budget reduced to 1 | Budget reduced to 0 (no retry) |
-| On 403 (forbidden) | Immediate return, no retry | Immediate return, no retry |
+| On 403 from the proxy | Immediate return, no retry | Immediate return, no retry |
+| On 401 or 403, no attempt used a proxy | Budget reduced to 1 | 1 retry |
+| On 404, no attempt used a proxy | Immediate return, no retry | Immediate return, no retry |
 | On 429 (rate limit) | Disable proxy, apply QPS limiter, retry direct | Immediate return, no retry |
 | On SDK internal | Disable SDK, retry via HTTP proxy | Disable SDK, retry via HTTP proxy |
-| Last retry | Disable proxy, apply QPS limiter | Random sleep 100ms-1s between attempts |
+| Other failure through the proxy | Retry at once | Random sleep of 100ms-1s before the retry |
+| Last retry after a proxied attempt | Disable proxy, apply QPS limiter | Random sleep of 100ms-1s before the retry |
+| Failure without a proxy | Random sleep of 100ms-1s, doubled for each further retry | Random sleep of 100ms-1s before the retry |
+
+The on-demand waits without a proxy add up to 0.7-7 s, which lets a read outlast a brief registry
+outage. On-demand reads from local storage (`localfs`, `localdisk`) are retried without a wait.
 
 ### Why 403 is fatal
 
@@ -336,7 +354,11 @@ retry_op(metrics, context, data_len, op)
   |     |
   |     +-- Error: metrics.end(err)
   |           |
-  |           +-- 403 Forbidden? --> break (no retry, return error)
+  |           +-- 403 from the proxy? --> break (no retry, return error)
+  |           |
+  |           +-- 401 or 403 and no attempt used a proxy? --> retry_count=min(retry_count, 1)
+  |           |
+  |           +-- 404 and no attempt used a proxy, or disconnected? --> break
   |           |
   |           +-- 429 Rate Limited?
   |           |     +-- Prefetch:  break (no retry)
@@ -349,17 +371,18 @@ retry_op(metrics, context, data_len, op)
   |           |     +-- Prefetch:  retry_count=0 (no more retries)
   |           |     +-- OnDemand:  retry_count=min(retry_count, 1)
   |           |
-  |           +-- Last attempt + OnDemand?
+  |           +-- Last attempt + OnDemand + an attempt used the proxy?
   |           |     +-- disable_proxy=true, acquire QPS token
   |           |
-  |           +-- (else) Prefetch? sleep random 100ms-1s
+  |           +-- (else) Prefetch, or remote without a proxy?
+  |           |     +-- sleep random 100ms-1s, doubled per further retry
   |           |
   |           +-- Continue loop
   |
   return last error
 ```
 
-Note: The "last attempt + OnDemand" and "prefetch sleep" branches are mutually
+Note: The "last attempt + OnDemand" and prefetch sleep branches are mutually
 exclusive. Prefetch requests on their last retry only sleep -- they never enter
 the proxy-disable + QPS acquire path because that branch requires `!is_prefetch`.
 
@@ -368,7 +391,9 @@ the proxy-disable + QPS acquire path because that branch requires `!is_prefetch`
 When the proxy is bypassed (due to rate limiting or final retry), `retry_op()`
 acquires a token from the global `BACKEND_QPS_LIMITER` (default: 1 QPS) before
 issuing the direct request. This prevents a thundering herd against the source
-registry when the proxy is under pressure.
+registry when the proxy is under pressure. Requests that never used a proxy do not
+take a token: they go to the registry anyway, and the limiter would only release
+them one per second after an outage.
 
 The `BACKEND_QPS_LIMITER` is a token-bucket rate limiter with capacity equal to
 the configured QPS. It refills at the configured rate and blocks callers when
