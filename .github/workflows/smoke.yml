@@ -942,6 +942,12 @@ jobs:
       run: |
         sudo NYDUS_IMAGE=$PWD/target/release/nydus-image NYDUSD=$PWD/target/release/nydusd \
           bash misc/fusedev/prefetch-umount.sh
+    # A registry that fails in the middle of a read.
+    - name: Registry faults
+      if: ${{ !cancelled() }}
+      run: |
+        sudo NYDUS_IMAGE=$PWD/target/release/nydus-image NYDUSD=$PWD/target/release/nydusd \
+          bash misc/fusedev/registry-faults.sh
     - name: Dump nydusd log
       if: failure()
       run: |
