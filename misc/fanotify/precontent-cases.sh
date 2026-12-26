@@ -389,10 +389,9 @@ fi
 # ===========================================================================
 # C14 — a fully-cached blob loses its mark, and warm reads stop reaching the daemon
 # ===========================================================================
-# A `FAN_PRE_ACCESS` mark suppresses kernel readahead on the file it guards, so leaving one
-# armed over a blob that is already complete costs every later read both a round trip through
-# the daemon and the readahead it would otherwise have had. `disarm_if_complete` drops the
-# mark once the cache holds every byte.
+# A `FAN_PRE_ACCESS` mark left armed over a blob that is already complete costs every later
+# read from the device a round trip through the daemon. `disarm_if_complete` drops the mark
+# once the cache holds every byte.
 #
 # The failure mode this guards against is silence: if `is_all_data_ready()` never actually
 # latches in practice, nothing breaks and no test notices -- the optimisation simply never
