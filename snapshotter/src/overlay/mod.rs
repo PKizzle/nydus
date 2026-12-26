@@ -926,6 +926,7 @@ pub struct NydusMetaInfo {
 mod tests {
     use super::*;
     use crate::config::SnapshotterConfig;
+    use crate::store::wait_until_locked;
     use tempfile::tempdir;
 
     fn test_engine(root: &Path) -> (OverlayEngine, SnapshotStore) {
@@ -1281,6 +1282,37 @@ mod tests {
             fs::read(engine.fs_dir("layer").join("file")).unwrap(),
             b"new"
         );
+    }
+
+    /// Whoever holds `dir_lock` sees the record and the directory of a snapshot
+    /// together, or neither.
+    #[test]
+    fn remove_locks_the_directories_before_the_record_goes() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        commit_content(&engine, &store, "layer");
+        let locked = std::thread::scope(|scope| {
+            let blocked = store.block_writes();
+            scope.spawn(|| engine.remove(&store, "layer").unwrap());
+            let locked = wait_until_locked(&engine.dir_lock);
+            drop(blocked);
+            locked
+        });
+        assert!(locked);
+    }
+
+    /// No sweep would find the files under their old name.
+    #[test]
+    fn files_that_cannot_be_renamed_are_deleted_by_remove() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        commit_content(&engine, &store, "layer");
+        // A dangling link looks like a free name, but no directory can replace it.
+        let name = format!("{REMOVED_PREFIX}0-{}", snapshot_dir_name("layer"));
+        std::os::unix::fs::symlink("nowhere", engine.snapshots_root().join(name)).unwrap();
+        engine.remove(&store, "layer").unwrap();
+        assert!(!store.exists("layer").unwrap());
+        assert!(dirs_of(&engine).is_empty());
     }
 
     /// Cleanup and the reconciler loop may sweep at the same time; the files

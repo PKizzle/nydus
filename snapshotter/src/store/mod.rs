@@ -551,6 +551,15 @@ impl SnapshotStore {
     }
 }
 
+/// Whether another thread takes `mutex` within ten seconds.
+#[cfg(test)]
+pub(crate) fn wait_until_locked<T>(mutex: &Mutex<T>) -> bool {
+    (0..10_000).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        matches!(mutex.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,6 +651,58 @@ mod tests {
         let counts = store.children.lock().unwrap().clone().unwrap();
         assert_eq!(counts, HashMap::from([("base".to_string(), 100)]));
         assert_eq!(counts, store.scan_children().unwrap());
+    }
+
+    /// The counts are locked before the transaction starts. Taken later, a
+    /// `remove` could miss a child whose record is already there.
+    #[test]
+    fn child_counts_are_locked_while_a_write_waits() {
+        let dir = tempdir().unwrap();
+        let store = SnapshotStore::open(&dir.path().join("metadata.fjall")).unwrap();
+        let create = || {
+            let kind = SnapshotKind::Active;
+            store.create("k", Some("base"), kind, "fusedev", None, &HashMap::new())
+        };
+        let remove = || store.remove("k");
+        for (name, call) in [
+            ("create", &create as &(dyn Fn() -> Result<()> + Sync)),
+            ("remove", &remove),
+        ] {
+            let locked = std::thread::scope(|scope| {
+                let blocked = store.block_writes();
+                scope.spawn(|| call().unwrap());
+                let locked = wait_until_locked(&store.children);
+                drop(blocked);
+                locked
+            });
+            assert!(locked, "{name}");
+        }
+    }
+
+    #[test]
+    fn concurrent_updates_keep_each_others_labels() {
+        let dir = tempdir().unwrap();
+        let store = SnapshotStore::open(&dir.path().join("metadata.fjall")).unwrap();
+        let kind = SnapshotKind::Active;
+        store
+            .create("k", None, kind, "fusedev", None, &HashMap::new())
+            .unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let store = &store;
+                scope.spawn(move || {
+                    for i in 0..25 {
+                        store
+                            .update("k", |mut labels| {
+                                labels.insert(format!("{t}-{i}"), String::new());
+                                labels
+                            })
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(store.stat("k").unwrap().labels.len(), 200);
     }
 
     /// An unreadable record may be a child of anything: the store opens, but
