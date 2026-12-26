@@ -308,8 +308,13 @@ impl SnapshotStore {
         Ok(chain)
     }
 
-    /// Replace labels for a snapshot.
-    pub fn update(&self, key: &str, labels: &[(String, String)]) -> Result<()> {
+    /// Replace the labels of a snapshot by what `change` makes of them, in one
+    /// transaction, and return the updated snapshot.
+    pub fn update(
+        &self,
+        key: &str,
+        change: impl FnOnce(HashMap<String, String>) -> HashMap<String, String>,
+    ) -> Result<SnapshotInfo> {
         let mut tx = self.db.write_tx();
         let value = tx
             .get(&self.snapshots, key.as_bytes())
@@ -317,7 +322,7 @@ impl SnapshotStore {
             .ok_or_else(|| StoreError::NotFound(key.to_string()))?;
         let mut info =
             decode_snapshot(&value).with_context(|| format!("failed to decode snapshot {key}"))?;
-        info.labels = labels.iter().cloned().collect();
+        info.labels = change(info.labels);
         info.updated_at = now_unix();
         tx.insert(
             &self.snapshots,
@@ -327,7 +332,7 @@ impl SnapshotStore {
         tx.commit()
             .with_context(|| format!("failed to update snapshot {key}"))?;
         self.persist()?;
-        Ok(())
+        Ok(info)
     }
 
     /// Overwrite the persisted `image_ref` for a snapshot. Used to migrate
@@ -533,6 +538,11 @@ impl SnapshotStore {
         tx.commit().unwrap();
     }
 
+    /// Let every write wait until the returned value is dropped.
+    pub(crate) fn block_writes(&self) -> impl Sized + '_ {
+        self.db.write_tx()
+    }
+
     /// Delete the record `key` whatever it holds.
     fn delete_raw(&self, key: &str) {
         let mut tx = self.db.write_tx();
@@ -583,7 +593,10 @@ mod tests {
                     }
                 }
                 5 => {
-                    let _ = store.update(&key, &[("a".to_string(), step.to_string())]);
+                    let _ = store.update(&key, |mut labels| {
+                        labels.insert("a".to_string(), step.to_string());
+                        labels
+                    });
                 }
                 _ => {
                     let exists = store.exists(&key).unwrap();
@@ -786,7 +799,9 @@ mod tests {
         assert_eq!(store.list().unwrap().len(), 1);
 
         store
-            .update("active-key", &[("updated".to_string(), "true".to_string())])
+            .update("active-key", |_| {
+                HashMap::from([("updated".to_string(), "true".to_string())])
+            })
             .unwrap();
         let info = store.stat("active-key").unwrap();
         assert_eq!(info.labels.get("updated").unwrap(), "true");
