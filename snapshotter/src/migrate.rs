@@ -113,6 +113,9 @@ pub struct StoreMigrationParams<'a> {
     /// fjall record or the `nydus-migrate store` report see an accurate
     /// label instead of a stale one.
     pub fs_driver: &'a str,
+    /// When set, ask systemd for this much more start time before each legacy snapshot
+    /// ([`crate::fdstore::extend_start_timeout`]): the startup import runs before READY.
+    pub step_timeout: Option<std::time::Duration>,
     /// Write fjall records and copy/hardlink snapshot directories. When
     /// false (dry-run) nothing is mutated and would-be imports are counted
     /// in `importable`.
@@ -138,6 +141,11 @@ pub fn migrate_store(
     };
 
     for snapshot in legacy_snapshots {
+        // A snapshot's import copies or hardlinks its directory and fsyncs one record; neither
+        // has a timeout of its own.
+        if let Some(step_timeout) = params.step_timeout {
+            crate::fdstore::extend_start_timeout(step_timeout);
+        }
         let source_dir = params
             .legacy_root
             .join("snapshots")
@@ -215,10 +223,13 @@ pub fn migrate_store(
 /// [`StoreMigrationParams::fs_driver`]) — pass the node's actual
 /// probed/promoted driver (`config.snapshotter.fs_drivers.first()`), not a
 /// hardcoded guess.
+///
+/// `step_timeout` is passed on as [`StoreMigrationParams::step_timeout`].
 pub fn auto_migrate_if_needed(
     root: &Path,
     store: &SnapshotStore,
     fs_driver: &str,
+    step_timeout: Option<std::time::Duration>,
 ) -> Result<Option<StoreMigrationReport>> {
     let bbolt_db = root.join(LEGACY_BBOLT_DB_FILE);
     if !bbolt_db.is_file() {
@@ -259,6 +270,7 @@ pub fn auto_migrate_if_needed(
         output_root: root,
         fs_driver,
         commit: true,
+        step_timeout,
     };
     let report = migrate_store(store, &params)?;
     if report.errors.is_empty()
@@ -274,8 +286,13 @@ pub fn auto_migrate_if_needed(
 /// snapshotter from serving (the store is empty either way, and the manual
 /// tool remains available). See [`auto_migrate_if_needed`] for the meaning
 /// of `fs_driver`.
-pub fn auto_migrate_at_startup(root: &Path, store: &SnapshotStore, fs_driver: &str) {
-    match auto_migrate_if_needed(root, store, fs_driver) {
+pub fn auto_migrate_at_startup(
+    root: &Path,
+    store: &SnapshotStore,
+    fs_driver: &str,
+    step_timeout: std::time::Duration,
+) {
+    match auto_migrate_if_needed(root, store, fs_driver, Some(step_timeout)) {
         Ok(None) => {}
         Ok(Some(report)) => {
             if report.errors.is_empty() {
@@ -689,7 +706,7 @@ mod tests {
         default_fixture(root);
         let store = SnapshotStore::open(&root.join(FJALL_DB_DIR)).unwrap();
 
-        let report = auto_migrate_if_needed(root, &store, "fanotify")
+        let report = auto_migrate_if_needed(root, &store, "fanotify", None)
             .unwrap()
             .unwrap();
         assert!(report.errors.is_empty());
@@ -700,7 +717,7 @@ mod tests {
 
         // Second startup: store non-empty + marker present → clean skip.
         assert!(
-            auto_migrate_if_needed(root, &store, "fanotify")
+            auto_migrate_if_needed(root, &store, "fanotify", None)
                 .unwrap()
                 .is_none()
         );
@@ -715,7 +732,7 @@ mod tests {
 
         // Use a non-"fusedev" driver to prove the caller's resolved node
         // driver is threaded through and stamped, not a hardcoded guess.
-        let report = auto_migrate_if_needed(root, &store, "fanotify")
+        let report = auto_migrate_if_needed(root, &store, "fanotify", None)
             .unwrap()
             .unwrap();
         assert!(!report.dry_run);
@@ -752,7 +769,7 @@ mod tests {
 
         // Second startup: the store is populated now, so the gate skips.
         assert!(
-            auto_migrate_if_needed(root, &store, "fanotify")
+            auto_migrate_if_needed(root, &store, "fanotify", None)
                 .unwrap()
                 .is_none()
         );
@@ -766,7 +783,7 @@ mod tests {
         default_fixture(root);
         let store = SnapshotStore::open(&root.join(FJALL_DB_DIR)).unwrap();
 
-        auto_migrate_if_needed(root, &store, "fanotify")
+        auto_migrate_if_needed(root, &store, "fanotify", None)
             .unwrap()
             .unwrap();
 
@@ -783,6 +800,7 @@ mod tests {
                 output_root: root,
                 fs_driver: "fanotify",
                 commit: true,
+                step_timeout: None,
             },
         )
         .unwrap();
@@ -812,6 +830,7 @@ mod tests {
                 output_root: root,
                 fs_driver: "fusedev",
                 commit: false,
+                step_timeout: None,
             },
         )
         .unwrap();
@@ -846,7 +865,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            auto_migrate_if_needed(root, &store, "fanotify")
+            auto_migrate_if_needed(root, &store, "fanotify", None)
                 .unwrap()
                 .is_none()
         );
@@ -861,7 +880,7 @@ mod tests {
         let root = dir.path();
         let store = SnapshotStore::open(&root.join(FJALL_DB_DIR)).unwrap();
         assert!(
-            auto_migrate_if_needed(root, &store, "fusedev")
+            auto_migrate_if_needed(root, &store, "fusedev", None)
                 .unwrap()
                 .is_none()
         );
@@ -875,7 +894,7 @@ mod tests {
         std::fs::write(root.join(LEGACY_BBOLT_DB_FILE), b"not a bolt database").unwrap();
         let store = SnapshotStore::open(&root.join(FJALL_DB_DIR)).unwrap();
         // Must not panic and must not block: the wrapper degrades to a warn.
-        auto_migrate_at_startup(root, &store, "fusedev");
+        auto_migrate_at_startup(root, &store, "fusedev", std::time::Duration::ZERO);
         assert!(store.is_empty().unwrap());
     }
 

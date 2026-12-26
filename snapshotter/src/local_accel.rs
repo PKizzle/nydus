@@ -32,6 +32,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::auto_zran::AUTO_ACCEL_MANIFEST_VERSION;
+use crate::metrics::CpuTask;
 
 /// A layer of the source image (tar, gzip or zstd) as it exists in containerd's content store.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -161,6 +162,30 @@ pub struct DiffIdMismatch {
 /// `nydus-image create` exit status for a source that does not match `--diff-id`.
 const DIFF_ID_MISMATCH_STATUS: i32 = 3;
 
+/// Bucket bounds of the conversion histograms in microseconds: 1 s to 30 min.
+pub(crate) const CONVERSION_SECONDS_BOUNDS_US: [u64; 10] = [
+    1_000_000,
+    5_000_000,
+    10_000_000,
+    30_000_000,
+    60_000_000,
+    120_000_000,
+    300_000_000,
+    600_000_000,
+    1_200_000_000,
+    1_800_000_000,
+];
+pub(crate) type ConversionHistogram =
+    nydus_utils::metrics::DurationHistogram<{ CONVERSION_SECONDS_BOUNDS_US.len() }>;
+static STEP_SECONDS: [ConversionHistogram; 2] =
+    [const { ConversionHistogram::new(CONVERSION_SECONDS_BOUNDS_US) }; 2];
+
+/// Wall time of each `nydus-image` conversion subprocess by `step`: `create` (one layer's
+/// `targz-ref` conversion) and `merge`, whether it succeeded or not.
+pub fn step_seconds() -> [(&'static str, &'static ConversionHistogram); 2] {
+    [("create", &STEP_SECONDS[0]), ("merge", &STEP_SECONDS[1])]
+}
+
 /// `nydus-image` exited unsuccessfully.
 #[derive(Debug, thiserror::Error)]
 #[error("nydus-image {what} failed ({status}): {stderr}")]
@@ -238,9 +263,47 @@ fn build_command(prog: &Path, args: &[OsString], sched: SchedClass, nice: i32) -
     }
 }
 
-/// Run `nydus-image` with `args`. `reads` are the input files it may read besides the ones under
-/// `config.work_dir`, which is the only place it may write.
-fn run(config: &LocalAccelConfig, args: &[OsString], reads: &[&Path], what: &str) -> Result<()> {
+/// Reap `child`, counting its CPU time as `task`'s: [`std::process::Child`] drops the resource
+/// usage. `flags` are `wait4(2)`'s; with `WNOHANG`, `None` while the child runs.
+fn reap(
+    child: &mut std::process::Child,
+    task: CpuTask,
+    flags: libc::c_int,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    use std::time::Duration;
+    let mut status = 0;
+    // SAFETY: `rusage` is plain integers, for which all zeroes is a valid value.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `status` and `usage` are valid to write to, and the pid is that of a child
+        // nothing else reaps.
+        match unsafe { libc::wait4(child.id() as libc::pid_t, &mut status, flags, &mut usage) } {
+            0 => return Ok(None),
+            -1 => {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+            _ => break,
+        }
+    }
+    let time = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+    task.record(time(usage.ru_utime) + time(usage.ru_stime));
+    Ok(Some(std::os::unix::process::ExitStatusExt::from_raw(
+        status,
+    )))
+}
+
+/// Run `nydus-image` with `args`, its CPU time counted as `task`'s. `reads` are the input files it
+/// may read besides the ones under `config.work_dir`, which is the only place it may write.
+fn run(
+    config: &LocalAccelConfig,
+    args: &[OsString],
+    reads: &[&Path],
+    what: &str,
+    task: CpuTask,
+) -> Result<()> {
     let mut cmd = build_command(&config.nydus_image, args, config.sched, config.nice);
     #[cfg(target_os = "linux")]
     if config.sandbox {
@@ -250,14 +313,27 @@ fn run(config: &LocalAccelConfig, args: &[OsString], reads: &[&Path], what: &str
     }
     #[cfg(not(target_os = "linux"))]
     let _ = reads;
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .with_context(|| format!("failed to spawn nydus-image for {what}"))?;
-    if !output.status.success() {
+    let mut stderr = Vec::new();
+    let read = child
+        .stderr
+        .take()
+        .map(|mut pipe| std::io::Read::read_to_end(&mut pipe, &mut stderr));
+    let status = reap(&mut child, task, 0)
+        .with_context(|| format!("failed to wait for nydus-image for {what}"))?
+        .context("wait4 without WNOHANG returned no status")?;
+    read.transpose()
+        .with_context(|| format!("failed to read the output of nydus-image for {what}"))?;
+    if !status.success() {
         return Err(RunFailed {
             what: what.to_string(),
-            status: output.status,
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            status,
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
         }
         .into());
     }
@@ -351,7 +427,16 @@ pub fn convert(config: &LocalAccelConfig, layers: &[SourceLayer]) -> Result<Node
         fresh_dir(&out_dir)?;
         let bootstrap = out_dir.join("bootstrap");
         let args = targz_ref_args(&layer.path, &layer.diff_id, &bootstrap, &out_dir);
-        if let Err(e) = run(config, &args, &[&layer.path], "targz-ref convert") {
+        let started = std::time::Instant::now();
+        let created = run(
+            config,
+            &args,
+            &[&layer.path],
+            "targz-ref convert",
+            CpuTask::Create,
+        );
+        STEP_SECONDS[0].observe(started.elapsed());
+        if let Err(e) = created {
             if e.downcast_ref::<RunFailed>()
                 .is_some_and(|f| f.status.code() == Some(DIFF_ID_MISMATCH_STATUS))
             {
@@ -400,7 +485,10 @@ pub fn convert(config: &LocalAccelConfig, layers: &[SourceLayer]) -> Result<Node
 
     let bootstrap = stage.join("bootstrap");
     let margs = merge_args(&bootstrap, &blob_ids, &layer_bootstraps);
-    run(config, &margs, &[], "merge")?;
+    let started = std::time::Instant::now();
+    let merged = run(config, &margs, &[], "merge", CpuTask::Merge);
+    STEP_SECONDS[1].observe(started.elapsed());
+    merged?;
 
     Ok(NodeLocalArtifact {
         bootstrap,
@@ -460,6 +548,27 @@ pub fn node_view(
         .with_context(|| format!("failed to create {}", stderr_path.display()))?;
     // Its own process group, so that whatever it leaves running is killed with it.
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    // And it dies with this process: a unit with `KillMode=process` stops only the snapshotter,
+    // so a child it left would finish a build nobody takes and leave its scratch dir behind. The
+    // signal fires when the spawning thread exits, and that thread waits for the child below.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: getpid takes nothing and returns an integer.
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: prctl and getppid are syscalls on integers; nothing here allocates.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The parent died before the prctl: the signal will never come.
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
     let mut child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -471,16 +580,19 @@ pub fn node_view(
         // own, so nothing else is signalled. ESRCH (all gone) is fine.
         unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
     };
-    let deadline = std::time::Instant::now() + timeout;
+    // A timeout past the clock's range never runs out.
+    let deadline = std::time::Instant::now().checked_add(timeout);
     let status = loop {
-        if let Some(status) = child.try_wait().context("failed to wait for nydus-image")? {
+        if let Some(status) = reap(&mut child, CpuTask::NodeView, libc::WNOHANG)
+            .context("failed to wait for nydus-image")?
+        {
             // Nothing it started may outlive it and write its output after the caller's check.
             kill_group(child.id());
             break status;
         }
-        if std::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             kill_group(child.id());
-            let _ = child.wait();
+            let _ = reap(&mut child, CpuTask::NodeView, 0);
             return Err(
                 anyhow::anyhow!("nydus-image node-view timed out after {timeout:?}").into(),
             );
@@ -812,6 +924,34 @@ mod tests {
         assert_eq!(s[s.len() - 1], "/w/l1/bootstrap");
     }
 
+    /// A subprocess's CPU time is counted, and its exit status and stderr still reach the caller.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_counts_the_cpu_time_of_a_failed_subprocess() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("nydus-image");
+        std::fs::write(
+            &tool,
+            "#!/bin/sh\ni=0; while [ $i -lt 200000 ]; do i=$((i+1)); done; echo broken >&2; exit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let config = LocalAccelConfig {
+            nydus_image: tool,
+            work_dir: dir.path().to_path_buf(),
+            sched: SchedClass::Idle,
+            nice: 19,
+            sandbox: false,
+        };
+        let before = CpuTask::Merge.seconds();
+        let err = run(&config, &[], &[], "merge", CpuTask::Merge).unwrap_err();
+        let failed = err.downcast_ref::<RunFailed>().unwrap();
+        assert_eq!(failed.status.code(), Some(3));
+        assert_eq!(failed.stderr, "broken\n");
+        assert!(CpuTask::Merge.seconds() > before);
+    }
+
     #[test]
     fn layer_invocation_dir_is_deterministic_and_disambiguates_duplicate_digests() {
         // Same (index, blob_id) always yields the same name -- this is what lets a
@@ -922,6 +1062,76 @@ mod tests {
         assert!(!out.status.success());
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("Permission denied"), "stderr: {stderr}");
+    }
+
+    /// A node-view child dies with the process that runs it: this test runs itself again as that
+    /// process, kills it, and the fake tool it started must be gone too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn node_view_dies_with_the_snapshotter() {
+        use std::time::{Duration, Instant};
+        const NAME: &str = "local_accel::tests::node_view_dies_with_the_snapshotter";
+        const ROLE: &str = "NYDUS_NODE_VIEW_PARENT";
+        if let Some(dir) = std::env::var_os(ROLE) {
+            let dir = PathBuf::from(dir);
+            let config = LocalAccelConfig {
+                nydus_image: dir.join("nydus-image"),
+                work_dir: dir.clone(),
+                sched: SchedClass::Normal,
+                nice: 0,
+                sandbox: false,
+            };
+            let _ = node_view(
+                &config,
+                &dir.join("source"),
+                &dir.join("bootstrap"),
+                Duration::from_secs(600),
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let tool = dir.path().join("nydus-image");
+        std::fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\necho $$ > '{0}.tmp' && mv '{0}.tmp' '{0}'\nexec sleep 600\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let mut parent = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env(ROLE, dir.path())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let pid: libc::pid_t = loop {
+            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                break pid.trim().parse().unwrap();
+            }
+            assert!(Instant::now() < deadline, "the fake tool never started");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        // Gone, or a zombie nobody has reaped yet.
+        let alive = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+                s.rsplit_once(") ")
+                    .is_some_and(|(_, r)| !r.starts_with('Z'))
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survived = alive();
+        // SAFETY: kill(2) on the fake tool's pid, which this test read from it.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(!survived, "the node-view child outlived its parent");
     }
 
     /// A child under the sandbox holds no capability but `CAP_DAC_READ_SEARCH`: in its

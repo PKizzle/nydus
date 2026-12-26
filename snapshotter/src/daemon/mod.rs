@@ -243,13 +243,12 @@ struct DaemonInstance {
     /// persisted record carries only a count, not the keys, so the difference
     /// is "ballast" that `release_holder` drains on releases for unknown keys
     /// (pre-restart holders being removed).
-    holders: StdMutex<HashSet<String>>,
-    /// The subset of `holders` restored from a persisted record rather than
-    /// acquired by this process. Such a key predates every snapshot-store
-    /// listing the reconciler takes, so its absence from one means its
-    /// snapshot is gone (its `remove()` was missed) and the key is pruned. A
-    /// key acquired since can postdate the listing and is never pruned.
-    restored_holders: StdMutex<HashSet<String>>,
+    ///
+    /// Each key maps to its latest acquisition (or its restore from a record).
+    /// A snapshot's row exists before the snapshot acquires, so a key that a
+    /// later store listing lacks has lost its snapshot without a release (an
+    /// RPC cancelled midway, say), and `reconcile_refcounts` drops it.
+    holders: StdMutex<HashMap<String, Instant>>,
     /// Mio poller kept alive for the entire lifetime of the daemon - the
     /// `Waker` passed into `create_fuse_daemon` borrows its registry.
     _poll: Arc<Mutex<Poll>>,
@@ -274,10 +273,11 @@ struct DaemonInstance {
 
 impl DaemonInstance {
     /// Idempotently register `holder` (a snapshot key) as a user of this
-    /// daemon. Only the first acquisition per key bumps `refcount`.
+    /// daemon. Only the first acquisition per key bumps `refcount`; every one
+    /// renews the key's acquisition time.
     fn acquire_holder(&self, holder: &str) {
         let mut holders = self.holders.lock().unwrap();
-        if holders.insert(holder.to_string()) {
+        if holders.insert(holder.to_string(), Instant::now()).is_none() {
             self.refcount.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -290,7 +290,7 @@ impl DaemonInstance {
     /// still reach zero and tear down.
     fn release_holder(&self, holder: &str) -> usize {
         let mut holders = self.holders.lock().unwrap();
-        let tracked = holders.remove(holder);
+        let tracked = holders.remove(holder).is_some();
         let current = self.refcount.load(Ordering::SeqCst);
         if tracked || current > holders.len() {
             if current == 0 {
@@ -564,6 +564,9 @@ pub struct DaemonSupervisor {
     /// Flap guard for `recover()`: a daemon recovered within this window is
     /// skipped on the next pass instead of being restarted again and again.
     recent_recoveries: StdMutex<HashMap<String, Instant>>,
+    /// Image refs of unheld daemons `teardown_unheld` kept because their mount was in use;
+    /// `retry_kept_daemons` tears them down once it is free.
+    kept_unheld: StdMutex<HashSet<String>>,
     /// Why the daemon dirs cannot take fanotify pre-content marks (`None`: they can), probed
     /// on the first fanotify start. The driver probe tests only the cache `work_dir`.
     daemons_take_marks: Arc<std::sync::OnceLock<Option<String>>>,
@@ -593,6 +596,12 @@ pub struct DaemonSupervisor {
     /// Slugs whose parked group the startup sweep could not finish. The events-answered token
     /// never lists them, so the next process sweeps them again.
     unswept: StdMutex<HashSet<String>>,
+    /// Parked groups whose takeover failed, by slug, kept open and denying every event until a
+    /// daemon of the slug has armed its marks on the same cache files: a closed group would let
+    /// reads of its mount, live or lazily detached under a container's overlay, through to the
+    /// sparse holes' zeros. See [`Self::release_denying_group`].
+    #[cfg(target_os = "linux")]
+    denying_groups: StdMutex<HashMap<String, DeniedGroup>>,
     /// Daemon records the last read of the records dir could not read, and could not decode.
     records_unreadable: AtomicUsize,
     records_undecodable: AtomicUsize,
@@ -632,6 +641,15 @@ const AUTH_HEAL_DEBOUNCE: Duration = Duration::from_millis(500);
 
 impl DaemonSupervisor {
     pub fn new(config: SnapshotterConfig) -> Self {
+        // `validate` refuses an invalid value; an unvalidated one falls back to the default.
+        let startup_timeout =
+            config
+                .snapshotter
+                .daemon
+                .startup_timeout()
+                .unwrap_or(Duration::from_secs(
+                    crate::config::DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS,
+                ));
         Self {
             config,
             build_info: BuildTimeInfo {
@@ -647,13 +665,14 @@ impl DaemonSupervisor {
             },
             instances: RwLock::new(HashMap::new()),
             start_locks: Mutex::new(HashMap::new()),
-            startup_timeout: Duration::from_secs(30),
+            startup_timeout,
             parked_slugs: StdMutex::new(HashSet::new()),
             last_mount_health: StdMutex::new(None),
             probes_in_flight: Arc::new(StdMutex::new(HashMap::new())),
             probe_pass: async_lock::Mutex::new(()),
             probe_timeouts_total: AtomicU64::new(0),
             recent_recoveries: StdMutex::new(HashMap::new()),
+            kept_unheld: StdMutex::default(),
             daemons_take_marks: Arc::new(std::sync::OnceLock::new()),
             auth_heal_pending: AtomicBool::new(false),
             auth_heal_pass: async_lock::Mutex::new(()),
@@ -668,6 +687,8 @@ impl DaemonSupervisor {
                     .finish()
             },
             unswept: StdMutex::new(HashSet::new()),
+            #[cfg(target_os = "linux")]
+            denying_groups: StdMutex::default(),
             records_unreadable: AtomicUsize::new(0),
             records_undecodable: AtomicUsize::new(0),
             accel_holds: Arc::default(),
@@ -752,20 +773,27 @@ impl DaemonSupervisor {
     /// different content (its mount is live — replacing would leak its FUSE
     /// threads and stack a new mount over the held one), and stop + remove an
     /// unhealthy one before the caller starts a replacement. Mirrors
-    /// `spawn_instance`. An unhealthy fanotify daemon of the same bootstrap is
-    /// healed in place instead (see `heal_fanotify_in_place`), so the caller
-    /// finds a healthy instance to reuse; if that fails, it stays and this
-    /// fails, since a second daemon must not be started over its mount.
+    /// `spawn_instance`. A healthy daemon that no snapshot holds is torn down
+    /// if its mount is free; one still in use is refused like a held one, since
+    /// its users would read unfilled holes. An unhealthy fanotify daemon of the
+    /// same bootstrap is healed in place instead (see `heal_fanotify_in_place`),
+    /// so the caller finds a healthy instance to reuse; if that fails, it stays
+    /// and this fails, since a second daemon must not be started over its mount.
     async fn evict_replaceable_instance(&self, image_ref: &str, bootstrap: &Path) -> Result<()> {
         // Under the caller's start lock: the start that follows is never refused.
         self.refuse_when_shutting_down()?;
         let mut instances = self.instances.write().await;
         if let Some(inst) = instances.get(image_ref) {
             if is_healthy_state(inst.daemon.get_state()) {
+                let serving = inst.bootstrap.clone();
+                drop(instances);
+                if self.teardown_unheld(image_ref).await {
+                    return Ok(());
+                }
                 bail!(
                     "daemon {image_ref} is already serving bootstrap {}; refusing to replace it \
-                     with {} while it is healthy",
-                    inst.bootstrap.display(),
+                     with {} while it is healthy and in use",
+                    serving.display(),
                     bootstrap.display()
                 );
             }
@@ -844,6 +872,10 @@ impl DaemonSupervisor {
         }
         self.evict_replaceable_instance(image_ref, bootstrap)
             .await?;
+        // A daemon healed in place serves its other holders too; starting another would drop them.
+        if let Some(handle) = self.try_reuse_instance(image_ref, bootstrap, holder).await {
+            return Ok(handle);
+        }
 
         let instance = self
             .start_instance(image_ref, bootstrap, driver_override)
@@ -1097,6 +1129,7 @@ impl DaemonSupervisor {
         let armed = self
             .park_failover_state(&slug, &daemon, &supervisor_sock, &daemon_root)
             .await;
+        self.release_denying_group(&slug, armed);
 
         Ok(Arc::new(DaemonInstance {
             image_ref: image_ref_str.to_string(),
@@ -1104,8 +1137,7 @@ impl DaemonSupervisor {
             bootstrap: bootstrap.to_path_buf(),
             daemon,
             refcount: AtomicUsize::new(0),
-            holders: StdMutex::new(HashSet::new()),
-            restored_holders: StdMutex::new(HashSet::new()),
+            holders: StdMutex::new(HashMap::new()),
             failover_armed: AtomicBool::new(armed),
             driver_override,
             registry_auth,
@@ -1204,41 +1236,86 @@ impl DaemonSupervisor {
         Ok(())
     }
 
+    /// `teardown_unheld` under the image's start lock.
+    async fn teardown_if_unreferenced(&self, image_ref: &str) -> bool {
+        let start_lock = self.start_lock(image_ref).await;
+        let _guard = start_lock.lock().await;
+        self.teardown_unheld(image_ref).await
+    }
+
+    /// Tear down the unheld daemons kept while their mount was in use, if it is free now.
+    pub async fn retry_kept_daemons(&self) {
+        let kept: Vec<String> = self.kept_unheld.lock().unwrap().iter().cloned().collect();
+        for image_ref in kept {
+            if self.teardown_if_unreferenced(&image_ref).await {
+                info!(image_ref, "stopped unheld nydus daemon; its mount is free");
+            }
+        }
+    }
+
     /// Stop, unmount and persist as stopped the daemon for `image_ref` if its
     /// refcount is still zero. Returns whether it was torn down.
     ///
     /// The instance leaves the map under the write lock, so no acquire can
     /// reach it afterwards; the stop itself runs on the blocking pool with no
-    /// instances lock held, because unmounting a busy fanotify EROFS mount
-    /// retries for seconds. The per-image start lock is held throughout, so a
-    /// concurrent ensure cannot start a daemon over (and adopt) the mount
-    /// being torn down. The failover state is cleared only after the unmount.
-    async fn teardown_if_unreferenced(&self, image_ref: &str) -> bool {
-        let start_lock = self.start_lock(image_ref).await;
-        let _guard = start_lock.lock().await;
+    /// instances lock held. The caller holds the per-image start lock
+    /// throughout, so a concurrent ensure cannot start a daemon over (and
+    /// adopt) the mount being torn down. The failover state is cleared only
+    /// after the unmount.
+    ///
+    /// A fanotify daemon whose mount is still in use stays, unheld, and
+    /// `retry_kept_daemons` tries again: reads through a mount nobody serves
+    /// return unfilled holes. An open file makes the unmount fail; an overlay
+    /// does not (it holds its own clone of the mount), so the mount table is
+    /// searched for overlays first. Bind mounts of the image, as read-only
+    /// views have, and lazily detached overlays are not detected.
+    async fn teardown_unheld(&self, image_ref: &str) -> bool {
         let inst = {
             let mut instances = self.instances.write().await;
             match instances.get(image_ref) {
                 Some(inst) if inst.refcount.load(Ordering::SeqCst) == 0 => {
+                    let in_use = match overlay_refs_of(&inst.mountpoint) {
+                        Ok(overlays) if overlays > 0 && is_fanotify_mount(&inst.mountpoint) => {
+                            Some(format!("{overlays} overlays use it"))
+                        }
+                        Ok(_) => None,
+                        Err(e) => Some(format!("cannot read the mount table: {e}")),
+                    };
+                    if let Some(reason) = in_use {
+                        self.keep_unheld(image_ref, &reason);
+                        return false;
+                    }
                     instances.remove(image_ref)
                 }
                 _ => None,
             }
         };
         let Some(inst) = inst else {
+            self.kept_unheld.lock().unwrap().remove(image_ref);
             return false;
         };
         let stopping = inst.clone();
-        let stopped = blocking::unblock(move || {
-            let stopped = stop_unreferenced_instance(&stopping);
+        let unmounted = blocking::unblock(move || {
+            unmount_free_fanotify(&stopping)?;
+            let stopped = stop_instance(&stopping);
             // Close the stopped daemon's cache files: a retained stage keeps no fd open.
             nydus_storage::factory::BLOB_FACTORY.gc(None);
-            stopped
+            Ok::<_, io::Error>(stopped)
         })
         .await;
-        if let Err(e) = stopped {
-            warn!(image_ref, error = %e, "failed to stop nydus daemon cleanly");
+        match unmounted {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(image_ref, error = %e, "failed to stop nydus daemon cleanly"),
+            Err(e) => {
+                self.keep_unheld(image_ref, &format!("cannot unmount it: {e}"));
+                self.instances
+                    .write()
+                    .await
+                    .insert(image_ref.to_string(), inst);
+                return false;
+            }
         }
+        self.kept_unheld.lock().unwrap().remove(image_ref);
         inst.released_at.store(unix_now(), Ordering::SeqCst);
         if let Err(e) = self.persist_instance_record(&inst, false).await {
             warn!(image_ref, error = %e, "failed to persist stopped daemon record");
@@ -1246,7 +1323,24 @@ impl DaemonSupervisor {
         // Fully torn down: a preserved fd or state blob left behind would
         // revive a daemon nobody references on the next start.
         self.clear_failover_state(&slug_for(image_ref));
+        // Dropping the daemon closes its blob caches, which waits for their worker threads.
+        blocking::unblock(move || drop(inst)).await;
         true
+    }
+
+    /// Note that `teardown_unheld` kept the daemon of `image_ref`; logged once until it is gone.
+    fn keep_unheld(&self, image_ref: &str, reason: &str) {
+        if self
+            .kept_unheld
+            .lock()
+            .unwrap()
+            .insert(image_ref.to_string())
+        {
+            warn!(
+                image_ref,
+                reason, "keeping a nydus daemon no snapshot holds until its mount is free"
+            );
+        }
     }
 
     /// Evict the retained stage of `record`, a stopped daemon record the retention policy chose:
@@ -1343,10 +1437,16 @@ impl DaemonSupervisor {
     /// restored from records for holders that disappeared while the
     /// snapshotter was down) otherwise inflates monotonically and pins
     /// daemons forever. Shrink-only by design: the target floors at the
-    /// in-memory holder count and unhealthy daemons are skipped. The only
-    /// holders dropped are keys restored from a record that `observed` no
-    /// longer contains (see `DaemonInstance::restored_holders`); the caller
-    /// passes `observed` only when the whole store listing resolved.
+    /// in-memory holder count and unhealthy daemons are skipped.
+    ///
+    /// `snapshots` holds every key of the store listing `observed` was built
+    /// from, and `listed_at` is a time before that listing began. The only
+    /// holders dropped are keys last acquired before `listed_at` that
+    /// `snapshots` lacks (see `DaemonInstance::holders`). A key acquired since
+    /// may belong to a snapshot the listing is too old to contain, and a listed
+    /// snapshot that does not resolve to this daemon may belong to a `Prepare`
+    /// that has not stamped it yet: both are kept. The caller passes a listing
+    /// only when the whole of it resolved.
     ///
     /// A healthy daemon whose target is zero — no tracked and no observed
     /// holder — is torn down exactly as `release()` would have: no `remove()`
@@ -1357,6 +1457,8 @@ impl DaemonSupervisor {
     pub async fn reconcile_refcounts(
         &self,
         observed: &HashMap<String, HashSet<String>>,
+        snapshots: &HashSet<String>,
+        listed_at: Instant,
     ) -> RefcountReconReport {
         let mut report = RefcountReconReport::default();
         let instances = self.instances.write().await;
@@ -1366,19 +1468,12 @@ impl DaemonSupervisor {
             if !is_healthy_state(inst.daemon.get_state()) {
                 continue;
             }
-            let observed_keys = observed.get(image_ref);
             let tracked = {
                 let mut holders = inst.holders.lock().unwrap();
-                inst.restored_holders.lock().unwrap().retain(|key| {
-                    let live = observed_keys.is_some_and(|keys| keys.contains(key));
-                    if !live {
-                        holders.remove(key);
-                    }
-                    live
-                });
+                holders.retain(|key, acquired| *acquired >= listed_at || snapshots.contains(key));
                 holders.len()
             };
-            let observed_holders = observed_keys.map_or(0, |keys| keys.len());
+            let observed_holders = observed.get(image_ref).map_or(0, |keys| keys.len());
             let target = tracked.max(observed_holders);
             if target == 0 {
                 unheld.push(image_ref.clone());
@@ -1654,7 +1749,7 @@ impl DaemonSupervisor {
                 report.dead += 1;
             }
             report.results.push(MountProbeResult {
-                affected_overlays: overlay_refs_of(&mountpoint),
+                affected_overlays: overlay_refs_of(&mountpoint).unwrap_or(0),
                 slug,
                 image_ref,
                 mountpoint,
@@ -1788,16 +1883,48 @@ impl DaemonSupervisor {
         )
     }
 
+    /// Start time `rebuild_from_records` asks systemd for before rebuilding the record of
+    /// `bootstrap`: the sum of the bounded waits of one start, which are the node-view build
+    /// (`node_view_timeout` of the bootstrap's size), a fanotify start reopening its cache files
+    /// (`reopen_timeout_secs`) and the wait for the daemon to run (`startup_timeout`). Hashing,
+    /// staging and mount syscalls have no timeout of their own; they block only on the local
+    /// disk.
+    fn rebuild_budget(&self, bootstrap: &Path) -> Duration {
+        let size = fs::metadata(bootstrap).map_or(0, |m| m.len());
+        self.config.snapshotter.cache.node_view_timeout(size) + self.takeover_budget()
+    }
+
+    /// Start time `restore_from_store` asks systemd for before taking over one preserved fd: the
+    /// bounded waits of a takeover, which are a fanotify takeover reopening its cache files
+    /// (`reopen_timeout_secs`) and the wait for the adopted daemon to run (`startup_timeout`).
+    fn takeover_budget(&self) -> Duration {
+        self.reopen_budget() + self.startup_timeout
+    }
+
+    /// The cache-file reopen wait of a fanotify start; zero where fanotify does not exist.
+    fn reopen_budget(&self) -> Duration {
+        if !cfg!(target_os = "linux") {
+            return Duration::ZERO;
+        }
+        // `validate` refuses an invalid value; an unvalidated one falls back to the default.
+        config_builder::file_cache_options(&self.config)
+            .reopen_timeout()
+            .unwrap_or(Duration::from_secs(nydus_api::DEFAULT_REOPEN_TIMEOUT_SECS))
+    }
+
     /// How this node runs `nydus-image node-view`: the auto-zran converter's binary and
     /// confinement, at normal priority since the image's first mount waits for it. `build_view`
     /// sets the writable dir.
-    fn node_viewer(&self) -> crate::local_accel::LocalAccelConfig {
-        crate::local_accel::LocalAccelConfig {
-            sched: crate::local_accel::SchedClass::Normal,
-            ..crate::auto_zran::local_accel_config(
-                &self.config.snapshotter.auto_zran,
-                Path::new(""),
-            )
+    fn node_viewer(&self) -> NodeViewer {
+        NodeViewer {
+            tool: crate::local_accel::LocalAccelConfig {
+                sched: crate::local_accel::SchedClass::Normal,
+                ..crate::auto_zran::local_accel_config(
+                    &self.config.snapshotter.auto_zran,
+                    Path::new(""),
+                )
+            },
+            cache: self.config.snapshotter.cache.clone(),
         }
     }
 
@@ -2021,8 +2148,7 @@ impl DaemonSupervisor {
             let before_state = format!("{:?}", old.daemon.get_state());
             let bootstrap = old.bootstrap.clone();
             let refcount = old.refcount.load(Ordering::SeqCst);
-            let holders: HashSet<String> = old.holders.lock().unwrap().clone();
-            let restored_holders: HashSet<String> = old.restored_holders.lock().unwrap().clone();
+            let holders = old.holders.lock().unwrap().clone();
             warn!(image_ref, state = %before_state, "recovering unhealthy nydus daemon");
 
             // Consumer preservation depends on what is mounted:
@@ -2068,7 +2194,6 @@ impl DaemonSupervisor {
                     // real holder into keyless ballast that release() can
                     // never drain.
                     *instance.holders.lock().unwrap() = holders;
-                    *instance.restored_holders.lock().unwrap() = restored_holders;
                     let after_state = format!("{:?}", instance.daemon.get_state());
                     if let Err(e) = self.persist_instance_record(&instance, true).await {
                         warn!(image_ref, error = %e, "failed to persist recovered daemon record");
@@ -2436,12 +2561,13 @@ impl DaemonSupervisor {
                         fs::create_dir_all(&stage_dir)
                             .with_context(|| format!("failed to create {}", stage_dir.display()))?;
                         // A view staged and checked before is mounted as it is.
-                        let staged = source_digest(&source)
-                            .and_then(|digest| staged_view_is_current(&digest, &stage_dir))
-                            .with_context(|| {
+                        let digest = source_digest(&source)
+                            .with_context(|| format!("failed to read {}", source.display()))?;
+                        let staged =
+                            staged_view_is_current(&digest, &stage_dir).with_context(|| {
                                 format!("failed to check the view in {}", stage_dir.display())
                             })?;
-                        match (!staged).then(|| build_view(&viewer, &source, &stage_dir)) {
+                        match (!staged).then(|| build_view(&viewer, &source, digest, &stage_dir)) {
                             None => {}
                             Some(Ok(view)) => trial_view = Some(view),
                             Some(Err(NodeViewError::Refused(why))) => {
@@ -2572,8 +2698,7 @@ impl DaemonSupervisor {
                 bootstrap: bootstrap.to_path_buf(),
                 daemon,
                 refcount: AtomicUsize::new(0),
-                holders: StdMutex::new(HashSet::new()),
-                restored_holders: StdMutex::new(HashSet::new()),
+                holders: StdMutex::new(HashMap::new()),
                 _poll: poll,
                 // Blockdev/EROFS export has no fuse fd to preserve.
                 failover_armed: AtomicBool::new(false),
@@ -2658,8 +2783,7 @@ impl DaemonSupervisor {
                 bootstrap: bootstrap.to_path_buf(),
                 daemon,
                 refcount: AtomicUsize::new(0),
-                holders: StdMutex::new(HashSet::new()),
-                restored_holders: StdMutex::new(HashSet::new()),
+                holders: StdMutex::new(HashMap::new()),
                 _poll: poll,
                 // Tarfs is a kernel mount; there is no fuse fd to preserve.
                 failover_armed: AtomicBool::new(false),
@@ -2714,7 +2838,7 @@ impl DaemonSupervisor {
             None::<&Path>,
             false,
             true,
-            FailoverPolicy::Flush,
+            FailoverPolicy::Resend,
             Some(mount_cmd),
             bti,
         )
@@ -2744,8 +2868,7 @@ impl DaemonSupervisor {
             bootstrap: bootstrap.to_path_buf(),
             daemon,
             refcount: AtomicUsize::new(0),
-            holders: StdMutex::new(HashSet::new()),
-            restored_holders: StdMutex::new(HashSet::new()),
+            holders: StdMutex::new(HashMap::new()),
             failover_armed: AtomicBool::new(armed),
             driver_override,
             registry_auth: false,
@@ -2842,13 +2965,20 @@ impl DaemonSupervisor {
     pub async fn restore_from_store(&self) -> usize {
         // Before anything adopts or heals a mount, so both see padded sources.
         let daemons = self.config.snapshotter.root.join("daemons");
-        let padded = blocking::unblock(move || {
-            pad_live_erofs_sources(
+        let (padded, scratch) = blocking::unblock(move || {
+            let padded = pad_live_erofs_sources(
                 &fs::read_to_string("/proc/self/mounts").unwrap_or_default(),
                 &daemons,
-            )
+            );
+            (padded, remove_view_leftovers(&daemons))
         })
         .await;
+        if scratch > 0 {
+            info!(
+                scratch,
+                "removed node view scratch dirs left by a stopped build"
+            );
+        }
         if padded > 0 {
             info!(
                 padded,
@@ -2885,12 +3015,20 @@ impl DaemonSupervisor {
             .filter(|r| r.live)
             .map(|r| (r.slug.as_str(), r))
             .collect();
-        let reclaim = reclaimable_parked(stored.keys().map(String::as_str), &by_slug, complete);
+        // Owned, so a failed takeover can take its group out of `stored`.
+        let reclaim: Vec<String> =
+            reclaimable_parked(stored.keys().map(String::as_str), &by_slug, complete)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
 
         let mut restored = 0;
-        for (slug, fds) in &stored {
+        let slugs: Vec<String> = stored.keys().cloned().collect();
+        for slug in &slugs {
+            // Every takeover runs before READY, like the rebuilds after it.
+            crate::fdstore::extend_start_timeout(self.takeover_budget());
             let Some(record) = by_slug.get(slug.as_str()) else {
-                if reclaim.contains(&slug.as_str()) {
+                if reclaim.contains(slug) {
                     warn!(
                         slug,
                         "preserved fd has no live daemon record; reclaiming the orphaned mount"
@@ -2907,7 +3045,9 @@ impl DaemonSupervisor {
             };
             // Newest parked generation wins: stores written by builds that
             // predate replace-on-park can hold [dead, ..., live] under one name.
-            let Some(fd) = fds.last() else { continue };
+            let Some(fd) = stored[slug].last().map(|fd| fd.as_raw_fd()) else {
+                continue;
+            };
             // Route by what is actually mounted at the record's mountpoint —
             // never by the configured driver. A fanotify-configured node still
             // mounts fusedev for images a kernel EROFS mount cannot serve
@@ -2916,7 +3056,7 @@ impl DaemonSupervisor {
             // observed mount, not the node-level default.
             match adoption_route(mount_fstype_at(&record.mountpoint).as_deref()) {
                 AdoptionRoute::Fanotify => {
-                    match self.restore_fanotify_instance(record, fd.as_raw_fd()).await {
+                    match self.restore_fanotify_instance(record, fd).await {
                         Ok(()) => {
                             restored += 1;
                             info!(slug, image_ref = %record.image_ref, "took over fanotify mount from preserved group fd");
@@ -2926,25 +3066,26 @@ impl DaemonSupervisor {
                             // (systemd's dup would pin a group nobody drains)
                             // and leave the mount for the record rebuild,
                             // which re-arms fresh marks in place.
-                            warn!(slug, image_ref = %record.image_ref, error = format!("{e:#}"), "fanotify takeover failed; falling back to the record rebuild");
-                            if let Err(e) = crate::fdstore::remove_fd(slug) {
-                                warn!(slug, error = %e, "failed to evict preserved fd from the systemd fd store");
+                            // The group stays in systemd's fd store too, so a crash before a
+                            // daemon of this slug replaces it leaves it to the next takeover
+                            // instead of closing it.
+                            warn!(slug, image_ref = %record.image_ref, error = format!("{e:#}"), "fanotify takeover failed; denying its reads until the record rebuild");
+                            if let Some(group) = stored.remove(slug).and_then(|mut fds| fds.pop()) {
+                                self.deny_group(slug, &record.mountpoint, group);
                             }
                         }
                     }
                 }
-                AdoptionRoute::Fusedev => {
-                    match self.restore_instance(record, fd.as_raw_fd()).await {
-                        Ok(()) => {
-                            restored += 1;
-                            info!(slug, image_ref = %record.image_ref, "took over nydus mount from preserved fuse fd");
-                        }
-                        Err(e) => {
-                            warn!(slug, image_ref = %record.image_ref, error = format!("{e:#}"), "failed to take over mount; reclaiming it");
-                            self.reclaim_unadoptable_fd(slug);
-                        }
+                AdoptionRoute::Fusedev => match self.restore_instance(record, fd).await {
+                    Ok(()) => {
+                        restored += 1;
+                        info!(slug, image_ref = %record.image_ref, "took over nydus mount from preserved fuse fd");
                     }
-                }
+                    Err(e) => {
+                        warn!(slug, image_ref = %record.image_ref, error = format!("{e:#}"), "failed to take over mount; reclaiming it");
+                        self.reclaim_unadoptable_fd(slug);
+                    }
+                },
                 AdoptionRoute::Evict => {
                     // Nothing (or something unrecognizable) is mounted there:
                     // the fd cannot be adopted. Evict it from the store, but
@@ -2962,6 +3103,70 @@ impl DaemonSupervisor {
             }
         }
         restored
+    }
+
+    /// Deny every event of `group`, the parked group of `slug` whose takeover failed, until
+    /// [`Self::release_denying_group`] closes it.
+    fn deny_group(&self, slug: &str, mountpoint: &Path, group: std::os::fd::OwnedFd) {
+        #[cfg(target_os = "linux")]
+        {
+            let cache_files = file_identities(&self.daemons_root().join(slug).join("stage"));
+            match nydus_service::fanotify::DenyingGroup::spawn(group, mountpoint) {
+                Ok(denying) => {
+                    let denied = DeniedGroup {
+                        _denying: denying,
+                        cache_files,
+                    };
+                    let replaced = self
+                        .denying_groups
+                        .lock()
+                        .unwrap()
+                        .insert(slug.to_string(), denied);
+                    drop(replaced);
+                }
+                Err(e) => {
+                    error!(slug, error = %e, "cannot deny the events of a parked fanotify group")
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (slug, mountpoint, group);
+    }
+
+    /// Close the group of `slug` that `restore_from_store` kept denying, now that a daemon of
+    /// the slug has armed its marks (`armed`: and parked its group in systemd's fd store), if
+    /// the cache files that group marks are still those at the same paths: the new marks then
+    /// serve every reader of them, through any mount. Otherwise, a stage staged anew under a
+    /// still-used mount, the group keeps denying for as long as this process lives.
+    fn release_denying_group(&self, slug: &str, armed: bool) {
+        #[cfg(target_os = "linux")]
+        {
+            let released = {
+                let mut groups = self.denying_groups.lock().unwrap();
+                match groups.get(slug) {
+                    Some(denied) if identities_unchanged(&denied.cache_files) => {
+                        groups.remove(slug)
+                    }
+                    Some(_) => {
+                        warn!(
+                            slug,
+                            "the cache files under a denying fanotify group changed; it keeps denying"
+                        );
+                        None
+                    }
+                    None => None,
+                }
+            };
+            if released.is_some() && !armed {
+                // A daemon that parked its own group replaced this one in the fd store.
+                if let Err(e) = crate::fdstore::remove_fd(slug) {
+                    warn!(slug, error = %e, "failed to evict preserved fd from the systemd fd store");
+                }
+            }
+            drop(released);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (slug, armed);
     }
 
     /// Rebuild live daemon instances from their persisted records at startup.
@@ -3003,6 +3208,9 @@ impl DaemonSupervisor {
                     break;
                 }
             }
+            // Every record runs before READY; without this, enough of them
+            // outlast systemd's start timeout and the unit restarts forever.
+            crate::fdstore::extend_start_timeout(self.rebuild_budget(&record.bootstrap));
             // Auto-accel sidecars are served from the node-local content
             // store, not a registry: their bootstrap lives in
             // `auto-accel/<id>/stage/` with the localfs backend dir beside it.
@@ -3020,7 +3228,6 @@ impl DaemonSupervisor {
                 Ok(instance) => {
                     let (refcount, holders) = restored_holder_state(&record);
                     instance.refcount.store(refcount, Ordering::SeqCst);
-                    *instance.restored_holders.lock().unwrap() = holders.clone();
                     *instance.holders.lock().unwrap() = holders;
                     if let Err(e) = self.persist_instance_record(&instance, true).await {
                         warn!(image_ref = %record.image_ref, error = %e, "failed to persist rebuilt daemon record");
@@ -3050,6 +3257,8 @@ impl DaemonSupervisor {
                             }
                         }
                     }
+                    // A denying group of this slug stays: the detach is lazy, so a container's
+                    // overlay may still read through the mount.
                     self.clear_failover_state(&record.slug);
                     let _ = fs::remove_file(self.record_path(&record.slug));
                 }
@@ -3094,7 +3303,16 @@ impl DaemonSupervisor {
             let mountpoint = entry.path().join("mnt");
             let mut popped = 0usize;
             while let Some((mount_source, fstype)) = mount_at(&mountpoint) {
-                let overlay_refs = overlay_refs_of(&mountpoint);
+                // Each layer runs before READY. Its detach is `MNT_DETACH`, which does not wait
+                // for the mount's users; reading the mount table has no timeout of its own.
+                crate::fdstore::extend_start_timeout(self.startup_timeout);
+                let overlay_refs = match overlay_refs_of(&mountpoint) {
+                    Ok(overlay_refs) => overlay_refs,
+                    Err(e) => {
+                        warn!(slug, error = %e, "cannot read the mount table; leaving the orphaned mount");
+                        break;
+                    }
+                };
                 if !orphan_mount_is_sweepable(&mount_source, &fstype, overlay_refs) {
                     if fstype == "erofs" && overlay_refs > 0 {
                         warn!(
@@ -3222,7 +3440,7 @@ impl DaemonSupervisor {
             Some(api_sock.as_path()),
             true,
             true,
-            FailoverPolicy::Flush,
+            FailoverPolicy::Resend,
             Some(mount_cmd),
             bti,
         )
@@ -3258,7 +3476,6 @@ impl DaemonSupervisor {
             bootstrap,
             daemon,
             refcount: AtomicUsize::new(refcount),
-            restored_holders: StdMutex::new(holders.clone()),
             holders: StdMutex::new(holders),
             _poll: poll,
             // The fd stays in systemd's store across restarts, so this daemon is
@@ -3317,7 +3534,13 @@ impl DaemonSupervisor {
         let has_auth = backend.registry.as_ref().is_some_and(|r| r.auth.is_some());
         let blobs = Some(self.fanotify_blob_list(slug, backend)?);
         let (daemon, poll) = self
-            .adopt_fanotify_group(image_ref_str, slug, fan_fd, state, blobs, |_| ())
+            .adopt_fanotify_group(image_ref_str, slug, fan_fd, state, blobs, |daemon| {
+                // Its workers stop without answering; the caller denies the group's events.
+                #[cfg(target_os = "linux")]
+                stop_without_answering(daemon);
+                #[cfg(not(target_os = "linux"))]
+                let _ = daemon;
+            })
             .await?;
 
         let (refcount, holders) = restored_holder_state(record);
@@ -3327,7 +3550,6 @@ impl DaemonSupervisor {
             bootstrap: record.bootstrap.clone(),
             daemon,
             refcount: AtomicUsize::new(refcount),
-            restored_holders: StdMutex::new(holders.clone()),
             holders: StdMutex::new(holders),
             _poll: poll,
             // The fd stays in systemd's store (it holds its own dup), so this
@@ -3496,14 +3718,8 @@ impl DaemonSupervisor {
                     group.as_raw_fd(),
                     state,
                     Some(blobs),
-                    |new| {
-                        // Its workers stop without answering; the old ones take the queue back.
-                        if let Ok(controller) = controller(new) {
-                            drop(controller.suspend_fanotify_handlers());
-                        }
-                        let _ = new.trigger_stop();
-                        let _ = new.wait();
-                    },
+                    // Its workers stop without answering; the old ones take the queue back.
+                    stop_without_answering,
                 )
                 .await;
             let (daemon, poll) = match adopted {
@@ -3525,7 +3741,6 @@ impl DaemonSupervisor {
                 daemon,
                 refcount: AtomicUsize::new(old.refcount.load(Ordering::SeqCst)),
                 holders: StdMutex::new(old.holders.lock().unwrap().clone()),
-                restored_holders: StdMutex::new(old.restored_holders.lock().unwrap().clone()),
                 failover_armed: AtomicBool::new(old.failover_armed.load(Ordering::SeqCst)),
                 driver_override: old.driver_override,
                 registry_auth: old.registry_auth,
@@ -3692,7 +3907,7 @@ impl DaemonSupervisor {
                 0
             },
             holder_keys: if live {
-                let mut keys: Vec<String> = inst.holders.lock().unwrap().iter().cloned().collect();
+                let mut keys: Vec<String> = inst.holders.lock().unwrap().keys().cloned().collect();
                 keys.sort();
                 keys
             } else {
@@ -3949,23 +4164,66 @@ fn pad_live_erofs_sources(mounts: &str, daemons: &Path) -> usize {
     padded
 }
 
+/// Removes what [`build_view`] leaves in `daemons/<slug>/stage/` when the process dies mid-build,
+/// and returns how many entries: its `view.*` scratch dirs, whose `TempDir` never dropped, and its
+/// `bootstrap.view.*` copies of a view not yet persisted as `bootstrap`. Call it at startup,
+/// before anything builds a view. The cache GC counts stage files as pinned, so a leftover would
+/// otherwise stay forever.
+fn remove_view_leftovers(daemons: &Path) -> usize {
+    let mut removed = 0;
+    let Ok(slugs) = fs::read_dir(daemons) else {
+        return 0;
+    };
+    for slug in slugs.flatten() {
+        let Ok(entries) = fs::read_dir(slug.path().join("stage")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let removal = if kind.is_dir() && name.starts_with("view.") {
+                fs::remove_dir_all(entry.path())
+            } else if kind.is_file() && name.starts_with("bootstrap.view.") {
+                fs::remove_file(entry.path())
+            } else {
+                continue;
+            };
+            match removal {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    warn!(path = %entry.path().display(), error = %e, "failed to remove a node view leftover")
+                }
+            }
+        }
+    }
+    removed
+}
+
 /// File in a fanotify stage dir recording the source its staged `bootstrap` is the node view of:
 /// the SHA-256 of the source bootstrap. Present exactly while a node view is staged.
 const VIEW_SOURCE_RECORD: &str = "bootstrap.view-of";
 
 /// File in a fanotify stage dir recording that its staged node view passed the checks of
-/// [`build_view`]: the SHA-256 of the staged file and the snapshotter version (see
-/// [`view_check`]). A start mounts a view without building it again only while this matches.
+/// [`build_view`]: the SHA-256 of the staged file, the [`NODE_VIEW_FORMAT`] and the snapshotter
+/// version (see [`view_check`]). A start mounts a view without building it again only while this
+/// matches, or matches but for the version and the view passes this version's checks again.
 const VIEW_CHECK_RECORD: &str = "bootstrap.view-checked";
+
+use nydus_rafs::metadata::kernel_layout::NODE_VIEW_FORMAT;
 
 fn source_digest(src: &Path) -> io::Result<String> {
     Ok(hex::encode(Sha256::digest(fs::read(src)?)))
 }
 
-/// How long `nydus-image node-view` may take for a bootstrap of `size` bytes. It blocks the
+/// How this node runs `nydus-image node-view`, and how long a run may take. It blocks the
 /// image's first mount, and does a few passes over metadata only: well under a second per MiB.
-fn view_timeout(size: u64) -> Duration {
-    Duration::from_secs(30 + size / (1 << 20))
+struct NodeViewer {
+    tool: crate::local_accel::LocalAccelConfig,
+    /// `[snapshotter.cache]`, whose `node_view_timeout` bounds each run.
+    cache: crate::config::CacheConfig,
 }
 
 /// A node view checked in this process, in a file of the stage dir only this process wrote.
@@ -4017,28 +4275,78 @@ fn view_error(e: impl Into<anyhow::Error>, what: &str) -> NodeViewError {
     }
 }
 
-/// Build the node view of `src` with `viewer` in a scratch dir of `stage_dir`, the only place the
-/// subprocess may write (never the stage dir itself, which holds the caches), and check it here:
-/// the fingerprints it stores must be exactly those this process computes from its chunk table,
-/// and a kernel mount must read it exactly.
+/// Bucket bounds of [`node_view_seconds`] in microseconds: 50 ms to 120 s.
+const NODE_VIEW_SECONDS_BOUNDS_US: [u64; 14] = [
+    50_000,
+    100_000,
+    250_000,
+    500_000,
+    1_000_000,
+    2_000_000,
+    5_000_000,
+    10_000_000,
+    20_000_000,
+    30_000_000,
+    45_000_000,
+    60_000_000,
+    90_000_000,
+    120_000_000,
+];
+type NodeViewHistogram =
+    nydus_utils::metrics::DurationHistogram<{ NODE_VIEW_SECONDS_BOUNDS_US.len() }>;
+static NODE_VIEW_SECONDS: [NodeViewHistogram; 3] =
+    [const { NodeViewHistogram::new(NODE_VIEW_SECONDS_BOUNDS_US) }; 3];
+
+/// Node view builds by `result`: `built`, `refused` (the image has no view, or it failed its
+/// checks) or `failed` (the node could not build one, a timeout included).
+pub fn node_view_seconds() -> [(&'static str, &'static NodeViewHistogram); 3] {
+    [
+        ("built", &NODE_VIEW_SECONDS[0]),
+        ("refused", &NODE_VIEW_SECONDS[1]),
+        ("failed", &NODE_VIEW_SECONDS[2]),
+    ]
+}
+
+/// [`build_checked_view`], timed into [`node_view_seconds`].
 fn build_view(
-    viewer: &crate::local_accel::LocalAccelConfig,
+    viewer: &NodeViewer,
     src: &Path,
+    source_digest: String,
     stage_dir: &Path,
 ) -> std::result::Result<BuiltView, NodeViewError> {
-    let source_digest =
-        source_digest(src).with_context(|| format!("failed to read {}", src.display()))?;
+    let started = Instant::now();
+    let view = build_checked_view(viewer, src, source_digest, stage_dir);
+    let result = match &view {
+        Ok(_) => 0,
+        Err(NodeViewError::Refused(_)) => 1,
+        Err(NodeViewError::Failed(_)) => 2,
+    };
+    NODE_VIEW_SECONDS[result].observe(started.elapsed());
+    view
+}
+
+/// Build the node view of `src`, whose SHA-256 is `source_digest`, with `viewer` in a scratch
+/// dir of `stage_dir`, the only place the subprocess may write (never the stage dir itself,
+/// which holds the caches), and check it here: the fingerprints it stores must be exactly those
+/// this process computes from its chunk table, and a kernel mount must read it exactly. These
+/// checks are the only ones: the subprocess is untrusted and does not check its own output.
+fn build_checked_view(
+    viewer: &NodeViewer,
+    src: &Path,
+    source_digest: String,
+    stage_dir: &Path,
+) -> std::result::Result<BuiltView, NodeViewError> {
     let scratch = tempfile::Builder::new()
         .prefix("view.")
         .tempdir_in(stage_dir)
         .with_context(|| format!("failed to create a scratch dir in {}", stage_dir.display()))?;
     let output = scratch.path().join("bootstrap");
-    let viewer = crate::local_accel::LocalAccelConfig {
+    let tool = crate::local_accel::LocalAccelConfig {
         work_dir: scratch.path().to_path_buf(),
-        ..viewer.clone()
+        ..viewer.tool.clone()
     };
     let size = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-    crate::local_accel::node_view(&viewer, src, &output, view_timeout(size))?;
+    crate::local_accel::node_view(&tool, src, &output, viewer.cache.node_view_timeout(size))?;
     // Everything below reads this process's own copy, never the subprocess's scratch dir.
     let file = take_subprocess_output(&output, stage_dir)
         .map_err(|e| view_error(e, "cannot take the node view"))?;
@@ -4049,19 +4357,31 @@ fn build_view(
     };
     let path = view.path();
 
+    check_view(&path)?;
+    Ok(view)
+}
+
+/// The checks a node view must pass in this process before it is mounted: it loads, stores
+/// exactly the fingerprints its chunks give, and a kernel mount reads it exactly.
+fn check_view(path: &Path) -> std::result::Result<(), NodeViewError> {
     let config = Arc::new(nydus_api::ConfigV2::default());
-    let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(&path, config, false)
-        .map_err(|e| view_error(e, "the node view does not load"))?;
-    nydus_rafs::metadata::kernel_layout::check_node_view(&rs, &path).map_err(|e| {
-        view_error(
-            e,
-            "the node view stores other fingerprints than its chunks give",
-        )
-    })?;
-    match source_unfit(FsDriverType::Fanotify, &path, nydus_utils::host_page_size())
+    crate::source::contain_parse(
+        || {
+            let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(path, config, false)
+                .map_err(|e| view_error(e, "the node view does not load"))?;
+            nydus_rafs::metadata::kernel_layout::check_node_view(&rs, path).map_err(|e| {
+                view_error(
+                    e,
+                    "the node view stores other fingerprints than its chunks give",
+                )
+            })
+        },
+        || NodeViewError::Refused("the node view check panicked".to_string()),
+    )?;
+    match source_unfit(FsDriverType::Fanotify, path, nydus_utils::host_page_size())
         .map_err(|e| view_error(e, "cannot check the node view"))?
     {
-        None => Ok(view),
+        None => Ok(()),
         Some(Unfit::Final(r) | Unfit::Layout(r)) => Err(NodeViewError::Refused(format!(
             "the node view is unfit for a kernel mount: {r}"
         ))),
@@ -4082,7 +4402,7 @@ static NO_VIEW_REPORTED: StdMutex<Option<HashSet<PathBuf>>> = StdMutex::new(None
 /// whether it staged a view: only a view, whose fingerprints the node computed, may join the
 /// page cache sharing domain.
 fn stage_mount_source(
-    viewer: &crate::local_accel::LocalAccelConfig,
+    viewer: &NodeViewer,
     src: &Path,
     stage_dir: &Path,
     want_view: bool,
@@ -4114,7 +4434,7 @@ fn stage_mount_source(
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    match trial.map_or_else(|| build_view(viewer, src, stage_dir), Ok) {
+    match trial.map_or_else(|| build_view(viewer, src, digest, stage_dir), Ok) {
         Ok(view) => {
             VIEW_STAGING[1].fetch_add(1, Ordering::Relaxed);
             nydus_service::erofs_folio::pad_to_page_size(&view.path())?;
@@ -4186,21 +4506,45 @@ fn remove_view_records(stage_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// What [`VIEW_CHECK_RECORD`] holds for the view file `view`: its SHA-256, the version of the
-/// snapshotter whose checks it passed and the host page size it was padded to. A view staged
-/// under another page size is built again, so the mount source stays the staged file.
+/// What [`VIEW_CHECK_RECORD`] holds for the view file `view`: its SHA-256, the
+/// [`NODE_VIEW_FORMAT`] it was built as, the version of the snapshotter whose checks it passed and
+/// the host page size it was padded to. A view staged under another page size is built again, so
+/// the mount source stays the staged file.
 fn view_check(view: &Path) -> io::Result<String> {
     Ok(format!(
-        "{} {} {}",
+        "{} format-{NODE_VIEW_FORMAT} {} {}",
         source_digest(view)?,
         env!("CARGO_PKG_VERSION"),
         nydus_utils::host_page_size()
     ))
 }
 
+/// Releases whose check record names no view format, and whose `nydus-image node-view` writes the
+/// same bytes as [`NODE_VIEW_FORMAT`] 1 for the same source. 3.6.2 and older write another EROFS
+/// uuid, so their views are built again.
+const FORMAT_1_RELEASES: [&str; 2] = ["3.6.3", "3.6.4"];
+
+/// `record` with the view format a release of [`FORMAT_1_RELEASES`] built its view as, in the
+/// form of [`view_check`]; any other record as it is.
+fn with_view_format(record: &str) -> String {
+    match record.split(' ').collect::<Vec<_>>()[..] {
+        [hash, version, page] if FORMAT_1_RELEASES.contains(&version) => {
+            format!("{hash} format-1 {version} {page}")
+        }
+        _ => record.to_string(),
+    }
+}
+
+/// Whether two [`view_check`] records agree in all but the snapshotter version.
+fn agree_but_in_version(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<_>, Vec<_>) = (a.split(' ').collect(), b.split(' ').collect());
+    a.len() == 4 && b.len() == 4 && (a[0], a[1], a[3]) == (b[0], b[1], b[3])
+}
+
 /// Whether the stage dir holds a node view of the source with SHA-256 `digest` that can be mounted
-/// without building it again: [`build_view`] checked it in a snapshotter of this version, and its
-/// bytes are what they were then. Anything else is built again.
+/// without building it again: it was built as this [`NODE_VIEW_FORMAT`], its bytes are what they
+/// were when it was checked, and that check was this version's, or this version's checks pass on
+/// it now (its record is then rewritten). Anything else is built again.
 fn staged_view_is_current(digest: &str, stage_dir: &Path) -> io::Result<bool> {
     let read = |name: &str| match fs::read_to_string(stage_dir.join(name)) {
         Ok(text) => Ok(Some(text)),
@@ -4214,11 +4558,22 @@ fn staged_view_is_current(digest: &str, stage_dir: &Path) -> io::Result<bool> {
     if source.trim() != digest {
         return Ok(false);
     }
-    match view_check(&stage_dir.join("bootstrap")) {
-        Ok(current) => Ok(checked.trim() == current),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+    let staged = stage_dir.join("bootstrap");
+    let current = match view_check(&staged) {
+        Ok(current) => current,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if checked.trim() == current {
+        return Ok(true);
     }
+    // Another release built and checked it: its checks may have been weaker than these.
+    let checked = with_view_format(checked.trim());
+    if !agree_but_in_version(&checked, &current) || check_view(&staged).is_err() {
+        return Ok(false);
+    }
+    atomic_write(&stage_dir.join(VIEW_CHECK_RECORD), current.as_bytes())?;
+    Ok(true)
 }
 
 /// Whether the stage dir's `bootstrap` was staged from `src`: as its node view (by the record),
@@ -4336,8 +4691,13 @@ fn validate_spawn_request(image_ref: &str, bootstrap: &Path) -> Result<()> {
 /// starts with. The refcount is restored as persisted (a daemon nobody held
 /// stays at zero, so the reconciler can reclaim it) and never below the
 /// restored holder count.
-fn restored_holder_state(record: &DaemonStatusRecord) -> (usize, HashSet<String>) {
-    let holders: HashSet<String> = record.holder_keys.iter().cloned().collect();
+fn restored_holder_state(record: &DaemonStatusRecord) -> (usize, HashMap<String, Instant>) {
+    let now = Instant::now();
+    let holders: HashMap<String, Instant> = record
+        .holder_keys
+        .iter()
+        .map(|k| (k.clone(), now))
+        .collect();
     (record.refcount.max(holders.len()), holders)
 }
 
@@ -5059,12 +5419,10 @@ fn read_data_probe(mountpoint: &Path) -> Result<(), String> {
 /// Number of overlay mounts whose `lowerdir=` chain references `mountpoint` —
 /// the container rootfs instances that break when that mount dies.
 #[cfg(target_os = "linux")]
-fn overlay_refs_of(mountpoint: &Path) -> usize {
-    let Ok(mounts) = fs::read_to_string("/proc/self/mounts") else {
-        return 0;
-    };
+fn overlay_refs_of(mountpoint: &Path) -> io::Result<usize> {
+    let mounts = fs::read_to_string("/proc/self/mounts")?;
     let needle = mountpoint.display().to_string();
-    mounts
+    Ok(mounts
         .lines()
         .filter(|line| {
             let mut fields = line.split_whitespace();
@@ -5073,12 +5431,12 @@ fn overlay_refs_of(mountpoint: &Path) -> usize {
             matches!(fstype, Some("overlay"))
                 && options.is_some_and(|opts| overlay_references(opts, &needle))
         })
-        .count()
+        .count())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn overlay_refs_of(_mountpoint: &Path) -> usize {
-    0
+fn overlay_refs_of(_mountpoint: &Path) -> io::Result<usize> {
+    Ok(0)
 }
 
 /// Does an overlay mount-options string reference `daemon_mnt` as a lowerdir
@@ -5163,6 +5521,9 @@ enum Unfit {
 ///
 /// Only a verdict on the image is a reason. A bootstrap that cannot be read or loaded is an
 /// error: FUSE could not serve it either, and the start is retried.
+///
+/// A staged view is checked with this again by every other release, so a stricter check needs no
+/// [`NODE_VIEW_FORMAT`] bump.
 fn source_unfit(
     node_driver: FsDriverType,
     bootstrap: &Path,
@@ -5177,8 +5538,12 @@ fn source_unfit(
         ))));
     }
     let config = Arc::new(nydus_api::ConfigV2::default());
-    let (sb, _) = RafsSuper::load_from_file(bootstrap, config, false)
-        .with_context(|| format!("failed to load bootstrap {}", bootstrap.display()))?;
+    // A panic loading it is an error, not a reason: FUSE would load it the same way.
+    let (sb, _) = crate::source::contain_parse(
+        || RafsSuper::load_from_file(bootstrap, config, false).map_err(anyhow::Error::new),
+        || anyhow::anyhow!("the bootstrap parser panicked"),
+    )
+    .with_context(|| format!("failed to load bootstrap {}", bootstrap.display()))?;
     if !sb.meta.is_v6() {
         return Ok(Some(Unfit::Final("RAFS v5 bootstrap".to_string())));
     }
@@ -5193,12 +5558,17 @@ fn source_unfit(
             "bootstrap has no EROFS device table".to_string(),
         )));
     }
-    match sb.check_v6_block_addrs(bootstrap) {
-        Ok(()) => Ok(None),
-        Err(e @ RafsError::InvalidMetadata(_)) => Ok(Some(Unfit::Layout(format!(
+    // A panic here is an error too: FUSE walks the same chunk tables in-process.
+    match crate::source::contain_parse(|| Ok(sb.check_v6_block_addrs(bootstrap)), || ()) {
+        Err(()) => Err(anyhow::anyhow!(
+            "the chunk layout check of {} panicked",
+            bootstrap.display()
+        )),
+        Ok(Ok(())) => Ok(None),
+        Ok(Err(e @ RafsError::InvalidMetadata(_))) => Ok(Some(Unfit::Layout(format!(
             "chunk layout a kernel mount would misread: {e}"
         )))),
-        Err(e) => Err(anyhow::Error::new(e).context(format!(
+        Ok(Err(e)) => Err(anyhow::Error::new(e).context(format!(
             "failed to check the chunk layout of {}",
             bootstrap.display()
         ))),
@@ -5456,6 +5826,57 @@ async fn deny_stranded_events(
     }
 }
 
+/// A parked group [`DaemonSupervisor::deny_group`] keeps denying, with the identity of the
+/// blob cache files of its stage dir when it began: the files it marks.
+#[cfg(target_os = "linux")]
+struct DeniedGroup {
+    _denying: nydus_service::fanotify::DenyingGroup,
+    cache_files: Vec<(PathBuf, (u64, u64))>,
+}
+
+/// The device and inode of each blob cache file (`*.blob.data`) in `dir`.
+#[cfg(target_os = "linux")]
+fn file_identities(dir: &Path) -> Vec<(PathBuf, (u64, u64))> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            if !entry.file_name().to_string_lossy().ends_with(".blob.data") {
+                return None;
+            }
+            let meta = fs::symlink_metadata(entry.path()).ok()?;
+            meta.is_file()
+                .then(|| (entry.path(), (meta.dev(), meta.ino())))
+        })
+        .collect()
+}
+
+/// Whether every file of `files` is still the same file at the same path.
+#[cfg(target_os = "linux")]
+fn identities_unchanged(files: &[(PathBuf, (u64, u64))]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    files.iter().all(|(path, id)| {
+        fs::symlink_metadata(path).is_ok_and(|meta| (meta.dev(), meta.ino()) == *id)
+    })
+}
+
+/// Stop a fanotify daemon whose takeover failed, its workers first and without answering
+/// what is queued, so whoever holds the group next answers every event exactly once.
+#[cfg(target_os = "linux")]
+fn stop_without_answering(daemon: &Arc<dyn NydusDaemon>) {
+    if let Some(controller) = daemon
+        .as_any()
+        .downcast_ref::<nydus_service::ServiceController>()
+    {
+        drop(controller.suspend_fanotify_handlers());
+    }
+    let _ = daemon.trigger_stop();
+    let _ = daemon.wait();
+}
+
 /// Stop a daemon's service threads WITHOUT unmounting its mountpoint or
 /// removing the directory. Used when the kernel mount must survive (an EROFS
 /// mount healed in place by an immediate restart) — `stop_instance`'s
@@ -5478,16 +5899,35 @@ fn stop_daemon_keep_mount(inst: &DaemonInstance) {
 /// the group fd is still open, because `fanotify_release()` fail-opens every
 /// event still queued when the fd closes.
 fn stop_unreferenced_instance(inst: &DaemonInstance) -> Result<()> {
+    if let Err(e) = unmount_fanotify(inst) {
+        warn!(image_ref = %inst.image_ref, error = %e, "failed to unmount fanotify EROFS mount");
+    }
+    stop_instance(inst)
+}
+
+/// Unmount a fanotify daemon's EROFS mount and take its handler out. If the mount is busy, the
+/// daemon serves it again and this fails. Does nothing for other daemons.
+fn unmount_fanotify(inst: &DaemonInstance) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(controller) = inst
         .daemon
         .as_any()
         .downcast_ref::<nydus_service::ServiceController>()
-        && let Err(e) = controller.unregister_fanotify_handlers()
     {
-        warn!(image_ref = %inst.image_ref, error = %e, "failed to unmount fanotify EROFS mount");
+        return controller.unregister_fanotify_handlers();
     }
-    stop_instance(inst)
+    #[cfg(not(target_os = "linux"))]
+    let _ = inst;
+    Ok(())
+}
+
+/// `unmount_fanotify`, but a busy mount fails at once, and its daemon serves it all the while.
+fn unmount_free_fanotify(inst: &DaemonInstance) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if is_fanotify_mount(&inst.mountpoint) {
+        nix::mount::umount(&inst.mountpoint)?;
+    }
+    unmount_fanotify(inst)
 }
 
 fn stop_instance(inst: &DaemonInstance) -> Result<()> {
@@ -5619,8 +6059,7 @@ fn test_instance_with_daemon(
         bootstrap: PathBuf::from("/tmp/bootstrap"),
         daemon,
         refcount: AtomicUsize::new(0),
-        holders: StdMutex::new(HashSet::new()),
-        restored_holders: StdMutex::new(HashSet::new()),
+        holders: StdMutex::new(HashMap::new()),
         _poll: Arc::new(Mutex::new(Poll::new().unwrap())),
         failover_armed: AtomicBool::new(false),
         driver_override: None,
@@ -5673,6 +6112,46 @@ mod tests {
     #[cfg(target_os = "linux")]
     pub(super) static TAKEOVER_GAP_HOOK: StdMutex<Option<Box<dyn FnOnce() + Send>>> =
         StdMutex::new(None);
+
+    fn supervisor_with_timeouts(startup: Option<u64>, reopen: Option<u64>) -> DaemonSupervisor {
+        let mut config = SnapshotterConfig::default();
+        config.snapshotter.daemon.startup_timeout_secs = startup;
+        config.snapshotter.cache.reopen_timeout_secs = reopen;
+        config.snapshotter.cache.node_view_timeout_secs = 45;
+        config.snapshotter.cache.node_view_timeout_secs_per_mib = 2;
+        DaemonSupervisor::new(config)
+    }
+
+    /// The start budgets follow the configured daemon wait, reopen wait and node-view timeout.
+    #[test]
+    fn startup_budgets_follow_the_configured_timeouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let bootstrap = dir.path().join("bootstrap");
+        let size = 200 << 20;
+        fs::File::create(&bootstrap).unwrap().set_len(size).unwrap();
+        for (startup, reopen) in [(None, None), (Some(7), Some(60)), (Some(600), Some(1))] {
+            let supervisor = supervisor_with_timeouts(startup, reopen);
+            let configured = Duration::from_secs(
+                startup.unwrap_or(crate::config::DEFAULT_DAEMON_STARTUP_TIMEOUT_SECS),
+            );
+            let reopen = if cfg!(target_os = "linux") {
+                Duration::from_secs(reopen.unwrap_or(nydus_api::DEFAULT_REOPEN_TIMEOUT_SECS))
+            } else {
+                Duration::ZERO
+            };
+            assert_eq!(supervisor.startup_timeout, configured);
+            assert_eq!(supervisor.takeover_budget(), reopen + configured);
+            assert_eq!(
+                supervisor.rebuild_budget(&bootstrap),
+                Duration::from_secs(45 + 200 * 2) + reopen + configured
+            );
+            // A record whose bootstrap is gone has no view to build; its start fails fast.
+            assert_eq!(
+                supervisor.rebuild_budget(&dir.path().join("missing")),
+                Duration::from_secs(45) + reopen + configured
+            );
+        }
+    }
 
     #[test]
     fn atomic_write_survives_concurrent_writers() {
@@ -5743,6 +6222,49 @@ mod tests {
         fs::copy(&dst, &src).unwrap();
         stage_bootstrap(&src, &dst).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), staged);
+    }
+
+    /// Only `view.*` dirs and `bootstrap.view.*` files directly in a stage dir go: the staged
+    /// view, its records, the caches and anything outside a stage dir stay.
+    #[test]
+    fn remove_view_leftovers_removes_only_build_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemons = dir.path().join("daemons");
+        let stage = daemons.join("a").join("stage");
+        let scratch = stage.join("view.Ab12Cd");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join("bootstrap"), "partial view").unwrap();
+        fs::write(scratch.join("node-view.stderr"), "").unwrap();
+        let unpersisted = stage.join("bootstrap.view.Xy34Zw");
+        fs::write(&unpersisted, "checked view").unwrap();
+        fs::create_dir(stage.join("bootstrap.view.dir")).unwrap();
+        let keep = [
+            stage.join("bootstrap"),
+            stage.join(VIEW_SOURCE_RECORD),
+            stage.join(VIEW_CHECK_RECORD),
+            stage.join("view.file"),
+            stage.join("0123.blob.data"),
+            stage.join("bootstrap.view.dir"),
+        ];
+        for f in keep.iter().filter(|f| !f.exists()) {
+            fs::write(f, "x").unwrap();
+        }
+        let elsewhere = daemons.join("b").join("mnt").join("view.x");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(daemons.join("c")).unwrap();
+
+        assert_eq!(remove_view_leftovers(&daemons), 2);
+        assert!(!scratch.exists());
+        assert!(!unpersisted.exists());
+        assert!(keep.iter().all(|f| f.exists()));
+        assert!(elsewhere.exists());
+        // So the cache GC finds nothing of it to count as pinned.
+        let mut left = Vec::new();
+        for e in fs::read_dir(&stage).unwrap() {
+            left.push(e.unwrap().file_name());
+        }
+        assert_eq!(left.len(), keep.len());
+        assert_eq!(remove_view_leftovers(&dir.path().join("missing")), 0);
     }
 
     #[test]
@@ -5819,14 +6341,78 @@ mod tests {
         assert!(is_staged_copy(&src, &dst).is_err());
     }
 
-    fn viewer(nydus_image: &Path) -> crate::local_accel::LocalAccelConfig {
-        crate::local_accel::LocalAccelConfig {
-            nydus_image: nydus_image.to_path_buf(),
-            work_dir: PathBuf::new(),
-            sched: crate::local_accel::SchedClass::Normal,
-            nice: 0,
-            sandbox: false,
+    fn viewer(nydus_image: &Path) -> NodeViewer {
+        NodeViewer {
+            tool: crate::local_accel::LocalAccelConfig {
+                nydus_image: nydus_image.to_path_buf(),
+                work_dir: PathBuf::new(),
+                sched: crate::local_accel::SchedClass::Normal,
+                nice: 0,
+                sandbox: false,
+            },
+            cache: Default::default(),
         }
+    }
+
+    /// The subprocess does not check what it writes, so this process must: a view whose inodes
+    /// store none of the fingerprints their chunks give (here the source copied as is) is
+    /// refused, and nothing of it is left in the stage dir.
+    #[test]
+    fn build_view_refuses_a_view_the_subprocess_did_not_fingerprint() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let texture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/texture/bootstrap");
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        fs::copy(texture.join("rafs-v6-2.2.boot"), &src).unwrap();
+        let stage = dir.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        // Called as `nydus-image node-view -B <target> <source>`.
+        let tool = dir.path().join("nydus-image");
+        fs::write(&tool, "#!/bin/sh\ncp \"$4\" \"$3\"\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let digest = source_digest(&src).unwrap();
+        match build_view(&viewer(&tool), &src, digest, &stage) {
+            Err(NodeViewError::Refused(why)) => {
+                assert!(why.contains("stores other fingerprints"), "{why}")
+            }
+            Err(NodeViewError::Failed(e)) => panic!("refused as an I/O error: {e:#}"),
+            Ok(_) => panic!("an unfingerprinted view was accepted"),
+        }
+        assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn node_view_builds_are_timed_by_result() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let count = |i: usize| node_view_seconds()[i].1.count();
+        let (refused, failed) = (count(1), count(2));
+        let src = dir.path().join("bootstrap");
+        // A viewer that cannot run says nothing about the image.
+        let digest = || "0".repeat(64);
+        let err = build_view(
+            &viewer(Path::new("/nonexistent")),
+            &src,
+            digest(),
+            dir.path(),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(err, NodeViewError::Failed(_)), "{err:?}");
+        assert!(count(2) > failed);
+        // Exit status 2 is the viewer's verdict that the image has no view.
+        fs::write(&src, b"bootstrap").unwrap();
+        let refuse = dir.path().join("refuse");
+        fs::write(&refuse, "#!/bin/sh\nexit 2\n").unwrap();
+        fs::set_permissions(&refuse, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = build_view(&viewer(&refuse), &src, digest(), dir.path())
+            .err()
+            .unwrap();
+        assert!(matches!(err, NodeViewError::Refused(_)), "{err:?}");
+        assert!(count(1) > refused);
     }
 
     /// With sharing off, a fit image is staged as a padded copy and no view is built; one whose
@@ -5949,8 +6535,9 @@ mod tests {
         assert!(!cache.exists());
     }
 
-    /// A staged view that this version checked and nobody changed since is mounted again without
-    /// building it; a changed view, another snapshotter version or another source builds it.
+    /// A staged view checked under this view format and unchanged since is mounted again without
+    /// building it, whichever snapshotter release checked it; a changed view, another view
+    /// format, another page size or another source builds it.
     #[test]
     fn stage_mount_source_reuses_a_checked_view() {
         use std::os::unix::fs::PermissionsExt;
@@ -5995,31 +6582,46 @@ mod tests {
         assert!(is_staged_copy(&src, &staged).unwrap());
         assert!(!stage.join(VIEW_CHECK_RECORD).exists());
 
-        // So is one checked by another version.
+        // One another release checked is checked again, and this one fails the checks (it
+        // stores none of the fingerprints its chunks give): built again.
         stage_view(&view);
         let checked = view_check(&staged).unwrap();
         let (hash, _) = checked.split_once(' ').unwrap();
-        fs::write(stage.join(VIEW_CHECK_RECORD), format!("{hash} 0.0.0")).unwrap();
+        let page = nydus_utils::host_page_size();
+        let version = env!("CARGO_PKG_VERSION");
+        fs::write(
+            stage.join(VIEW_CHECK_RECORD),
+            format!("{hash} format-{NODE_VIEW_FORMAT} 0.0.1 {page}"),
+        )
+        .unwrap();
         assert!(!stage_mount_source(&viewer(&tool), &src, &stage, true, None).unwrap());
         assert_eq!(runs(), 2);
+
+        // One built as another view format is built again, as is the record of a release that
+        // named the crate version only and wrote another format.
+        for other in [
+            format!("{hash} format-0 {version} {page}"),
+            format!("{hash} 3.6.2 {page}"),
+        ] {
+            stage_view(&view);
+            fs::write(stage.join(VIEW_CHECK_RECORD), other).unwrap();
+            assert!(!stage_mount_source(&viewer(&tool), &src, &stage, true, None).unwrap());
+        }
+        assert_eq!(runs(), 4);
 
         // And one padded under another page size: reused as it is, it would be mounted through
         // an anonymous padded copy instead of the staged file.
         stage_view(&view);
-        let other_page = format!(
-            "{hash} {} {}",
-            env!("CARGO_PKG_VERSION"),
-            nydus_utils::host_page_size() * 4
-        );
+        let other_page = format!("{hash} format-{NODE_VIEW_FORMAT} {version} {}", page * 4);
         fs::write(stage.join(VIEW_CHECK_RECORD), other_page).unwrap();
         assert!(!stage_mount_source(&viewer(&tool), &src, &stage, true, None).unwrap());
-        assert_eq!(runs(), 3);
+        assert_eq!(runs(), 5);
 
         // And a view of another source.
         stage_view(&view);
         fs::write(stage.join(VIEW_SOURCE_RECORD), "0".repeat(64)).unwrap();
         assert!(!stage_mount_source(&viewer(&tool), &src, &stage, true, None).unwrap());
-        assert_eq!(runs(), 4);
+        assert_eq!(runs(), 6);
 
         // Without sharing, a fit image is staged as a copy, and a copy already staged is kept.
         let before = fs::metadata(&staged).unwrap().modified().unwrap();
@@ -6029,7 +6631,104 @@ mod tests {
         assert!(!stage_mount_source(&viewer(&tool), &src, &stage, false, None).unwrap());
         assert!(is_staged_copy(&src, &staged).unwrap());
         assert!(!stage.join(VIEW_SOURCE_RECORD).exists());
-        assert_eq!(runs(), 4);
+        assert_eq!(runs(), 6);
+    }
+
+    /// A staged view of this format that another release checked is checked again by this one
+    /// and mounted without building it, and its record then names this release.
+    #[test]
+    fn a_view_checked_by_another_release_is_checked_again() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let texture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/texture/bootstrap");
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        fs::copy(texture.join("rafs-v6-2.2.boot"), &src).unwrap();
+        let stage = dir.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        let staged = stage.join("bootstrap");
+        let ran = dir.path().join("ran");
+        let tool = dir.path().join("nydus-image");
+        fs::write(
+            &tool,
+            format!("#!/bin/sh\ntouch {}\nexit 2\n", ran.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // The view of the source, staged as a start does, by a release whose record differs.
+        fs::copy(texture.join("rafs-v6-2.2.view"), &staged).unwrap();
+        nydus_service::erofs_folio::pad_to_page_size(&staged).unwrap();
+        fs::write(stage.join(VIEW_SOURCE_RECORD), source_digest(&src).unwrap()).unwrap();
+        let older = format!(
+            "{} format-{NODE_VIEW_FORMAT} 0.0.1 {}",
+            source_digest(&staged).unwrap(),
+            nydus_utils::host_page_size()
+        );
+        fs::write(stage.join(VIEW_CHECK_RECORD), older).unwrap();
+
+        assert!(stage_mount_source(&viewer(&tool), &src, &stage, true, None).unwrap());
+        assert!(
+            !ran.exists(),
+            "a view passing this release's checks is not built again"
+        );
+        assert_eq!(
+            fs::read_to_string(stage.join(VIEW_CHECK_RECORD)).unwrap(),
+            view_check(&staged).unwrap()
+        );
+    }
+
+    /// The record of a release before view formats names its version only. A view of a release
+    /// known to write format 1 is checked again and mounted without building it; one of any other
+    /// release is built again, though it is the same view.
+    #[test]
+    fn a_view_of_a_release_before_view_formats_is_checked_by_its_version() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let texture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/texture/bootstrap");
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        fs::copy(texture.join("rafs-v6-2.2.boot"), &src).unwrap();
+        let stage = dir.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        let staged = stage.join("bootstrap");
+        let ran = dir.path().join("ran");
+        let tool = dir.path().join("nydus-image");
+        fs::write(
+            &tool,
+            format!("#!/bin/sh\ntouch {}\nexit 2\n", ran.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let page = nydus_utils::host_page_size();
+
+        for (version, rebuilt) in [
+            ("3.6.4", false),
+            ("3.6.3", false),
+            ("3.6.2", true),
+            ("0.0.1", true),
+        ] {
+            let _ = fs::remove_file(&ran);
+            fs::copy(texture.join("rafs-v6-2.2.view"), &staged).unwrap();
+            nydus_service::erofs_folio::pad_to_page_size(&staged).unwrap();
+            fs::write(stage.join(VIEW_SOURCE_RECORD), source_digest(&src).unwrap()).unwrap();
+            let hash = source_digest(&staged).unwrap();
+            fs::write(
+                stage.join(VIEW_CHECK_RECORD),
+                format!("{hash} {version} {page}"),
+            )
+            .unwrap();
+
+            let is_view = stage_mount_source(&viewer(&tool), &src, &stage, true, None).unwrap();
+            assert_eq!(ran.exists(), rebuilt, "{version}");
+            assert_eq!(is_view, !rebuilt, "{version}");
+            if !rebuilt {
+                assert_eq!(
+                    fs::read_to_string(stage.join(VIEW_CHECK_RECORD)).unwrap(),
+                    view_check(&staged).unwrap()
+                );
+            }
+        }
     }
 
     /// A view rebuilt for a new snapshotter version keeps `bootstrap.view-of` while the tool runs,
@@ -6165,7 +6864,8 @@ mod tests {
         assert!(!is_staged_from(&other, &stage).unwrap());
 
         // A view built for the eligibility decision is staged as it is.
-        let trial = build_view(&viewer(&nydus_image), &src, &stage).unwrap();
+        let digest = source_digest(&src).unwrap();
+        let trial = build_view(&viewer(&nydus_image), &src, digest, &stage).unwrap();
         let trial_path = trial.path();
         assert!(
             stage_mount_source(&viewer(&nydus_image), &src, &stage, true, Some(trial)).unwrap()
@@ -6389,6 +7089,34 @@ mod tests {
         );
     }
 
+    /// A panic parsing an untrusted bootstrap fails that image instead of aborting the process,
+    /// in loading it and in the chunk layout check alike: FUSE would walk the same tables
+    /// in-process, outside any containment, so neither may send the image to FUSE.
+    #[test]
+    fn a_bootstrap_parser_panic_fails_the_image_not_the_process() {
+        let v6 = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/texture/bootstrap/rafs-v6-2.2.boot");
+        crate::source::tests::panic_at_parse(1);
+        let loaded = source_unfit(FsDriverType::Fanotify, &v6, 4096);
+        assert!(
+            format!("{:#}", loaded.unwrap_err()).contains("panicked"),
+            "a load panic is an error"
+        );
+        crate::source::tests::panic_at_parse(2);
+        let checked = source_unfit(FsDriverType::Fanotify, &v6, 4096);
+        assert!(
+            checked
+                .as_ref()
+                .is_err_and(|e| format!("{e:#}").contains("layout check")),
+            "a layout check panic is an error, not a reason to take FUSE: {checked:?}"
+        );
+        // Nothing is left behind: the next check of the same image is unaffected.
+        assert_eq!(
+            source_unfit(FsDriverType::Fanotify, &v6, 4096).unwrap(),
+            None
+        );
+    }
+
     #[test]
     fn kernel_mount_serves_only_consistent_v6_images_on_fanotify_nodes() {
         let texture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/texture/bootstrap");
@@ -6609,6 +7337,114 @@ mod tests {
         );
     }
 
+    /// A daemon without holders stays while its mount is used, by an overlay or by an open file,
+    /// and serves what was never fetched, also while its teardown is retried; its failover state
+    /// stays too. Once the mount is free, the next reconciler tick stops it, and so does a start
+    /// of other content under the same image ref, which is refused until then. `NYDUS_E2E_ROOT`
+    /// as for `release_unmounts_fanotify_erofs`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root, Linux >= 6.14 and an ext4 work dir; run misc/fanotify/release-unmount-test.sh"]
+    fn a_released_daemon_serves_its_mount_until_it_is_unused() {
+        let root = PathBuf::from(std::env::var("NYDUS_E2E_ROOT").expect("NYDUS_E2E_ROOT unset"));
+        let bootstrap = root.join("artifact/bootstrap");
+        let backend = root.join("artifact/backend");
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        for (by_overlay, moved_tag) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let dir = root.join(format!("snapshotter-used-{by_overlay}-{moved_tag}"));
+            let mut config = SnapshotterConfig::default();
+            config.snapshotter.root = dir.clone();
+            let store = crate::store::SnapshotStore::open(&dir.join("metadata.fjall")).unwrap();
+            let supervisor = Arc::new(DaemonSupervisor::new(config.clone()));
+            let reconciler =
+                crate::recon::Reconciler::new(supervisor.clone(), Arc::new(store), Duration::ZERO)
+                    .with_slow_interval(Duration::from_secs(3600))
+                    .with_refcount_recon(Arc::new(crate::overlay::OverlayEngine::new(config)));
+            // The slow pass: every later one is a fast tick.
+            runtime.block_on(reconciler.run_once()).unwrap();
+            let image_ref = "e2e.invalid/used/app:1";
+            let new_content = dir.join("bootstrap-v2");
+            fs::copy(&bootstrap, &new_content).unwrap();
+            let ensure = |bootstrap: &Path, holder: &str| {
+                runtime
+                    .block_on(
+                        supervisor.ensure_instance_local(image_ref, bootstrap, &backend, holder),
+                    )
+                    .map(|handle| handle.mountpoint().to_path_buf())
+            };
+            let mountpoint = ensure(&bootstrap, "k1").unwrap();
+            let state = supervisor.failover_state_path(&slug_for(image_ref));
+            fs::write(&state, b"parked").unwrap();
+            let rootfs = dir.join("rootfs");
+            let mut open = if by_overlay {
+                let [upper, work] = ["upper", "work"].map(|d| dir.join(d));
+                for d in [&upper, &work, &rootfs] {
+                    fs::create_dir_all(d).unwrap();
+                }
+                let options = format!(
+                    "lowerdir={},upperdir={},workdir={}",
+                    mountpoint.display(),
+                    upper.display(),
+                    work.display()
+                );
+                nix::mount::mount(
+                    Some("overlay"),
+                    &rootfs,
+                    Some("overlay"),
+                    nix::mount::MsFlags::empty(),
+                    Some(options.as_str()),
+                )
+                .unwrap();
+                None
+            } else {
+                Some(fs::File::open(mountpoint.join("hello.txt")).unwrap())
+            };
+
+            runtime
+                .block_on(supervisor.release(image_ref, "k1"))
+                .unwrap();
+            assert!(is_mounted_at(&mountpoint), "a mount in use was removed");
+            assert!(state.exists(), "the state of a serving daemon was cleared");
+            let used = if by_overlay { &rootfs } else { &mountpoint }.join("hello.txt");
+            let reader = std::thread::spawn(move || {
+                // The first retries are under way by then.
+                std::thread::sleep(Duration::from_secs(1));
+                fs::read_to_string(used)
+            });
+            while !reader.is_finished() {
+                runtime.block_on(reconciler.run_once()).unwrap();
+            }
+            let data = reader.join().unwrap().expect("a retry failed a read");
+            assert!(data.starts_with("RELEASE_OK_"), "the mount is not served");
+            assert!(
+                ensure(&new_content, "k2").is_err(),
+                "a mount in use was replaced"
+            );
+            assert!(is_mounted_at(&mountpoint), "a mount in use was removed");
+
+            if open.take().is_none() {
+                nix::mount::umount(&rootfs).unwrap();
+            }
+            if moved_tag {
+                ensure(&new_content, "k2").expect("an unused daemon blocked the new content");
+                assert!(
+                    fs::read_to_string(mountpoint.join("hello.txt"))
+                        .unwrap()
+                        .starts_with("RELEASE_OK_")
+                );
+                runtime
+                    .block_on(supervisor.release(image_ref, "k2"))
+                    .unwrap();
+            } else {
+                runtime.block_on(reconciler.run_once()).unwrap();
+            }
+            assert!(!is_mounted_at(&mountpoint), "an unused mount stayed");
+            assert!(!state.exists());
+            assert!(runtime.block_on(supervisor.active_slugs()).is_empty());
+        }
+    }
+
     /// A shutdown without an fd store stops busy fanotify mounts together, well inside a 30 s
     /// stop timeout, and keeps the record of each mount it could not remove live, so the next
     /// start re-arms it. `NYDUS_E2E_ROOT` is an ext4 dir holding `artifact/stage/bootstrap` and
@@ -6795,6 +7631,12 @@ mod tests {
     /// `artifact/backend/` of a zran image, laid out as an auto-accel sidecar.
     /// With `NYDUS_TAKEOVER_STATE_WITHOUT_BLOB_LIST` set, the successor starts
     /// from the state as releases up to 3.3.0 saved it.
+    /// With `NYDUS_TAKEOVER_CORRUPT_STATE` set, the state cannot be decoded and the
+    /// takeover fails: the successor keeps the group open and denying, so reads
+    /// fail rather than return zeros, until the record rebuild serves the mount.
+    /// With `NYDUS_TAKEOVER_REBUILD_FAILS` set as well, the rebuild fails too (its
+    /// bootstrap is gone): a reader still holding the lazily detached mount keeps
+    /// getting EIO, never zeros.
     /// With `NYDUS_TAKEOVER_REMOVE_BLOB` naming a file of the backend dir (a zran
     /// index blob), the predecessor reads a file before it is killed and the
     /// file is removed before the successor starts, as containerd's garbage
@@ -6847,8 +7689,41 @@ mod tests {
                 // SAFETY: set before anything else in this process reads the environment.
                 unsafe { std::env::set_var("LISTEN_PID", std::process::id().to_string()) };
                 let supervisor = supervisor();
-                assert_eq!(runtime.block_on(supervisor.restore_from_store()), 1);
                 let mountpoint = PathBuf::from(std::env::var("NYDUS_TAKEOVER_MNT").unwrap());
+                if std::env::var_os("NYDUS_TAKEOVER_CORRUPT_STATE").is_some() {
+                    assert_eq!(runtime.block_on(supervisor.restore_from_store()), 0);
+                    // Until the rebuild serves the mount, a read of data never fetched fails
+                    // instead of returning the sparse hole's zeros.
+                    let read = fs::read(mountpoint.join("passwd"));
+                    assert_eq!(
+                        read.as_ref().map_err(|e| e.raw_os_error()).err(),
+                        Some(Some(libc::EIO)),
+                        "a read before the rebuild returned {read:?}"
+                    );
+                    if std::env::var_os("NYDUS_TAKEOVER_REBUILD_FAILS").is_some() {
+                        // A container still reading the mount when its rebuild fails: the
+                        // detach is lazy, so its reads keep reaching the cache files.
+                        let mut held = fs::File::open(mountpoint.join("passwd")).unwrap();
+                        let source = root.join("artifact/stage/bootstrap");
+                        let moved = source.with_extension("gone");
+                        fs::rename(&source, &moved).unwrap();
+                        let rebuilt = runtime.block_on(supervisor.rebuild_from_records());
+                        fs::rename(&moved, &source).unwrap();
+                        assert_eq!(rebuilt, 0, "the rebuild without its bootstrap succeeded");
+                        let read = io::Read::read_to_end(&mut held, &mut Vec::new());
+                        assert_eq!(
+                            read.as_ref().map_err(|e| e.raw_os_error()).err(),
+                            Some(Some(libc::EIO)),
+                            "a read after the failed rebuild returned {read:?}"
+                        );
+                        println!("SUCCESSOR_READ_OK");
+                        let _ = io::Read::read_to_end(&mut io::stdin(), &mut Vec::new());
+                        return;
+                    }
+                    assert_eq!(runtime.block_on(supervisor.rebuild_from_records()), 1);
+                } else {
+                    assert_eq!(runtime.block_on(supervisor.restore_from_store()), 1);
+                }
                 // After a graceful exit the stranded read stays blocked, holding the pages a
                 // read of the same file would wait for; every other file is served.
                 let files: &[&str] = if std::env::var_os("NYDUS_TAKEOVER_GRACEFUL").is_some() {
@@ -6955,6 +7830,10 @@ mod tests {
         if let Some(blob) = std::env::var_os("NYDUS_TAKEOVER_REMOVE_BLOB") {
             fs::remove_file(root.join("artifact/backend").join(blob)).unwrap();
         }
+        // A state the successor cannot decode, as after a rollback across a state change.
+        if std::env::var_os("NYDUS_TAKEOVER_CORRUPT_STATE").is_some() {
+            atomic_write(&supervisor().failover_state_path(&fd_name), b"not a state").unwrap();
+        }
         // An upgrade from a release whose saved state has no blob list.
         if std::env::var_os("NYDUS_TAKEOVER_STATE_WITHOUT_BLOB_LIST").is_some() {
             let state_path = supervisor().failover_state_path(&fd_name);
@@ -7010,12 +7889,19 @@ mod tests {
                 .env("LISTEN_FDS", "1")
                 .env("LISTEN_FDNAMES", &fd_name),
         };
-        // SAFETY: dup2 is async-signal-safe; it hands the fds over as LISTEN_FDS fds 3 and 4.
+        // SAFETY: dup2 and close are async-signal-safe; they hand the fds over as LISTEN_FDS fds
+        // 3 and 4 and close the copies this test received without close-on-exec, so the successor
+        // holds only what systemd would pass it.
         unsafe {
             command.pre_exec(move || {
                 if libc::dup2(raw, 3) < 0 || raw_token.is_some_and(|token| libc::dup2(token, 4) < 0)
                 {
                     return Err(io::Error::last_os_error());
+                }
+                for fd in std::iter::once(raw).chain(raw_token) {
+                    if fd > 4 {
+                        libc::close(fd);
+                    }
                 }
                 Ok(())
             });
@@ -8020,8 +8906,8 @@ mod tests {
         let supervisor = DaemonSupervisor::new(SnapshotterConfig::default());
         let runtime = compio::runtime::Runtime::new().unwrap();
         let inst = test_instance();
+        inst.acquire_holder("k1");
         inst.refcount.store(240, Ordering::SeqCst);
-        inst.holders.lock().unwrap().insert("k1".to_string());
         runtime.block_on(async {
             supervisor
                 .instances
@@ -8030,19 +8916,24 @@ mod tests {
                 .insert("img".to_string(), Arc::new(inst));
         });
 
+        let listed = HashSet::from(["k1".to_string()]);
+        let reconcile = |observed: &HashMap<String, HashSet<String>>| {
+            runtime.block_on(supervisor.reconcile_refcounts(observed, &listed, Instant::now()))
+        };
+
         // Observed {k1, k2} -> clamp 240 -> 2.
         let observed = HashMap::from([(
             "img".to_string(),
             HashSet::from(["k1".to_string(), "k2".to_string()]),
         )]);
-        let report = runtime.block_on(supervisor.reconcile_refcounts(&observed));
+        let report = reconcile(&observed);
         assert_eq!(report.checked, 1);
         assert_eq!(report.clamped, 1);
         assert_eq!(report.corrections[0].before, 240);
         assert_eq!(report.corrections[0].after, 2);
 
         // Observed empty -> floors at tracked holders (1), never below.
-        let report = runtime.block_on(supervisor.reconcile_refcounts(&HashMap::new()));
+        let report = reconcile(&HashMap::new());
         assert_eq!(report.clamped, 1);
         assert_eq!(report.corrections[0].after, 1);
 
@@ -8051,7 +8942,7 @@ mod tests {
             "img".to_string(),
             (1..=5).map(|i| format!("k{i}")).collect::<HashSet<_>>(),
         )]);
-        let report = runtime.block_on(supervisor.reconcile_refcounts(&observed));
+        let report = reconcile(&observed);
         assert_eq!(report.clamped, 0);
     }
 
@@ -8161,8 +9052,10 @@ mod tests {
         assert!(!live.contains(&slug_for("slow")));
     }
 
+    /// A holder is dropped only when a listing begun after its latest acquisition
+    /// lacks its snapshot.
     #[test]
-    fn reconcile_refcounts_prunes_restored_holders_gone_from_the_store() {
+    fn reconcile_refcounts_prunes_holders_gone_from_the_store() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = SnapshotterConfig::default();
         config.snapshotter.root = dir.path().to_path_buf();
@@ -8172,12 +9065,15 @@ mod tests {
             "img",
             dir.path().join("daemons/img/mnt"),
         ));
-        let restored = HashSet::from(["k-gone".to_string(), "k-live".to_string()]);
-        *inst.holders.lock().unwrap() = restored.clone();
-        *inst.restored_holders.lock().unwrap() = restored;
-        inst.refcount.store(2, Ordering::SeqCst);
-        // Acquired by this process: may postdate the store listing.
-        inst.acquire_holder("k-new");
+        let keys = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<HashSet<_>>();
+        let mut record = sample_record(PathBuf::from("/tmp/bootstrap"));
+        record.holder_keys = vec!["restored-gone".to_string(), "restored-live".to_string()];
+        let (refcount, holders) = restored_holder_state(&record);
+        inst.refcount.store(refcount, Ordering::SeqCst);
+        *inst.holders.lock().unwrap() = holders;
+        for key in ["gone", "unstamped", "again"] {
+            inst.acquire_holder(key);
+        }
         runtime.block_on(async {
             supervisor
                 .instances
@@ -8185,27 +9081,20 @@ mod tests {
                 .await
                 .insert("img".to_string(), inst.clone());
         });
+        // Strictly after every acquisition above, whatever the clock's resolution.
+        let acquired = Instant::now();
+        while Instant::now() == acquired {}
 
-        let observed = HashMap::from([("img".to_string(), HashSet::from(["k-live".to_string()]))]);
-        runtime.block_on(supervisor.reconcile_refcounts(&observed));
-        assert_eq!(
-            *inst.holders.lock().unwrap(),
-            HashSet::from(["k-live".to_string(), "k-new".to_string()])
-        );
-        assert_eq!(inst.refcount.load(Ordering::SeqCst), 2);
-
-        runtime.block_on(supervisor.reconcile_refcounts(&HashMap::new()));
-        assert_eq!(
-            *inst.holders.lock().unwrap(),
-            HashSet::from(["k-new".to_string()]),
-            "a live-acquired key is never pruned"
-        );
-        assert_eq!(inst.refcount.load(Ordering::SeqCst), 1);
-        assert!(
-            runtime
-                .block_on(supervisor.active_slugs())
-                .contains(&slug_for("img"))
-        );
+        let listed_at = Instant::now();
+        // Prepared after the listing: one for the first time, one under a key held before.
+        inst.acquire_holder("new");
+        inst.acquire_holder("again");
+        let observed = HashMap::from([("img".to_string(), keys(&["restored-live"]))]);
+        let listed = keys(&["restored-live", "unstamped"]);
+        runtime.block_on(supervisor.reconcile_refcounts(&observed, &listed, listed_at));
+        let held: HashSet<String> = inst.holders.lock().unwrap().keys().cloned().collect();
+        assert_eq!(held, keys(&["restored-live", "unstamped", "new", "again"]));
+        assert_eq!(inst.refcount.load(Ordering::SeqCst), 4);
     }
 
     #[test]
@@ -8224,7 +9113,8 @@ mod tests {
             instances.insert("idle".to_string(), Arc::new(idle));
         });
 
-        runtime.block_on(supervisor.reconcile_refcounts(&HashMap::new()));
+        let listed = HashSet::from(["k1".to_string()]);
+        runtime.block_on(supervisor.reconcile_refcounts(&HashMap::new(), &listed, Instant::now()));
 
         let live = runtime.block_on(supervisor.active_slugs());
         assert!(
@@ -8254,7 +9144,9 @@ mod tests {
 
         let (refcount, holders) = restored_holder_state(&record);
         assert_eq!(refcount, 2);
-        assert_eq!(holders, HashSet::from(["k1".to_string(), "k2".to_string()]));
+        let mut keys: Vec<&str> = holders.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["k1", "k2"]);
 
         // Re-acquiring a restored key (containerd re-issuing Mounts) must not
         // count it twice.
@@ -8269,7 +9161,7 @@ mod tests {
     fn restored_holder_state_keeps_a_zero_refcount() {
         let mut record = sample_record(PathBuf::from("/tmp/bootstrap"));
         record.refcount = 0;
-        assert_eq!(restored_holder_state(&record), (0, HashSet::new()));
+        assert_eq!(restored_holder_state(&record), (0, HashMap::new()));
     }
 
     #[test]
@@ -8279,7 +9171,7 @@ mod tests {
         value.as_object_mut().unwrap().remove("holder_keys");
         let record: DaemonStatusRecord = serde_json::from_value(value).unwrap();
         assert!(record.holder_keys.is_empty());
-        assert_eq!(restored_holder_state(&record), (1, HashSet::new()));
+        assert_eq!(restored_holder_state(&record), (1, HashMap::new()));
     }
 
     /// A parked fd without a live record is reclaimed only when every record was read: a

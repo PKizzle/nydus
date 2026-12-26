@@ -6,6 +6,7 @@
 
 image:
   # Image must bundle: containerd-nydus, nydus-image, nydusify (see deploy/docker/Dockerfile).
+  # ghcr.io/pkizzle/eutykos holds the same images from v3.7.0 on; this name has every release.
   repository: ghcr.io/pkizzle/nydus
   tag: ""            # defaults to .Chart.appVersion (set to the release tag by helm-release.yml)
   pullPolicy: IfNotPresent
@@ -135,6 +136,15 @@ config:
   # (1-3600; unset is 120). Raise it on slow links; on the fanotify path a reader stays
   # blocked in the kernel this long when the backend stalls.
   pendingFillTimeoutSecs: null
+  # Seconds the fanotify path may take to reopen cache files without fanotify events before it
+  # fails with ETIMEDOUT (at least 1; unset is 10). Raise it when opens on the cache filesystem are
+  # slow.
+  reopenTimeoutSecs: null
+  # Time limit of a node-view build, which blocks an image's first fanotify mount: the base
+  # (at least 1 s; unset is 30) plus seconds per MiB of source bootstrap (0 or more; unset is 1). Raise
+  # them on slow storage or for large views.
+  nodeViewTimeoutSecs: null
+  nodeViewTimeoutSecsPerMib: null
   # Ordered fallback chain; the probe picks the first viable driver. fanotify needs kernel >= 6.14
   # and a systemd unit with an fd store (Type=notify, FileDescriptorStoreMax= > 0): available with
   # deploymentMode=hostSystemd; in pod mode the probe always skips it and takes the next driver.
@@ -198,6 +208,8 @@ runtimeClass:
 #                      This is the more isolated / best-practice option.
 #   global-default  -> the CRI GLOBAL default snapshotter is set to nydus (every pull uses it, with
 #                      overlay fallback). This is what SOCI's official docs do. No RuntimeClass used.
+#                      Needs deploymentMode=hostSystemd: after a node reboot containerd could not start
+#                      a snapshotter that runs in a pod, nor any other pod.
 snapshotterMode: runtime-handler
 
 # Optional cluster/namespace-wide default of runtimeClassName via a mutating admission policy.
@@ -211,10 +223,10 @@ defaultRuntimeClass:
   namespaceSelectorLabel: "nydus.dragonflyoss.io/accelerate"
   namespaceSelectorValue: "true"
 
-# --- Optional turnkey containerd config installer (OFF by default; you said config edits are unsafe)
-# When enabled, a privileged init step writes an ADDITIVE proxy_plugins + nydus runtime handler into
-# the host containerd config and restarts it. Supports k3s (config-v3.toml.tmpl) and vanilla
-# containerd (imports drop-in). Review README before enabling.
+# --- Optional turnkey containerd config installer (off by default)
+# When enabled, a privileged init step registers nydus with the host containerd through a drop-in
+# file, checked with the node's own containerd first, and restarts it (autoRestart). `helm uninstall`
+# removes it again through a pre-delete hook (hostSystemd.uninstall.image). Review README first.
 containerd:
   install:
     enable: false
@@ -223,12 +235,14 @@ containerd:
     # Bottlerocket / EKS-managed / GKE / AKS are detected as NOT installable -> the init prints
     # manual guidance and exits 0 (no crash-loop).
     runtime: auto
-    # Override the auto-detected target template/file (leave empty to auto-derive per distro).
+    # Host paths; leave empty to auto-derive per distro. The templates are only written on k3s and
+    # RKE2 releases whose generated config does not import config-v3.toml.d.
     k3sTemplatePath: ""        # default /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl
     rke2TemplatePath: ""       # default /var/lib/rancher/rke2/agent/etc/containerd/config-v3.toml.tmpl
-    containerdConfigPath: ""   # default /etc/containerd/config.toml
+    containerdConfigPath: ""   # default /etc/containerd/config.toml; must be below /etc
     # Restart the runtime after writing config. SAFETY: off by default (writes config, prints the
-    # restart command). Set autoRestart=true to have the init restart it via nsenter to host PID 1.
+    # restart command). Set autoRestart=true to have the init restart it via nsenter to host PID 1
+    # when the config changed; never in global-default mode.
     autoRestart: false
     # systemd unit to restart; empty -> auto-derive per distro (k3s/k3s-agent, rke2-*, containerd).
     restartUnit: ""

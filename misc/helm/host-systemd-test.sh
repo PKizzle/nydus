@@ -155,6 +155,14 @@ check "readiness probe" installer probe ready
 out=$(docker exec -e SRC_BIN_DIR=/src/bin -e SRC_CONFIG=/src/config.toml -e SRC_UNIT=/src/$UNIT \
   "$NAME" timeout 5 sh /src/host-systemd.sh run 2>&1 || true)
 check "run shows the unit's journal" grep -q "driver probe result" <<< "$out"
+# Like the pod, with a mount namespace of its own: exec probes join the one `run` is in.
+# shellcheck disable=SC2016 # expands inside the node
+check "run stays in the pod's mount namespace, where the probes find the script" \
+  docker exec -e SRC_BIN_DIR=/src/bin -e SRC_CONFIG=/src/config.toml -e SRC_UNIT=/src/$UNIT "$NAME" sh -c '
+    unshare -m sh /src/host-systemd.sh run > /tmp/run.log 2>&1 & pid=$!
+    timeout 30 sh -c "until grep -q \"driver probe result\" /tmp/run.log; do sleep 1; done" &&
+      [ "$(readlink /proc/$pid/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" ]
+    rc=$?; kill $pid; exit $rc'
 node systemctl stop $UNIT
 if installer probe > /dev/null 2>&1; then fail "liveness passed with the unit stopped"; else pass "liveness fails with the unit stopped"; fi
 installer install > /dev/null

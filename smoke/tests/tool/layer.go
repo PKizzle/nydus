@@ -119,7 +119,7 @@ func (l *Layer) Pack(t *testing.T, packOption converter.PackOption, blobDir stri
 	defer func() {
 		_ = ociTar.Close()
 	}()
-	l.recordFileTree(t)
+	l.RecordFileTree(t)
 
 	// Pack OCI tar to nydus native blob
 	blob, err := os.CreateTemp(blobDir, "blob-")
@@ -143,7 +143,7 @@ func (l *Layer) Pack(t *testing.T, packOption converter.PackOption, blobDir stri
 }
 
 func (l *Layer) PackWithAttributes(t *testing.T, packOption converter.PackOption, blobDir, sourceDir string) (digest.Digest, digest.Digest) {
-	l.recordFileTree(t)
+	l.RecordFileTree(t)
 
 	blob, err := os.CreateTemp(blobDir, "blob-")
 	require.NoError(t, err)
@@ -182,7 +182,7 @@ func (l *Layer) PackRef(t *testing.T, ctx Context, blobDir string, compress bool
 	defer func() {
 		_ = ociTar.Close()
 	}()
-	l.recordFileTree(t)
+	l.RecordFileTree(t)
 
 	var ociBlobReader io.ReadCloser
 	if compress {
@@ -270,7 +270,7 @@ func (l *Layer) Overlay(_ *testing.T, upper *Layer) *Layer {
 	return l
 }
 
-func (l *Layer) recordFileTree(t *testing.T) {
+func (l *Layer) RecordFileTree(t *testing.T) {
 	l.FileTree = map[string]*File{}
 	err := filepath.Walk(l.workDir, func(path string, _ os.FileInfo, _ error) error {
 		targetPath := l.TargetPath(t, path)

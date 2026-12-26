@@ -29,7 +29,9 @@ use crate::cache::parse_duration;
 use crate::config::SnapshotterConfig;
 use crate::daemon::auth::resolve_auth;
 use crate::daemon::image_ref::{ImageRef, parse_image_ref};
+use crate::overlay::ChainError;
 use crate::source::trust::{self, TrustError};
+use crate::source::unsupported_fs_version;
 use anyhow::{Context, Result, anyhow, bail};
 use registry_client::{RegistryClient, RegistryClientOptions, RegistryError};
 use serde::Deserialize;
@@ -629,7 +631,8 @@ fn write_bootstrap(dir: &Path, digest: &str, bytes: &[u8]) -> Result<PathBuf> {
 /// (`info.referrer_subject` set) must name the prepared image as its subject
 /// and carry a signature the trust policy accepts. In every case each blob the
 /// bootstrap reads must be listed in that manifest. A refusal is returned as a
-/// [`TrustError`] in the chain.
+/// [`TrustError`] in the chain, a bootstrap in an unsupported format as a
+/// [`ChainError::UnsupportedFormat`].
 pub async fn materialize_bootstrap(
     image_ref: &str,
     info: &ReferrerInfo,
@@ -669,9 +672,16 @@ pub async fn materialize_bootstrap(
         .await?;
     }
 
-    let layer_digest = bootstrap_layer_of(&manifest.layers)
-        .map(|desc| desc.digest.clone())
+    let layer = bootstrap_layer_of(&manifest.layers)
         .ok_or_else(|| anyhow!("nydus manifest {manifest_digest} has no bootstrap layer"))?;
+    if let Some(version) = unsupported_fs_version(&layer.annotations) {
+        return Err(ChainError::UnsupportedFormat {
+            layer: layer.digest.clone(),
+            version: version.to_string(),
+        }
+        .into());
+    }
+    let layer_digest = layer.digest.clone();
     trust::validate_digest(&layer_digest)?;
     let path = match cached_bootstrap(&dir, &layer_digest) {
         Some(path) => path,

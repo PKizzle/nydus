@@ -26,6 +26,59 @@ const SNAPSHOT_DURATION_BUCKETS_MS: [f64; 14] = [
 /// containerd call, so these must be loud, not just a histogram bucket.
 const SLOW_OPERATION_THRESHOLD: Duration = Duration::from_secs(1);
 
+/// Background work whose CPU time is counted by `snapshotter_task_cpu_seconds_total`.
+#[derive(Clone, Copy, Debug)]
+pub enum CpuTask {
+    /// `nydus-image create`: the conversion of one layer.
+    Create,
+    /// `nydus-image merge`.
+    Merge,
+    /// `nydus-image node-view`.
+    NodeView,
+    /// Reconciliation passes: their share of the reactor thread and their blocking work.
+    Reconcile,
+}
+
+const CPU_TASKS: [(CpuTask, &str); 4] = [
+    (CpuTask::Create, "create"),
+    (CpuTask::Merge, "merge"),
+    (CpuTask::NodeView, "node_view"),
+    (CpuTask::Reconcile, "reconcile"),
+];
+/// By `CpuTask as usize`.
+static CPU_TASK_NANOS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+impl CpuTask {
+    pub fn record(self, cpu: Duration) {
+        CPU_TASK_NANOS[self as usize].fetch_add(cpu.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// CPU seconds counted so far.
+    pub fn seconds(self) -> f64 {
+        CPU_TASK_NANOS[self as usize].load(Ordering::Relaxed) as f64 / 1e9
+    }
+
+    /// Run `f`, counting the CPU time this thread spends in it.
+    pub fn measure<T>(self, f: impl FnOnce() -> T) -> T {
+        let before = thread_cpu_time();
+        let result = f();
+        self.record(thread_cpu_time().saturating_sub(before));
+        result
+    }
+}
+
+/// CPU time the calling thread has used.
+fn thread_cpu_time() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec to write to. The clock always exists, so the call
+    // cannot fail.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
 #[derive(Debug)]
 pub struct SnapshotterMetrics {
     started_at: Instant,
@@ -49,6 +102,8 @@ pub struct SnapshotterMetrics {
     /// `auto-accel/<slug>` stage dirs the reconciler removed, and their allocated bytes.
     accel_dirs_removed_total: AtomicU64,
     accel_dir_bytes_removed_total: AtomicU64,
+    /// Bytes on disk by category, each as of the last slow reconciler pass that measured it.
+    disk_bytes: Mutex<BTreeMap<&'static str, u64>>,
     /// Snapshot removals where the owning daemon could not be resolved due to
     /// an error (store stat / meta-chain walk failed): each one is a refcount
     /// release that never happened. The reconciler's clamp pass repairs the
@@ -116,6 +171,7 @@ impl SnapshotterMetrics {
             live_accel_blobs: Mutex::new(None),
             accel_dirs_removed_total: AtomicU64::new(0),
             accel_dir_bytes_removed_total: AtomicU64::new(0),
+            disk_bytes: Mutex::new(BTreeMap::new()),
             daemon_release_missing_total: AtomicU64::new(0),
             ambiguous_chain_total: AtomicU64::new(0),
             unapplied_chain_refused_total: AtomicU64::new(0),
@@ -185,6 +241,14 @@ impl SnapshotterMetrics {
             .fetch_add(1, Ordering::Relaxed);
         self.accel_dir_bytes_removed_total
             .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Record the `bytes` on disk of `category` (see [`crate::recon`]). Feeds the
+    /// `snapshotter_disk_bytes` gauge.
+    pub fn set_disk_bytes(&self, category: &'static str, bytes: u64) {
+        if let Ok(mut disk) = self.disk_bytes.lock() {
+            disk.insert(category, bytes);
+        }
     }
 
     pub fn start_snapshot_operation(
@@ -276,8 +340,19 @@ impl SnapshotterMetrics {
         self.render_release_missing(&mut out);
         self.render_ambiguous_chain(&mut out);
         self.render_auto_zran(&mut out);
+        self.render_disk_bytes(&mut out);
+        render_task_cpu(&mut out);
+        #[cfg(target_os = "linux")]
+        {
+            render_resident_memory(&mut out, Path::new("/proc/self/status"));
+            if let Ok(dir) = crate::cgroup::own_cgroup_dir() {
+                render_cgroup_memory(&mut out, &dir);
+            }
+        }
         render_containerd_reachable(&mut out, crate::containerd_grpc::containerd_reachable());
         render_cgroup_pressure(&mut out, Path::new("/"));
+        #[cfg(target_os = "linux")]
+        render_fanotify_responses(&mut out, nydus_service::fanotify::response_counts());
         out
     }
 
@@ -323,6 +398,7 @@ impl SnapshotterMetrics {
                 value,
             );
         }
+        render_conversion_seconds(out);
     }
 
     fn render_release_missing(&self, out: &mut String) {
@@ -446,6 +522,29 @@ impl SnapshotterMetrics {
         );
     }
 
+    fn render_disk_bytes(&self, out: &mut String) {
+        let disk = match self.disk_bytes.lock() {
+            Ok(disk) => disk.clone(),
+            Err(_) => return,
+        };
+        if disk.is_empty() {
+            return;
+        }
+        push_help_gauge(
+            out,
+            "snapshotter_disk_bytes",
+            "Bytes on disk by category, as of the last slow reconciler pass: cache, stages, accel_stages, conversions, sidecars (in containerd's content store) and snapshots (apparent size).",
+        );
+        for (category, bytes) in disk {
+            push_labeled_metric(
+                out,
+                "snapshotter_disk_bytes",
+                &[(category, "category")],
+                bytes,
+            );
+        }
+    }
+
     fn render_snapshot_operations(&self, out: &mut String) {
         let operations = match self.snapshot_operations.lock() {
             Ok(operations) => operations.clone(),
@@ -557,6 +656,13 @@ impl SnapshotterMetrics {
             "snapshotter_cpu_system_time_seconds",
             process.cpu_system_seconds,
         );
+        out.push_str("# HELP snapshotter_reactor_cpu_seconds_total CPU time of the main thread, which runs the gRPC, sysctl and reconciler tasks; part of the snapshotter's CPU time.\n");
+        out.push_str("# TYPE snapshotter_reactor_cpu_seconds_total counter\n");
+        push_metric_f64(
+            out,
+            "snapshotter_reactor_cpu_seconds_total",
+            process.cpu_reactor_seconds,
+        );
         push_help_gauge(
             out,
             "snapshotter_cpu_usage_percentage",
@@ -642,11 +748,13 @@ struct ProcessMetrics {
     rss_kib: u64,
     cpu_user_seconds: f64,
     cpu_system_seconds: f64,
+    cpu_reactor_seconds: f64,
 }
 
 impl ProcessMetrics {
     fn collect(run_time: Duration) -> Self {
-        let (rss_kib, cpu_user_seconds, cpu_system_seconds) = platform_process_metrics();
+        let (rss_kib, cpu_user_seconds, cpu_system_seconds, cpu_reactor_seconds) =
+            platform_process_metrics();
         Self {
             run_time_seconds: run_time.as_secs_f64(),
             fd_count: count_dir_entries("/proc/self/fd"),
@@ -654,19 +762,22 @@ impl ProcessMetrics {
             rss_kib,
             cpu_user_seconds,
             cpu_system_seconds,
+            cpu_reactor_seconds,
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn platform_process_metrics() -> (u64, f64, f64) {
-    let (user, system) = linux_cpu_seconds();
-    (linux_rss_kib(), user, system)
+fn platform_process_metrics() -> (u64, f64, f64, f64) {
+    let (user, system) = linux_cpu_seconds("/proc/self/stat");
+    let main_thread = format!("/proc/self/task/{}/stat", std::process::id());
+    let (reactor_user, reactor_system) = linux_cpu_seconds(&main_thread);
+    (linux_rss_kib(), user, system, reactor_user + reactor_system)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn platform_process_metrics() -> (u64, f64, f64) {
-    (0, 0.0, 0.0)
+fn platform_process_metrics() -> (u64, f64, f64, f64) {
+    (0, 0.0, 0.0, 0.0)
 }
 
 #[cfg(target_os = "linux")]
@@ -685,8 +796,8 @@ fn linux_rss_kib() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_cpu_seconds() -> (f64, f64) {
-    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
+fn linux_cpu_seconds(stat_path: &str) -> (f64, f64) {
+    let Ok(stat) = std::fs::read_to_string(stat_path) else {
         return (0.0, 0.0);
     };
     let Some(close) = stat.rfind(')') else {
@@ -793,6 +904,96 @@ fn render_cgroup_pressure(out: &mut String, root: &Path) {
     }
 }
 
+fn render_task_cpu(out: &mut String) {
+    let name = "snapshotter_task_cpu_seconds_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} CPU time of background work: the nydus-image subprocesses create, merge and node_view, counted when they exit, and the reconcile passes.\n# TYPE {name} counter"
+    );
+    for (task, label) in CPU_TASKS {
+        push_labeled_metric_f64(out, name, &[(label, "task")], task.seconds());
+    }
+}
+
+/// The number after `key` in a kernel file of `key value` lines.
+#[cfg(any(target_os = "linux", test))]
+fn keyed_value(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next() == Some(key)).then(|| fields.next()?.parse().ok())?
+    })
+}
+
+/// The process's resident memory by kind, from `/proc/self/status`.
+#[cfg(any(target_os = "linux", test))]
+fn render_resident_memory(out: &mut String, status: &Path) {
+    let Ok(text) = std::fs::read_to_string(status) else {
+        return;
+    };
+    let name = "snapshotter_resident_memory_bytes";
+    push_help_gauge(
+        out,
+        name,
+        "Resident memory of the snapshotter process: anon (heap and stacks) or file (mapped files, such as blob metadata and chunk maps).",
+    );
+    for (key, kind) in [("RssAnon:", "anon"), ("RssFile:", "file")] {
+        if let Some(kib) = keyed_value(&text, key) {
+            push_labeled_metric(out, name, &[(kind, "type")], kib * 1024);
+        }
+    }
+}
+
+/// Memory charged to the snapshotter's own cgroup `dir`, which `memory.high` limits as a whole,
+/// and how often that limit was hit. Files that do not exist (cgroup v1) are skipped.
+#[cfg(any(target_os = "linux", test))]
+fn render_cgroup_memory(out: &mut String, dir: &Path) {
+    if let Ok(stat) = std::fs::read_to_string(dir.join("memory.stat")) {
+        let name = "snapshotter_cgroup_memory_bytes";
+        push_help_gauge(
+            out,
+            name,
+            "Memory charged to the snapshotter's cgroup, subprocesses included: anon, file (page cache) or kernel.",
+        );
+        for kind in ["anon", "file", "kernel"] {
+            if let Some(bytes) = keyed_value(&stat, kind) {
+                push_labeled_metric(out, name, &[(kind, "type")], bytes);
+            }
+        }
+    }
+    if let Ok(events) = std::fs::read_to_string(dir.join("memory.events")) {
+        let name = "snapshotter_cgroup_memory_events_total";
+        let _ = writeln!(
+            out,
+            "# HELP {name} Times the snapshotter's cgroup was throttled over memory.high (high), was about to exceed memory.max (max), or had a process OOM-killed (oom_kill).\n# TYPE {name} counter"
+        );
+        for event in ["high", "max", "oom_kill"] {
+            if let Some(count) = keyed_value(&events, event) {
+                push_labeled_metric(out, name, &[(event, "event")], count);
+            }
+        }
+    }
+}
+
+/// Conversion wall times: per `nydus-image` step, and per completed job.
+fn render_conversion_seconds(out: &mut String) {
+    let name = "snapshotter_auto_zran_step_seconds";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Wall time of each nydus-image conversion subprocess: create (one layer) or merge.\n# TYPE {name} histogram"
+    );
+    for (step, histogram) in crate::local_accel::step_seconds() {
+        histogram.render(out, name, &[("step", step)]);
+    }
+    let name = "snapshotter_auto_zran_conversion_seconds";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Wall time of conversion jobs that converted the image (not those that found a sidecar), from their start (after any wait for a peer's sidecar) to the upload, by stage.\n# TYPE {name} histogram"
+    );
+    for (stage, histogram) in crate::auto_zran::conversion_seconds() {
+        histogram.render(out, name, &[("stage", stage)]);
+    }
+}
+
 fn render_containerd_reachable(out: &mut String, reachable: Option<bool>) {
     if let Some(reachable) = reachable {
         push_help_gauge(
@@ -801,6 +1002,37 @@ fn render_containerd_reachable(out: &mut String, reachable: Option<bool>) {
             "Whether the latest call to containerd reached it (1) or could not connect (0).",
         );
         push_metric(out, "snapshotter_containerd_reachable", reachable as u64);
+    }
+}
+
+/// Render the fanotify permission responses of every daemon this process ran, summed per slug (the
+/// directory above its mountpoint). Series that are still zero are left out.
+#[cfg(target_os = "linux")]
+fn render_fanotify_responses(out: &mut String, rows: Vec<nydus_service::fanotify::ResponseCount>) {
+    const NAME: &str = "nydus_snapshotter_fanotify_responses_total";
+    let mut by_slug: BTreeMap<(String, &str, &str), u64> = BTreeMap::new();
+    for (mountpoint, verdict, errno, count) in rows {
+        let slug = mountpoint
+            .parent()
+            .and_then(Path::file_name)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        *by_slug.entry((slug, verdict, errno)).or_default() += count;
+    }
+    let _ = writeln!(
+        out,
+        "# HELP {NAME} Fanotify pre-content events answered, by daemon slug, verdict (allow; deny; deny_failed, by a failed handler or takeover) and errno of a denial."
+    );
+    let _ = writeln!(out, "# TYPE {NAME} counter");
+    for ((slug, verdict, errno), count) in by_slug {
+        if count > 0 {
+            push_labeled_metric(
+                out,
+                NAME,
+                &[(&slug, "slug"), (verdict, "verdict"), (errno, "errno")],
+                count,
+            );
+        }
     }
 }
 
@@ -980,6 +1212,60 @@ mod tests {
         assert!(empty.is_empty());
     }
 
+    #[test]
+    fn resource_metrics_are_rendered_by_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = dir.path().join("status");
+        std::fs::write(
+            &status,
+            "VmRSS:\t   60 kB\nRssAnon:\t      48 kB\nRssFile:\t      12 kB\n",
+        )
+        .unwrap();
+        // `file_mapped` must not be taken for `file`, nor `oom` for `oom_kill`.
+        std::fs::write(
+            dir.path().join("memory.stat"),
+            "anon 100\nfile_mapped 7\nfile 200\nkernel 300\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("memory.events"),
+            "low 9\nhigh 5\nmax 1\noom 8\noom_kill 2\n",
+        )
+        .unwrap();
+        let mut out = String::new();
+        render_resident_memory(&mut out, &status);
+        render_cgroup_memory(&mut out, dir.path());
+        let samples: Vec<_> = out.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(
+            samples,
+            [
+                "snapshotter_resident_memory_bytes{type=\"anon\"} 49152",
+                "snapshotter_resident_memory_bytes{type=\"file\"} 12288",
+                "snapshotter_cgroup_memory_bytes{type=\"anon\"} 100",
+                "snapshotter_cgroup_memory_bytes{type=\"file\"} 200",
+                "snapshotter_cgroup_memory_bytes{type=\"kernel\"} 300",
+                "snapshotter_cgroup_memory_events_total{event=\"high\"} 5",
+                "snapshotter_cgroup_memory_events_total{event=\"max\"} 1",
+                "snapshotter_cgroup_memory_events_total{event=\"oom_kill\"} 2",
+            ]
+        );
+        let mut out = String::new();
+        render_cgroup_memory(&mut out, &dir.path().join("missing"));
+        assert!(out.is_empty());
+
+        let metrics = SnapshotterMetrics::new();
+        let body = metrics.render_prometheus(CacheMetricSnapshot::default());
+        assert!(!body.contains("snapshotter_disk_bytes"));
+        for (_, task) in CPU_TASKS {
+            assert!(body.contains(&format!(
+                "snapshotter_task_cpu_seconds_total{{task=\"{task}\"}} "
+            )));
+        }
+        metrics.set_disk_bytes("stages", 4096);
+        let body = metrics.render_prometheus(CacheMetricSnapshot::default());
+        assert!(body.contains("snapshotter_disk_bytes{category=\"stages\"} 4096\n"));
+    }
+
     /// Tripwire: `snapshotter_cgroup_pressure_seconds_total` collects data for one decision and
     /// must not outlive it unnoticed.
     #[test]
@@ -995,6 +1281,67 @@ mod tests {
         );
     }
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fanotify_responses_are_summed_per_slug_without_zero_series() {
+        let mnt = |slug: &str| std::path::PathBuf::from(format!("/r/daemons/{slug}/mnt"));
+        let mut out = String::new();
+        render_fanotify_responses(
+            &mut out,
+            vec![
+                (mnt("a"), "allow", "", 5),
+                (mnt("a"), "deny", "EIO", 2),
+                (mnt("a"), "deny", "ENOSPC", 0),
+                // Two mountpoints under one slug are summed.
+                (mnt("a"), "deny", "EIO", 1),
+                (mnt("b"), "deny_failed", "EIO", 7),
+            ],
+        );
+        assert!(out.contains("# TYPE nydus_snapshotter_fanotify_responses_total counter"));
+        assert!(out.contains(
+            r#"nydus_snapshotter_fanotify_responses_total{slug="a",verdict="allow",errno=""} 5"#
+        ));
+        assert!(out.contains(
+            r#"nydus_snapshotter_fanotify_responses_total{slug="a",verdict="deny",errno="EIO"} 3"#
+        ));
+        assert!(out.contains(
+            r#"nydus_snapshotter_fanotify_responses_total{slug="b",verdict="deny_failed",errno="EIO"} 7"#
+        ));
+        assert!(!out.contains("ENOSPC"));
+    }
+
+    #[test]
+    fn conversion_step_and_job_seconds_are_exported() {
+        let mut out = String::new();
+        render_conversion_seconds(&mut out);
+        for (name, label) in [
+            ("snapshotter_auto_zran_step_seconds", "step=\"create\""),
+            ("snapshotter_auto_zran_step_seconds", "step=\"merge\""),
+            ("snapshotter_auto_zran_conversion_seconds", "stage=\"base\""),
+            (
+                "snapshotter_auto_zran_conversion_seconds",
+                "stage=\"optimize\"",
+            ),
+        ] {
+            assert!(
+                out.contains(&format!("# TYPE {name} histogram\n")),
+                "{name}"
+            );
+            assert!(
+                out.contains(&format!("{name}_bucket{{{label},le=\"1\"}} ")),
+                "{name} {label}"
+            );
+            assert!(
+                out.contains(&format!("{name}_bucket{{{label},le=\"1800\"}} ")),
+                "{name} {label}"
+            );
+            assert!(
+                out.contains(&format!("{name}_count{{{label}}} ")),
+                "{name} {label}"
+            );
+        }
+    }
 
     #[test]
     fn tcp_metrics_body_reuses_render_prometheus() {

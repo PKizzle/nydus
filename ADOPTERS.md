@@ -1,7 +1,9 @@
 ## CNCF Dragonfly Nydus Adopters
 
+This list comes from the upstream [Nydus](https://github.com/dragonflyoss/nydus) project, of which Eutykos is a fork. It names adopters of Nydus.
+
 A non-exhaustive list of Nydus adopters is provided below.
-Please kindly share your experience about Nydus with us and help us to improve Nydus ❤️.
+Please share your experience with Nydus with the upstream project.
 
 **_[Alibaba Cloud](https://www.alibabacloud.com)_** - Aliyun serverless image pull time drops from 20 seconds to 0.8s seconds.
 

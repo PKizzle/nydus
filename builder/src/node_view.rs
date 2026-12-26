@@ -50,6 +50,9 @@ pub struct NodeView {
 /// Fails, leaving `target` in no defined state, for a v5, tarfs or encrypted source, for one the
 /// builder cannot lay out at 4 KiB blocks, or for a view whose device table is not what the
 /// kernel reads. The caller then serves the source as it is, without sharing.
+///
+/// A change to the view this writes must bump `kernel_layout::NODE_VIEW_FORMAT`; the
+/// `node_view_golden` test fails until it is.
 pub fn build_node_view(source: &Path, target: &Path, config: Arc<ConfigV2>) -> Result<NodeView> {
     let (rs, _) = RafsSuper::load_from_file(source, config.clone(), false)
         .with_context(|| format!("failed to load bootstrap {}", source.display()))?;
@@ -68,24 +71,12 @@ pub fn build_node_view(source: &Path, target: &Path, config: Arc<ConfigV2>) -> R
     }
 
     // The fingerprints are computed from the view as written, so a first pass lays it out
-    // without any; the second adds them, which moves inodes but no chunk.
+    // without any; the second adds them, which moves inodes but no chunk. The view is not
+    // checked here: whoever mounts it runs `kernel_layout::check_node_view` on its own copy,
+    // which recomputes the fingerprints from the final layout and refuses any other.
     dump_view(&rs, target, &HashMap::new())?;
-    let (regular_files, fingerprints) = node_fingerprints(target, config.clone())?;
+    let (regular_files, fingerprints) = node_fingerprints(target, config)?;
     dump_view(&rs, target, &fingerprints)?;
-    let (view, _) = RafsSuper::load_from_file(target, config, false)
-        .with_context(|| format!("failed to load the node view {}", target.display()))?;
-    let (_, written) = kernel_layout::node_fingerprints(&view, target)?;
-    ensure!(
-        written == fingerprints,
-        "the fingerprinted view of {} reads differently from its plain layout",
-        source.display()
-    );
-    kernel_layout::check_node_view(&view, target).with_context(|| {
-        format!(
-            "the node view of {} stores other fingerprints",
-            source.display()
-        )
-    })?;
     Ok(NodeView {
         regular_files,
         fingerprinted: fingerprints.len(),
@@ -209,6 +200,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let target = dir.path().join("view");
         let view = build_node_view(source, &target, crate::test_config()).unwrap();
+        // What the snapshotter checks before it mounts a view: the builder must pass it.
+        kernel_layout::check_node_view(&load(&target), &target).unwrap();
         (target, view, dir)
     }
 
@@ -459,6 +452,7 @@ mod tests {
 
         let target = dir.path().join("view");
         build_node_view(&source, &target, crate::test_config()).unwrap();
+        kernel_layout::check_node_view(&load(&target), &target).unwrap();
         let fps = fingerprints(&target);
         assert!(!fps.contains_key(Path::new("/f")), "{fps:?}");
         assert!(!fps.contains_key(Path::new("/g")), "{fps:?}");
@@ -466,6 +460,36 @@ mod tests {
     }
 
     /// A 16 KiB-block image becomes a 4 KiB-block view the kernel reads exactly.
+    /// The view of a fixture, byte for byte, under the current
+    /// [`NODE_VIEW_FORMAT`](kernel_layout::NODE_VIEW_FORMAT). Snapshotters keep mounting staged
+    /// views of the same format, so a change to what the builder writes must bump the format;
+    /// this fails until it is. After the bump, pin the new digest here and replace
+    /// `tests/texture/bootstrap/rafs-v6-2.2.view` with the new view.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
+    fn node_view_golden() {
+        use sha2::Digest as _;
+
+        let texture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/texture/bootstrap");
+        let (view, _, _dir) = view_of(&texture.join("rafs-v6-2.2.boot"));
+        let bytes = std::fs::read(&view).unwrap();
+        assert_eq!(
+            (
+                kernel_layout::NODE_VIEW_FORMAT,
+                hex::encode(sha2::Sha256::digest(&bytes))
+            ),
+            (
+                1,
+                "f0fe414627a30ef1cb91691d4c87abe32d7bf137fa9bbf7b5f85bcec8b6dd40d".to_string()
+            ),
+            "the node view changed: bump NODE_VIEW_FORMAT"
+        );
+        assert!(
+            std::fs::read(texture.join("rafs-v6-2.2.view")).unwrap() == bytes,
+            "tests/texture/bootstrap/rafs-v6-2.2.view is not the view of the fixture"
+        );
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
     fn a_16k_block_source_gets_an_exact_4k_view() {

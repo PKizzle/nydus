@@ -16,6 +16,7 @@
 //! layer, which [`ZstdStreamCursor`] serves by decoding forward.
 
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
@@ -343,6 +344,18 @@ pub fn decompress_context(input: &[u8], output: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
+static CURSOR_RESTARTS: AtomicU64 = AtomicU64::new(0);
+static CURSOR_SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// [`ZstdStreamCursor`] totals of this process: reads behind the cursor's position in its own
+/// context, which decode that context again from its start, and decompressed bytes decoded only to reach a read's offset.
+pub fn stream_cursor_counters() -> (u64, u64) {
+    (
+        CURSOR_RESTARTS.load(Ordering::Relaxed),
+        CURSOR_SKIPPED_BYTES.load(Ordering::Relaxed),
+    )
+}
+
 /// A forward-only decoding position inside one zstd context, for contexts too large to decode
 /// in memory at once. Reads at or after the position continue from it; earlier reads restart
 /// at the context start.
@@ -400,6 +413,9 @@ impl ZstdStreamCursor {
             .as_ref()
             .is_some_and(|c| c.ctx_in_offset == ctx.in_offset && c.out_pos <= offset);
         if !reusable {
+            if Self::is_restart(cursor.as_ref(), ctx, offset) {
+                CURSOR_RESTARTS.fetch_add(1, Ordering::Relaxed);
+            }
             *cursor = Some(Self::new(ctx)?);
         }
         let this = cursor.as_mut().unwrap();
@@ -409,6 +425,12 @@ impl ZstdStreamCursor {
             *cursor = None;
         }
         result
+    }
+
+    /// Whether reading `ctx` at `offset` decodes `cursor`'s context again from its start: a read
+    /// behind its position. Moving on to another context is not one.
+    fn is_restart(cursor: Option<&Self>, ctx: &ZranContext, offset: u64) -> bool {
+        cursor.is_some_and(|c| c.ctx_in_offset == ctx.in_offset && c.out_pos > offset)
     }
 
     fn read_forward(
@@ -422,6 +444,9 @@ impl ZstdStreamCursor {
         while skipped.is_ok() && self.out_pos < offset {
             let want = ((offset - self.out_pos) as usize).min(scratch.len());
             skipped = self.decode_into(&mut scratch[..want], read_at);
+            if skipped.is_ok() {
+                CURSOR_SKIPPED_BYTES.fetch_add(want as u64, Ordering::Relaxed);
+            }
         }
         self.scratch = scratch;
         skipped?;
@@ -616,6 +641,7 @@ mod tests {
             io::Result::Ok(n)
         };
 
+        let (restarts, skipped) = stream_cursor_counters();
         let mut cursor = None;
         let mut buf = vec![0u8; 4096];
         for offset in [2 * 1024 * 1024, 2 * 1024 * 1024 + 4096, 100, 2_500_000] {
@@ -625,11 +651,54 @@ mod tests {
         // Forward reads reuse the decoder: the first two reads fetch the input once, the
         // backward read restarts at the context start.
         assert!(reads.get() < 3 * stream.len() as u64);
+        // Other tests decode concurrently, so the totals grow at least by this test's share:
+        // one restart, and the bytes decoded only to reach 2 MiB, 100 and 2_500_000.
+        let (restarts_now, skipped_now) = stream_cursor_counters();
+        assert!(restarts_now > restarts);
+        assert!(skipped_now - skipped >= 2 * 1024 * 1024 + 100 + (2_500_000 - 4196));
 
         let mut past_end = vec![0u8; 4096];
         let end = plain.len() as u64 - 100;
         assert!(ZstdStreamCursor::read(&mut cursor, &ctx, end, &mut past_end, read_at).is_err());
         assert!(cursor.is_none(), "a failed read drops the decoder state");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zstd library")]
+    fn moving_on_to_the_next_context_is_not_a_restart() {
+        let (a, b) = (pattern(64 * 1024, 1), pattern(64 * 1024, 2));
+        let (fa, fb) = (frame(&a), frame(&b));
+        let stream = [fa.clone(), fb.clone()].concat();
+        let ctx = |in_offset: usize, in_len: usize, out_len: usize| ZranContext {
+            in_offset: in_offset as u64,
+            out_offset: 0,
+            in_len: in_len as u32,
+            out_len: out_len as u32,
+            ctx_byte: 0,
+            ctx_bits: 0,
+            dict: Vec::new(),
+        };
+        let (ctx_a, ctx_b) = (ctx(0, fa.len(), a.len()), ctx(fa.len(), fb.len(), b.len()));
+        let read_at = |buf: &mut [u8], off: u64| {
+            let off = off as usize;
+            let n = buf.len().min(stream.len() - off);
+            buf[..n].copy_from_slice(&stream[off..off + n]);
+            io::Result::Ok(n)
+        };
+        let mut cursor = None;
+        let mut tail = vec![0u8; 4096];
+        let end = (a.len() - tail.len()) as u64;
+        ZstdStreamCursor::read(&mut cursor, &ctx_a, end, &mut tail, read_at).unwrap();
+        // A sequential read goes on at the start of the next frame: nothing is decoded again.
+        assert!(!ZstdStreamCursor::is_restart(cursor.as_ref(), &ctx_b, 0));
+        // A read behind the position in the same frame decodes it again from its start.
+        assert!(ZstdStreamCursor::is_restart(cursor.as_ref(), &ctx_a, 0));
+        assert!(!ZstdStreamCursor::is_restart(
+            cursor.as_ref(),
+            &ctx_a,
+            end + 4096
+        ));
+        assert!(!ZstdStreamCursor::is_restart(None, &ctx_a, 0));
     }
 
     #[test]

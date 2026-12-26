@@ -70,17 +70,11 @@ jobs:
         # "cannot overwrite directory './nydusify' with non-directory".
         stage=release-artifacts
         mkdir -p "$stage"
-        for b in nydusd nydus-image nydusctl nydusify; do
-          sudo mv "target/$RUST_TARGET/release/$b" "$stage/$b"
-        done
-        # Snapshotter binaries (built by `make static-release` --workspace):
-        # containerd-nydus is the product; nydus-migrate carries the manual
+        # containerd-nydus is the snapshotter; nydus-migrate carries the manual
         # reconcile-snapshots/repair-labels subcommands operators need;
-        # nydus-credential-bridge is its deployment companion. Guarded so a
-        # target that ever drops one of them degrades the tarball, not the
-        # release.
-        for b in containerd-nydus nydus-migrate nydus-credential-bridge; do
-          [ -f "target/$RUST_TARGET/release/$b" ] && sudo mv "target/$RUST_TARGET/release/$b" "$stage/$b" || true
+        # nydus-credential-bridge is its deployment companion.
+        for b in nydusd nydus-image nydusctl nydusify containerd-nydus nydus-migrate nydus-credential-bridge; do
+          sudo mv "target/$RUST_TARGET/release/$b" "$stage/$b"
         done
         sudo cp -r misc/configs "$stage/"
         sudo chown -R $(id -un):$(id -gn) "$stage" ~/.cargo/
@@ -118,18 +112,19 @@ jobs:
         fi
         rustup target add ${RUST_TARGET}
         make -e RUST_TARGET_STATIC=$RUST_TARGET static-release
-        sudo mv target/$RUST_TARGET/release/nydusd .
-        sudo mv target/$RUST_TARGET/release/nydusctl .
-        sudo cp -r misc/configs .
-        sudo chown -R $(id -un):$(id -gn) . ~/.cargo/
+        # A directory of its own, as on Linux: `nydusify` is also a source directory.
+        stage=release-artifacts
+        mkdir -p "$stage"
+        for b in nydusd nydusctl nydus-image nydusify; do
+          sudo mv "target/$RUST_TARGET/release/$b" "$stage/$b"
+        done
+        sudo cp -r misc/configs "$stage/"
+        sudo chown -R $(id -un):$(id -gn) "$stage" ~/.cargo/
     - name: store-artifacts
       uses: actions/upload-artifact@v6
       with:
         name: nydus-artifacts-darwin-${{ matrix.arch }}
-        path: |
-          nydusctl
-          nydusd
-          configs
+        path: release-artifacts/*
 
   prepare-tarball-linux:
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
@@ -139,6 +134,7 @@ jobs:
         os: [linux]
     needs: [nydus-linux]
     steps:
+    - uses: actions/checkout@v6
     - name: download artifacts
       uses: actions/download-artifact@v7
       with:
@@ -156,6 +152,29 @@ jobs:
         shasum="$tarball.sha256sum"
         sha256sum $tarball > $shasum
         echo "tarball_shasum=${shasum}" >> $GITHUB_ENV
+    - name: check the tarball is complete
+      run: misc/release/check-packages.sh "$tarball"
+    # The goreleaser job runs once the release is public, so its packages are built and checked
+    # here first.
+    - uses: actions/setup-go@v6
+      if: matrix.arch == 'amd64' || matrix.arch == 'arm64'
+      with:
+        go-version-file: 'go.work'
+        cache-dependency-path: "**/*.sum"
+    - name: prepare packages
+      if: matrix.arch == 'amd64' || matrix.arch == 'arm64'
+      run: GOARCH=${{ matrix.arch }} sh ./goreleaser.sh
+    - name: build packages
+      if: matrix.arch == 'amd64' || matrix.arch == 'arm64'
+      uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a
+      with:
+        version: v2.20.6
+        args: release --clean --snapshot
+      env:
+        MAKE_LATEST: "false"
+    - name: check the packages are complete
+      if: matrix.arch == 'amd64' || matrix.arch == 'arm64'
+      run: misc/release/check-packages.sh dist/*.deb dist/*.rpm dist/*.zip
     - name: store-artifacts
       uses: actions/upload-artifact@v6
       with:
@@ -173,6 +192,7 @@ jobs:
         os: [darwin]
     needs: [nydus-macos]
     steps:
+    - uses: actions/checkout@v6
     - name: download artifacts
       uses: actions/download-artifact@v7
       with:
@@ -189,6 +209,8 @@ jobs:
         shasum="$tarball.sha256sum"
         sha256sum $tarball > $shasum
         echo "tarball_shasum=${shasum}" >> $GITHUB_ENV
+    - name: check the tarball is complete
+      run: misc/release/check-packages.sh "$tarball"
     - name: store-artifacts
       uses: actions/upload-artifact@v6
       with:
@@ -197,9 +219,28 @@ jobs:
           ${{ env.tarball }}
           ${{ env.tarball_shasum }}
 
+  # Nothing is published for a tag until CI has passed on its commit. Runs beside the builds, so
+  # it only adds time when CI is slower than they are.
+  ci-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 200
+    steps:
+    - uses: actions/checkout@v6
+      if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    - name: wait for CI on the tagged commit
+      if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: misc/release/ci-gate.sh "$GITHUB_SHA"
+
   create-release:
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
-    needs: [prepare-tarball-linux, prepare-tarball-darwin]
+    needs: [prepare-tarball-linux, prepare-tarball-darwin, ci-gate]
+    outputs:
+      make_latest: ${{ steps.latest.outputs.make_latest }}
     # The repository default for GITHUB_TOKEN is read-only, so a job that
     # creates a release has to ask for write explicitly -- without this the
     # tarballs build fine and the upload dies with a bare "403 / Too many
@@ -216,16 +257,25 @@ jobs:
         # The release notes are built from the range between this tag and the
         # previous one, which a shallow checkout does not contain.
         fetch-depth: 0
-    - name: sanity-check snapshotter version against tag
+    - name: check snapshotter version against tag
       if: startsWith(github.ref, 'refs/tags/')
       run: |
-        # Non-blocking: `containerd-nydus --version` reports the snapshotter
-        # crate version, which should track the release tag's major.minor.
+        # `containerd-nydus --version` reports the snapshotter crate version,
+        # and that is how a node's running release is read back.
         tag="${GITHUB_REF#refs/*/}"
         crate=$(grep -m1 '^version' snapshotter/Cargo.toml | cut -d'"' -f2)
         if [ "${tag#v}" != "$crate" ]; then
-          echo "::warning::snapshotter crate version ($crate) does not match release tag (${tag#v}); consider bumping snapshotter/Cargo.toml"
+          echo "::error::snapshotter crate version ($crate) does not match release tag (${tag#v}); bump snapshotter/Cargo.toml"
+          exit 1
         fi
+    - name: decide whether this release is the latest
+      id: latest
+      run: |
+        # A prerelease or a patch to an older line must not take `latest`.
+        # Assigned first so a failing script fails the step: an empty make_latest means latest.
+        latest=$(misc/release/is-latest.sh "${GITHUB_REF#refs/*/}")
+        echo "make_latest=$latest" >> "$GITHUB_OUTPUT"
+        echo "prerelease=$([[ $GITHUB_REF == *-* ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
     - name: download artifacts
       uses: actions/download-artifact@v7
       with:
@@ -269,9 +319,11 @@ jobs:
         cat $GITHUB_ENV
     - name: push release
       if: github.event_name == 'push'
-      uses: softprops/action-gh-release@v1
+      uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
       with:
-        name: "Nydus Image Service ${{ env.tag }}"
+        name: "Eutykos ${{ env.tag }}"
+        prerelease: ${{ steps.latest.outputs.prerelease }}
+        make_latest: ${{ steps.latest.outputs.make_latest }}
         body: ${{ env.notes }}
         # Off: the generated notes are built from merged pull requests, and this
         # fork has none, so they add a compare link and nothing else. The notes
@@ -293,13 +345,17 @@ jobs:
       matrix:
         arch: [amd64, arm64]
         os: [linux]
-    # After create-release: with no release for the tag yet, goreleaser creates its own draft
-    # (goreleaser.sh), and each arch replaces the other's.
+    # After create-release, so goreleaser adds its packages to the release that job published
+    # (goreleaser.sh keeps its title, notes and draft flag).
     needs: [nydus-linux, create-release]
     permissions:
       contents: write
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
     timeout-minutes: 60
+    env:
+      # goreleaser.sh templates the release's `make_latest` from it: goreleaser updates the
+      # release it finds and would otherwise mark it latest.
+      MAKE_LATEST: ${{ needs.create-release.outputs.make_latest }}
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -327,14 +383,14 @@ jobs:
       - name: Check GoReleaser config
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a
         with:
-          version: latest
+          version: v2.20.6
           args: check
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a
         id: run-goreleaser
         with:
-          version: latest
+          version: v2.20.6
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -15,8 +15,8 @@ mod paths;
 use crate::config::SnapshotterConfig;
 use crate::containerd_lookup::{Claim, ContainerdLookup, namespace_of_key};
 use crate::source::{
-    CRI_IMAGE_REF, LayerKind, NYDUS_META_LAYER, SNAPSHOT_DIFF_ID, classify_layer,
-    target_snapshot_ref,
+    CRI_IMAGE_REF, CRI_LAYER_DIGEST, LayerKind, NYDUS_META_LAYER, SNAPSHOT_DIFF_ID, classify_layer,
+    target_snapshot_ref, unsupported_fs_version,
 };
 use crate::store::{SnapshotKind, SnapshotStore, StoreError};
 use anyhow::{Context, Result, bail};
@@ -25,15 +25,19 @@ pub use labels::IdMap;
 use labels::{bootstrap_digest_from_key, image_ref, is_image_ref_like, normalize_parent};
 use mounts::{bind_mount, overlay_mount, with_idmap};
 pub use paths::snapshot_dir_name;
-use paths::{dir_usage, ensure_short_link, fs_dir, remove_short_link, snapshot_dir, work_dir};
+use paths::{
+    ASIDE_PREFIX, REMOVED_PREFIX, dir_usage, ensure_short_link, fs_dir, is_snapshot_dir_name,
+    remove_short_link, snapshot_dir, work_dir,
+};
 use sha2::Digest as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tracing::{debug, info, warn};
 
-/// Why a snapshot chain holding a nydus data layer cannot be used.
+/// Why a nydus layer or a snapshot chain holding one cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum ChainError {
     /// A layer would stack on a nydus data layer, which the snapshotter
@@ -47,6 +51,25 @@ pub enum ChainError {
     /// data layers below it.
     #[error("nydus meta snapshot {0} has no usable image reference")]
     NoImageRef(String),
+    /// A bootstrap layer in a format newer than RAFS v6.
+    #[error(
+        "nydus image layer {layer} is in the upstream Nydus v3 format or newer (nydus-fs-version {version}), which this snapshotter does not support; it serves RAFS v5 and v6, so convert the image with this project's nydusify"
+    )]
+    UnsupportedFormat { layer: String, version: String },
+}
+
+/// Refuse a bootstrap layer whose builder marked it as a format newer than RAFS
+/// v6. Without the marker the format shows only when a daemon loads the bootstrap.
+fn check_format(layer: &str, labels: &HashMap<String, String>) -> Result<(), ChainError> {
+    match unsupported_fs_version(labels) {
+        Some(version) if classify_layer(labels) == LayerKind::NydusMeta => {
+            Err(ChainError::UnsupportedFormat {
+                layer: layer.to_string(),
+                version: version.to_string(),
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Check that `target`, the chain ID a nydus data layer is to be committed
@@ -121,6 +144,11 @@ pub struct OverlayEngine {
     /// reads the cache (`lookup_cached`) — sync code must never trigger
     /// an image-store walk.
     containerd_lookup: Option<Arc<ContainerdLookup>>,
+    /// Held while a snapshot's directory and record are out of step, so that
+    /// one without the other means an interrupted operation, not a running
+    /// one. gRPC calls wait for it, so a tree is renamed under it and deleted
+    /// after, unless the rename fails.
+    dir_lock: Arc<Mutex<()>>,
 }
 
 impl OverlayEngine {
@@ -129,6 +157,7 @@ impl OverlayEngine {
         Self {
             config,
             containerd_lookup: None,
+            dir_lock: Arc::default(),
         }
     }
 
@@ -204,19 +233,14 @@ impl OverlayEngine {
             }
             _ => None,
         };
-        self.create_snapshot_dirs(key, false, idmap.as_ref())?;
-        let result = store.create(
+        self.create_snapshot(
+            store,
             key,
             parent,
             SnapshotKind::Active,
-            self.fs_driver_name(),
-            image_ref(labels),
             labels,
-        );
-        if let Err(e) = result {
-            let _ = fs::remove_dir_all(self.snapshot_dir(key));
-            return Err(e);
-        }
+            idmap.as_ref(),
+        )?;
 
         if let Some(target) = skip_target {
             info!(
@@ -247,19 +271,14 @@ impl OverlayEngine {
         let parent = normalize_parent(parent);
         self.validate_parent(store, parent, labels)?;
         let idmap = self.idmap(labels)?;
-        self.create_snapshot_dirs(key, true, idmap.as_ref())?;
-        let result = store.create(
+        self.create_snapshot(
+            store,
             key,
             parent,
             SnapshotKind::View,
-            self.fs_driver_name(),
-            image_ref(labels),
             labels,
-        );
-        if let Err(e) = result {
-            let _ = fs::remove_dir_all(self.snapshot_dir(key));
-            return Err(e);
-        }
+            idmap.as_ref(),
+        )?;
 
         self.mounts_for_created_snapshot(key, parent, true, store, idmap.as_ref())
     }
@@ -277,6 +296,12 @@ impl OverlayEngine {
     }
 
     /// Commit an active snapshot into a read-only snapshot.
+    ///
+    /// A nydus bootstrap is on the disk before the record is: a record that
+    /// survives a power cut without it would name an image no daemon can
+    /// serve. Other layers get no such guarantee, as with containerd's own
+    /// snapshotters. The sync can take long on a slow disk, so call this off
+    /// the reactor for a layer that may hold a bootstrap.
     pub fn commit(
         &self,
         store: &SnapshotStore,
@@ -285,6 +310,19 @@ impl OverlayEngine {
         labels: &HashMap<String, String>,
     ) -> Result<()> {
         debug!(name, key, "commit snapshot");
+        let bootstrap = self.holds_bootstrap(key);
+        if bootstrap {
+            let image = self.fs_dir(key).join("image");
+            for path in [
+                &image.join("image.boot"),
+                &image,
+                &self.fs_dir(key),
+                &self.snapshot_dir(key),
+            ] {
+                sync_path(path)?;
+            }
+        }
+        let _guard = self.dir_lock.lock().unwrap();
         let info = store.stat(key)?;
         if info.kind != SnapshotKind::Active.as_str() {
             bail!("snapshot {key} is not active and cannot be committed");
@@ -295,13 +333,10 @@ impl OverlayEngine {
         if store.exists(name)? {
             return Err(StoreError::AlreadyExists(name.to_string()).into());
         }
-        // A directory without a row is debris, not an existing snapshot.
-        if dst.exists() {
-            bail!(
-                "snapshot directory for {name} already exists: {}",
-                dst.display()
-            );
-        }
+        // Without content to commit, a directory at `dst` may be that content.
+        fs::symlink_metadata(&src)
+            .with_context(|| format!("snapshot directory {} is unusable", src.display()))?;
+        self.clear_leftover(name)?;
 
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
@@ -314,12 +349,16 @@ impl OverlayEngine {
             )
         })?;
 
-        if let Err(e) = store.commit(name, key, labels) {
-            let _ = fs::rename(&dst, &src);
-            return Err(e);
-        }
-
-        Ok(())
+        let synced = if bootstrap {
+            sync_path(&self.snapshots_root())
+        } else {
+            Ok(())
+        };
+        synced
+            .and_then(|()| store.commit(name, key, labels))
+            .inspect_err(|_| {
+                let _ = fs::rename(&dst, &src);
+            })
     }
 
     /// Remove a snapshot.
@@ -327,25 +366,33 @@ impl OverlayEngine {
     /// Ordering is load-bearing. `store.remove` commits first and is the point
     /// of no return: once the row is gone, a retry of this Remove fails with
     /// "snapshot does not exist" and can never reach the cleanup below. So
-    /// everything after it must either succeed or be survivable, and the
-    /// snapshot DIRECTORY is the part that must go -- its name is the committed
-    /// chain id, and `commit` refuses a destination that already exists, so a
-    /// stranded directory makes every future pull of that same layer fail until
-    /// an operator deletes it by hand.
+    /// everything after it must either succeed or be survivable. The directory
+    /// first gets a name that marks it as removed and that no snapshot can
+    /// have: from then on a crash leaves nothing in the way of a snapshot of
+    /// the same name, and [`Self::sweep_dirs`] deletes what is left.
     ///
     /// The `l/<hash>` symlink is derived, cheap to recreate, and swept by the
-    /// reconciler, so a failure to unlink it is logged rather than propagated:
-    /// letting it abort the removal would trade a dangling symlink for a
-    /// permanently un-repullable layer.
+    /// reconciler, so a failure to unlink it is logged rather than propagated.
     pub fn remove(&self, store: &SnapshotStore, key: &str) -> Result<()> {
         debug!(key, "remove snapshot");
         let dir = self.snapshot_dir(key);
+        let guard = self.dir_lock.lock().unwrap();
         store.remove(key)?;
-        if dir.exists() {
-            fs::remove_dir_all(&dir).with_context(|| {
-                format!("failed to remove snapshot directory {}", dir.display())
-            })?;
-        }
+        let removed = match self.mark_removed(&snapshot_dir_name(key)) {
+            Ok(marked) => {
+                drop(guard);
+                remove_tree(&marked)
+            }
+            // A full disk can refuse the rename; deleting needs no space.
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    warn!(key, error = %e, "failed to rename a removed snapshot directory; deleting it in place");
+                }
+                remove_tree(&dir)
+            }
+        };
+        removed
+            .with_context(|| format!("failed to remove snapshot directory {}", dir.display()))?;
         if let Err(e) = remove_short_link(&self.config.snapshotter.root, key) {
             warn!(
                 key,
@@ -356,19 +403,123 @@ impl OverlayEngine {
         Ok(())
     }
 
-    /// Return disk usage `(size, inodes)` for the snapshot's diff directory.
+    /// The directories in `snapshots/` that no record names and that nothing
+    /// can have mounted, because they are from before this boot (`boot_id`).
     ///
-    /// Active and view snapshots are walked on every call. A committed
-    /// snapshot is immutable, so its first walk is cached in the store and
-    /// later calls -- including the one-per-snapshot sweep containerd's CRI
-    /// runs after every restart -- are a metadata read.
+    /// Mounts end with the boot they were made in, and this snapshotter hands
+    /// out mounts only for recorded snapshots. So in the first run of a boot,
+    /// before any call is served, a directory without a record is unused. The
+    /// run is the first if the boot ID stored by the last one differs. In a
+    /// later run a mount, even a lazily detached one no mount table lists, may
+    /// use a directory whose record was lost, so none is returned.
+    ///
+    /// Must be called once, before the gRPC server accepts calls. An empty
+    /// `boot_id` is an unknown one. Fails only if a stale boot ID stays
+    /// stored, which would make the next run take itself for the first.
+    pub fn leftover_dirs(&self, store: &SnapshotStore, boot_id: &str) -> Result<HashSet<String>> {
+        let path = self.config.snapshotter.root.join("boot-id");
+        let last = fs::read_to_string(&path).unwrap_or_default();
+        if last == boot_id {
+            return Ok(HashSet::new());
+        }
+        if let Err(e) = fs::write(&path, boot_id) {
+            warn!(path = %path.display(), error = %e, "failed to store the boot ID");
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("remove {}", path.display()));
+                }
+                _ => return Ok(HashSet::new()),
+            }
+        }
+        if last.is_empty() || boot_id.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let dirs = self.dir_names().and_then(|mut dirs| {
+            dirs.retain(|name| is_snapshot_dir_name(name) || name.starts_with(ASIDE_PREFIX));
+            let records = store.list()?;
+            if records.is_empty() && !dirs.is_empty() {
+                bail!("the snapshot store is empty; it may have been lost");
+            }
+            for snap in records {
+                dirs.remove(&snapshot_dir_name(&snap.key));
+            }
+            Ok(dirs)
+        });
+        Ok(dirs.unwrap_or_else(|e| {
+            warn!(error = %format!("{e:#}"), "cannot tell which snapshot directories are left over; keeping them");
+            HashSet::new()
+        }))
+    }
+
+    /// Delete the directories of removed snapshots, and those of `leftovers`
+    /// (from [`Self::leftover_dirs`]) that still have no record. Returns how
+    /// many were deleted. May take long; not for the gRPC reactor thread.
+    pub fn sweep_dirs(&self, store: &SnapshotStore, leftovers: &HashSet<String>) -> Result<usize> {
+        let marked = self.mark_leftovers(store, leftovers);
+        let mut deleted = 0;
+        for name in self.dir_names()? {
+            if !name.starts_with(REMOVED_PREFIX) {
+                continue;
+            }
+            let dir = self.snapshots_root().join(&name);
+            match remove_tree(&dir) {
+                Ok(()) => deleted += 1,
+                Err(e) => {
+                    warn!(dir = %dir.display(), error = %e, "failed to delete a removed snapshot directory");
+                }
+            }
+        }
+        marked.map(|()| deleted)
+    }
+
+    fn mark_leftovers(&self, store: &SnapshotStore, leftovers: &HashSet<String>) -> Result<()> {
+        if leftovers.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.dir_lock.lock().unwrap();
+        let mut dirs = self.dir_names()?;
+        if dirs.is_disjoint(leftovers) {
+            return Ok(());
+        }
+        for snap in store.list()? {
+            // An interrupted commit leaves the content of the active snapshot
+            // under a name its record does not tell.
+            if !dirs.remove(&snapshot_dir_name(&snap.key)) {
+                debug!(
+                    key = %snap.key,
+                    "snapshot has no directory; keeping directories without a record, one may be its content"
+                );
+                return Ok(());
+            }
+        }
+        for name in dirs.intersection(leftovers) {
+            match self.mark_removed(name) {
+                Ok(_) => info!(name, "removing a snapshot directory without a record"),
+                Err(e) => warn!(name, error = %e, "failed to rename a leftover snapshot directory"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Return disk usage `(size, inodes)` for the snapshot's diff directory,
+    /// with the values containerd's overlayfs snapshotter reports.
+    ///
+    /// A view holds no data of its own and counts as zero. An active snapshot
+    /// is walked on every call. A committed snapshot is immutable, so its
+    /// first walk is cached in the store and later calls -- including the
+    /// one-per-snapshot sweep containerd's CRI runs after every restart -- are
+    /// a metadata read.
     pub fn usage(&self, store: &SnapshotStore, key: &str) -> Result<(i64, i64)> {
         let info = store.stat(key)?;
         if let Some(usage) = info.usage {
             return Ok(usage);
         }
+        if info.kind == SnapshotKind::View.as_str() {
+            return Ok((0, 0));
+        }
         let fs_dir = self.fs_dir(key);
-        let usage = dir_usage(&fs_dir)?;
+        let usage = dir_usage(&fs_dir)
+            .with_context(|| format!("failed to measure {}", fs_dir.display()))?;
         // A missing fs dir measures (0, 0), which must not stick once the dir appears.
         if info.kind == SnapshotKind::Committed.as_str()
             && fs_dir.exists()
@@ -582,7 +733,8 @@ impl OverlayEngine {
     }
 
     /// Check that `parent` is a committed chain a layer described by `labels`
-    /// may stack on.
+    /// may stack on, and that neither is a nydus bootstrap layer in a format
+    /// this snapshotter cannot serve ([`check_format`]).
     ///
     /// A nydus data layer is committed without containerd applying it. On a
     /// chain holding one, an unpack may only add further nydus data
@@ -594,10 +746,15 @@ impl OverlayEngine {
         parent: Option<&str>,
         labels: &HashMap<String, String>,
     ) -> Result<()> {
+        let unpacked = labels.get(CRI_LAYER_DIGEST).map(String::as_str);
+        check_format(unpacked.unwrap_or("being unpacked"), labels)?;
         let Some(parent) = parent else {
             return Ok(());
         };
         let chain = store.parent_chain(parent)?;
+        for snap in &chain {
+            check_format(&snap.key, &snap.labels)?;
+        }
         let Some(data) = chain
             .iter()
             .find(|s| classify_layer(&s.labels) == LayerKind::NydusData)
@@ -648,11 +805,116 @@ impl OverlayEngine {
         match self.mounts_for(key, parent, readonly, store, idmap) {
             Ok(mounts) => Ok(mounts),
             Err(e) => {
-                let _ = store.remove(key);
-                let _ = fs::remove_dir_all(self.snapshot_dir(key));
+                let _ = self.remove(store, key);
                 Err(e)
             }
         }
+    }
+
+    /// Create the directories and the record of an active or view snapshot.
+    fn create_snapshot(
+        &self,
+        store: &SnapshotStore,
+        key: &str,
+        parent: Option<&str>,
+        kind: SnapshotKind,
+        labels: &HashMap<String, String>,
+        idmap: Option<&IdMap>,
+    ) -> Result<()> {
+        let _guard = self.dir_lock.lock().unwrap();
+        if store.exists(key)? {
+            return Err(StoreError::AlreadyExists(key.to_string()).into());
+        }
+        self.clear_leftover(key)?;
+        self.create_snapshot_dirs(key, kind == SnapshotKind::View, idmap)
+            .and_then(|()| {
+                store.create(
+                    key,
+                    parent,
+                    kind,
+                    self.fs_driver_name(),
+                    image_ref(labels),
+                    labels,
+                )
+            })
+            .inspect_err(|_| {
+                // A failed sync can leave the record in place.
+                if matches!(store.exists(key), Ok(false)) {
+                    let _ = self.clear_leftover(key);
+                }
+            })
+    }
+
+    /// Make way for a snapshot `key` that has no record: an interrupted
+    /// operation may have left its directory. An empty one, as every nydus
+    /// data layer has, is removed. One with content is renamed: mounts using
+    /// it, lazily detached ones too, hold the directory and not its path.
+    /// [`Self::leftover_dirs`] finds it later. Call with `dir_lock` held.
+    fn clear_leftover(&self, key: &str) -> Result<()> {
+        let dir = self.snapshot_dir(key);
+        // `work` first: it has content while an overlay uses the directory.
+        for path in [self.work_dir(key), self.fs_dir(key), dir.clone()] {
+            match fs::remove_dir(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return self.set_aside(key).with_context(|| {
+                        format!("failed to rename leftover directory {}", dir.display())
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Rename the directory of `key` to a free name no snapshot can have.
+    fn set_aside(&self, key: &str) -> io::Result<()> {
+        let name = snapshot_dir_name(key);
+        let mut n = 0u64;
+        let aside = loop {
+            let path = self
+                .snapshots_root()
+                .join(format!("{ASIDE_PREFIX}{n}-{name}"));
+            if !path.try_exists()? {
+                break path;
+            }
+            n += 1;
+        };
+        fs::rename(self.snapshot_dir(key), &aside)?;
+        info!(key, dir = %aside.display(), "set a snapshot directory without a record aside");
+        Ok(())
+    }
+
+    /// Rename directory `name` of `snapshots/` to mark it as removed, and
+    /// return its new path. Call with `dir_lock` held.
+    fn mark_removed(&self, name: &str) -> io::Result<PathBuf> {
+        let marked = self
+            .snapshots_root()
+            .join(format!("{REMOVED_PREFIX}{name}"));
+        fs::rename(self.snapshots_root().join(name), &marked)?;
+        Ok(marked)
+    }
+
+    /// Names of the directories in `snapshots/`.
+    fn dir_names(&self) -> Result<HashSet<String>> {
+        let root = self.snapshots_root();
+        let mut names = HashSet::new();
+        let entries = match fs::read_dir(&root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(names),
+            entries => entries.with_context(|| format!("read {}", root.display()))?,
+        };
+        for entry in entries {
+            let entry = entry.with_context(|| format!("read {}", root.display()))?;
+            if entry.file_type()?.is_dir()
+                && let Ok(name) = entry.file_name().into_string()
+            {
+                names.insert(name);
+            }
+        }
+        Ok(names)
+    }
+
+    fn snapshots_root(&self) -> PathBuf {
+        self.config.snapshotter.root.join("snapshots")
     }
 
     /// Create the snapshot's `fs/` (and, writable, `work/`) directory. Under
@@ -707,6 +969,21 @@ impl OverlayEngine {
             .first()
             .map(|driver| driver.driver_type.as_str())
             .unwrap_or("fusedev")
+    }
+}
+
+/// Wait until the file or directory `path` is on the disk.
+fn sync_path(path: &Path) -> Result<()> {
+    fs::File::open(path)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("failed to sync {}", path.display()))
+}
+
+/// Delete `dir` with everything in it; an absent one is fine.
+fn remove_tree(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -770,6 +1047,43 @@ mod tests {
         assert_eq!(after.1, before.1 + 1);
         assert!(after.0 >= before.0 + 4096);
         assert_eq!(store.stat("child").unwrap().usage, None);
+    }
+
+    /// A sparse file costs its allocated blocks, and an inode with several names counts once.
+    #[test]
+    fn usage_counts_allocated_blocks_and_each_inode_once() {
+        const MIB: i64 = 1 << 20;
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        engine
+            .prepare(&store, "active", "", &HashMap::new())
+            .unwrap();
+        let fs_dir = engine.fs_dir("active");
+        fs::File::create(fs_dir.join("sparse"))
+            .unwrap()
+            .set_len(10 << 30)
+            .unwrap();
+        fs::write(fs_dir.join("a"), vec![1u8; 5 << 20]).unwrap();
+        fs::hard_link(fs_dir.join("a"), fs_dir.join("b")).unwrap();
+        fs::hard_link(fs_dir.join("a"), fs_dir.join("c")).unwrap();
+        fs::File::open(fs_dir.join("a"))
+            .unwrap()
+            .sync_all()
+            .unwrap();
+
+        let (size, inodes) = engine.usage(&store, "active").unwrap();
+        // The directory, the sparse file and the linked file.
+        assert_eq!(inodes, 3);
+        assert!((5 * MIB..6 * MIB).contains(&size), "{size}");
+
+        engine
+            .commit(&store, "layer", "active", &HashMap::new())
+            .unwrap();
+        assert_eq!(engine.usage(&store, "layer").unwrap(), (size, inodes));
+        engine
+            .view(&store, "view", "layer", &HashMap::new())
+            .unwrap();
+        assert_eq!(engine.usage(&store, "view").unwrap(), (0, 0));
     }
 
     #[test]
@@ -889,6 +1203,236 @@ mod tests {
         assert!(store.stat("active").is_err());
     }
 
+    fn dirs_of(engine: &OverlayEngine) -> HashSet<String> {
+        engine.dir_names().unwrap()
+    }
+
+    fn names(keys: &[&str]) -> HashSet<String> {
+        keys.iter().map(|key| snapshot_dir_name(key)).collect()
+    }
+
+    /// A committed snapshot with one file in it.
+    fn commit_content(engine: &OverlayEngine, store: &SnapshotStore, name: &str) {
+        let active = format!("{name}-active");
+        engine.prepare(store, &active, "", &HashMap::new()).unwrap();
+        fs::write(engine.fs_dir(&active).join("file"), b"content").unwrap();
+        engine
+            .commit(store, name, &active, &HashMap::new())
+            .unwrap();
+    }
+
+    /// Commits `NYDUS_E2E_ROOT/bootstrap` as a nydus bootstrap layer below `NYDUS_E2E_ROOT/fs`,
+    /// for the script to compare after a power cut.
+    #[test]
+    #[ignore = "needs root and an ext4 to shut down; run misc/fanotify/power-cut-test.sh"]
+    fn commit_a_bootstrap_layer() {
+        let root = PathBuf::from(std::env::var_os("NYDUS_E2E_ROOT").unwrap());
+        let (engine, store) = test_engine(&root.join("fs"));
+        engine
+            .prepare(&store, "active", "", &HashMap::new())
+            .unwrap();
+        let image = engine.fs_dir("active").join("image");
+        fs::create_dir(&image).unwrap();
+        // Not `fs::copy`, which may share extents already on the disk.
+        fs::write(
+            image.join("image.boot"),
+            fs::read(root.join("bootstrap")).unwrap(),
+        )
+        .unwrap();
+        engine
+            .commit(&store, "layer", "active", &HashMap::new())
+            .unwrap();
+    }
+
+    #[test]
+    fn leftovers_with_content_are_deleted_only_from_before_the_boot() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        for name in ["kept", "lost"] {
+            commit_content(&engine, &store, name);
+        }
+        // Not this snapshotter's: a legacy snapshot directory.
+        fs::create_dir(engine.snapshots_root().join("17")).unwrap();
+        store.remove("lost").unwrap();
+        let all = dirs_of(&engine);
+
+        // Nothing tells when this root was last served, or it was in this boot.
+        for boot in ["boot-1", "boot-1", ""] {
+            assert!(engine.leftover_dirs(&store, boot).unwrap().is_empty());
+        }
+        assert!(engine.leftover_dirs(&store, "boot-1").unwrap().is_empty());
+        assert_eq!(engine.sweep_dirs(&store, &HashSet::new()).unwrap(), 0);
+        assert_eq!(dirs_of(&engine), all);
+
+        let leftovers = engine.leftover_dirs(&store, "boot-2").unwrap();
+        assert_eq!(leftovers, names(&["lost"]));
+        assert_eq!(engine.sweep_dirs(&store, &leftovers).unwrap(), 1);
+        let mut expected = names(&["kept"]);
+        expected.insert("17".to_string());
+        assert_eq!(dirs_of(&engine), expected);
+        assert!(engine.fs_dir("kept").join("file").exists());
+    }
+
+    /// A leftover that an interrupted commit renamed holds the content of the
+    /// active snapshot until that is removed.
+    #[test]
+    fn leftovers_are_kept_while_a_snapshot_has_no_directory() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        engine
+            .prepare(&store, "active", "", &HashMap::new())
+            .unwrap();
+        fs::write(engine.fs_dir("active").join("file"), b"content").unwrap();
+        fs::rename(engine.snapshot_dir("active"), engine.snapshot_dir("layer")).unwrap();
+
+        let leftovers = names(&["layer"]);
+        assert_eq!(engine.sweep_dirs(&store, &leftovers).unwrap(), 0);
+        assert!(engine.fs_dir("layer").join("file").exists());
+
+        engine.remove(&store, "active").unwrap();
+        assert_eq!(engine.sweep_dirs(&store, &leftovers).unwrap(), 1);
+        assert!(dirs_of(&engine).is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_record_keeps_leftovers() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        commit_content(&engine, &store, "lost");
+        store.insert_raw("lost", b"not a record");
+        assert!(engine.leftover_dirs(&store, "boot-1").unwrap().is_empty());
+        assert!(engine.leftover_dirs(&store, "boot-2").unwrap().is_empty());
+        assert!(engine.sweep_dirs(&store, &names(&["lost"])).is_err());
+        assert_eq!(dirs_of(&engine), names(&["lost"]));
+    }
+
+    /// A store that was lost says nothing about the directories.
+    #[test]
+    fn an_empty_store_keeps_leftovers() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        commit_content(&engine, &store, "lost");
+        store.remove("lost").unwrap();
+        assert!(engine.leftover_dirs(&store, "boot-1").unwrap().is_empty());
+        assert!(engine.leftover_dirs(&store, "boot-2").unwrap().is_empty());
+    }
+
+    /// A leftover that got a record again is a snapshot.
+    #[test]
+    fn a_leftover_name_in_use_again_is_kept() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        commit_content(&engine, &store, "layer");
+        assert_eq!(engine.sweep_dirs(&store, &names(&["layer"])).unwrap(), 0);
+        assert!(engine.fs_dir("layer").join("file").exists());
+    }
+
+    /// Its name can be used again at once, and nothing is deleted before the
+    /// next boot, however often that happens.
+    #[test]
+    fn leftovers_with_content_are_set_aside() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        let no_labels = HashMap::new();
+        commit_content(&engine, &store, "kept");
+        assert!(engine.leftover_dirs(&store, "boot-1").unwrap().is_empty());
+        for _ in 0..3 {
+            commit_content(&engine, &store, "layer");
+            store.remove("layer").unwrap();
+        }
+        engine.prepare(&store, "layer", "", &no_labels).unwrap();
+        assert_eq!(fs::read_dir(engine.fs_dir("layer")).unwrap().count(), 0);
+
+        let name = snapshot_dir_name("layer");
+        let aside: HashSet<_> = (0..3)
+            .map(|n| format!("{ASIDE_PREFIX}{n}-{name}"))
+            .collect();
+        engine.sweep_dirs(&store, &HashSet::new()).unwrap();
+        assert!(engine.leftover_dirs(&store, "boot-1").unwrap().is_empty());
+        for dir in &aside {
+            assert!(engine.snapshots_root().join(dir).join("fs/file").exists());
+        }
+
+        let leftovers = engine.leftover_dirs(&store, "boot-2").unwrap();
+        assert_eq!(leftovers, aside);
+        assert_eq!(engine.sweep_dirs(&store, &leftovers).unwrap(), 3);
+        assert_eq!(dirs_of(&engine), names(&["kept", "layer"]));
+    }
+
+    /// The content of an interrupted commit survives a retry and another
+    /// snapshot taking its name, until its own snapshot is removed.
+    #[test]
+    fn an_interrupted_commit_keeps_its_content() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        let no_labels = HashMap::new();
+        engine.prepare(&store, "active", "", &no_labels).unwrap();
+        fs::write(engine.fs_dir("active").join("file"), b"mine").unwrap();
+        fs::rename(engine.snapshot_dir("active"), engine.snapshot_dir("layer")).unwrap();
+
+        assert!(
+            engine
+                .commit(&store, "layer", "active", &no_labels)
+                .is_err()
+        );
+        assert!(engine.fs_dir("layer").join("file").exists());
+
+        commit_content(&engine, &store, "layer");
+        let aside = format!("{ASIDE_PREFIX}0-{}", snapshot_dir_name("layer"));
+        let content = engine.snapshots_root().join(&aside).join("fs/file");
+        let leftovers = HashSet::from([aside]);
+        assert_eq!(engine.sweep_dirs(&store, &leftovers).unwrap(), 0);
+        assert_eq!(fs::read(&content).unwrap(), b"mine");
+
+        engine.remove(&store, "active").unwrap();
+        assert_eq!(engine.sweep_dirs(&store, &leftovers).unwrap(), 1);
+        assert!(engine.fs_dir("layer").join("file").exists());
+    }
+
+    #[test]
+    fn a_second_prepare_of_a_key_keeps_its_content() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        engine
+            .prepare(&store, "active", "", &HashMap::new())
+            .unwrap();
+        fs::write(engine.fs_dir("active").join("file"), b"content").unwrap();
+        let err = engine
+            .prepare(&store, "active", "", &HashMap::new())
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref(),
+            Some(StoreError::AlreadyExists(_))
+        ));
+        assert!(engine.fs_dir("active").join("file").exists());
+    }
+
+    /// The sweep runs beside pulls and removals of the very names it was given.
+    #[test]
+    fn sweeps_do_not_disturb_running_operations() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        let keys = ["a", "a-active", "b", "b-active"];
+        let leftovers = names(&keys);
+        std::thread::scope(|scope| {
+            let (engine, store) = (&engine, &store);
+            let running = ["a", "b"].map(|name| {
+                scope.spawn(move || {
+                    for _ in 0..200 {
+                        commit_content(engine, store, name);
+                        assert!(engine.fs_dir(name).join("file").exists());
+                        engine.remove(store, name).unwrap();
+                    }
+                })
+            });
+            while !running.iter().all(|thread| thread.is_finished()) {
+                engine.sweep_dirs(store, &leftovers).unwrap();
+            }
+        });
+        engine.sweep_dirs(&store, &leftovers).unwrap();
+        assert!(dirs_of(&engine).is_empty());
+    }
+
     #[test]
     fn remove_deletes_short_link() {
         let dir = tempdir().unwrap();
@@ -910,11 +1454,9 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).is_err());
     }
 
-    /// The short link is derived state; the snapshot DIRECTORY is not. Its name
-    /// is the committed chain id and `commit` refuses an existing destination,
-    /// so a directory stranded by a failed unlink makes that layer un-pullable
-    /// forever -- and the store row is already gone, so no retry can reach the
-    /// cleanup. Removal must therefore survive an un-unlinkable short link.
+    /// The short link is derived state, and by the time it is unlinked the
+    /// record is gone, so a retry would fail with "does not exist". Removal
+    /// must therefore survive an un-unlinkable short link.
     #[test]
     fn remove_deletes_the_directory_even_when_the_short_link_cannot_be_unlinked() {
         let dir = tempdir().unwrap();
@@ -1560,5 +2102,57 @@ mod tests {
         assert!(!store.exists("ctr").unwrap() && !store.exists("view").unwrap());
         assert!(!engine.snapshot_dir("ctr").exists());
         assert!(!engine.snapshot_dir("view").exists());
+    }
+
+    /// A bootstrap layer in upstream Nydus v3's format is refused when it is
+    /// unpacked, and a chain an older release committed with one when a
+    /// container starts on it. RAFS v5 and v6 markers and a missing one pass.
+    #[test]
+    fn a_nydus_v3_image_is_refused_by_name() {
+        use crate::source::{NYDUS_FS_VERSION, NYDUS_META_LAYER, TARGET_SNAPSHOT_REF};
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        let unpack = |name: &str, version: Option<&str>| {
+            let mut labels = HashMap::from([
+                (TARGET_SNAPSHOT_REF.to_string(), name.to_string()),
+                (NYDUS_META_LAYER.to_string(), "true".to_string()),
+            ]);
+            if let Some(version) = version {
+                labels.insert(NYDUS_FS_VERSION.to_string(), version.to_string());
+            }
+            engine
+                .prepare(&store, &format!("extract-1 {name}"), "", &labels)
+                .map(|_| labels)
+        };
+        for (name, version) in [("none", None), ("v5", Some("5")), ("v6", Some("6"))] {
+            unpack(name, version).unwrap();
+        }
+
+        let assert_refused = |e: anyhow::Error| {
+            assert!(
+                matches!(e.downcast_ref(), Some(ChainError::UnsupportedFormat { version, .. }) if version == "7"),
+                "{e:#}"
+            );
+            assert!(e.to_string().contains("Nydus v3"), "{e:#}");
+        };
+        assert_refused(unpack("v3", Some("7")).unwrap_err());
+        assert!(store.stat("extract-1 v3").is_err());
+
+        let mut labels = unpack("old", None).unwrap();
+        labels.insert(NYDUS_FS_VERSION.to_string(), "7".to_string());
+        engine
+            .commit(&store, "sha256:old", "extract-1 old", &labels)
+            .unwrap();
+        let none = HashMap::new();
+        assert_refused(
+            engine
+                .prepare(&store, "container", "sha256:old", &none)
+                .unwrap_err(),
+        );
+        assert_refused(
+            engine
+                .view(&store, "view", "sha256:old", &none)
+                .unwrap_err(),
+        );
     }
 }

@@ -199,14 +199,16 @@ impl LocalClient {
         let (status, headers, body) =
             crate::compio_rt::block_on(self.do_req(false, offset, Some(len)))
                 .map_err(|e| HttpProxyError::Response(e.into()))??;
+        let content_range = headers.get(http::header::CONTENT_RANGE);
+        // The content store proxy of nydus-snapshotter's pkg/converter answers every range with a
+        // bare `200`. A body of exactly the requested length is that range: a whole blob is longer
+        // than any range of it that starts past 0.
+        if status == StatusCode::OK && content_range.is_none() && body.len() == len {
+            return Ok(body);
+        }
         let range = range_str_for_header(offset, Some(len));
-        check_range_status(
-            status,
-            headers.get(http::header::CONTENT_RANGE),
-            offset,
-            &range,
-        )
-        .map_err(HttpProxyError::Response)?;
+        check_range_status(status, content_range, offset, &range)
+            .map_err(HttpProxyError::Response)?;
         Ok(body)
     }
 }
@@ -412,6 +414,8 @@ mod tests {
         NotFound,
         /// `200` with the whole blob, ignoring `Range`.
         FullBody,
+        /// `200` with the requested range but no `Content-Range`.
+        BareRange,
     }
 
     fn parse_range_header(range_str: &str) -> (u64, u64) {
@@ -444,6 +448,13 @@ mod tests {
                         format!("bytes {}-{}/{}", start, end, CONTENT.len()),
                     )
                     .body(Full::new(Bytes::from(content)))
+            }
+            (hyper::Method::GET, Mode::BareRange) => {
+                let range = req.headers()[http::header::RANGE].to_str().unwrap();
+                let (start, end) = parse_range_header(range);
+                resp.status(200).body(Full::new(Bytes::from_static(
+                    &CONTENT.as_bytes()[start as usize..=end as usize],
+                )))
             }
             (hyper::Method::GET, Mode::NotFound) => resp
                 .status(404)
@@ -551,8 +562,29 @@ mod tests {
             for backend in proxies(mode, &dir) {
                 let reader = backend.get_reader("blob_id").unwrap();
                 let mut buf = vec![0u8; 3];
-                assert!(reader.try_read(&mut buf, 5).is_err());
+                let err = reader.try_read(&mut buf, 5).unwrap_err();
+                assert_eq!(err.is_not_found(), matches!(mode, Mode::NotFound), "{err}");
             }
         }
+    }
+
+    /// The content store proxy of nydus-snapshotter's converter listens on a unix socket and never
+    /// sends `206` or `Content-Range`; a remote proxy gets no such leniency.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support Unix sockets")]
+    fn test_local_proxy_may_answer_a_range_with_a_bare_200() {
+        let dir = TempDir::new().unwrap();
+        let backends = proxies(Mode::BareRange, &dir);
+        let mut buf = vec![0u8; 3];
+
+        let local = backends[0].get_reader("blob_id").unwrap();
+        assert_eq!(local.try_read(&mut buf, 5).unwrap(), 3);
+        assert_eq!(buf, &CONTENT.as_bytes()[5..8]);
+        // Cut short by the end of the blob: not the requested range.
+        let end = CONTENT.len() as u64 - 2;
+        assert!(local.try_read(&mut buf, end).is_err());
+
+        let remote = backends[1].get_reader("blob_id").unwrap();
+        assert!(remote.try_read(&mut buf, 5).is_err());
     }
 }

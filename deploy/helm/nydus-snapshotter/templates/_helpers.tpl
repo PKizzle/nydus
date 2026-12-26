@@ -35,12 +35,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) -}}
 {{- end -}}
 
-{{- /* Strategic merge patch that turns the hostSystemd DaemonSet into its removal mode. */}}
+{{- /*
+Strategic merge patch that turns the DaemonSet into its removal mode. In pod mode the snapshotter's pod
+goes last (maxSurge): on a node whose default snapshotter is nydus, containerd needs it to start the
+removal pod.
+*/}}
 {{- define "nydus-snapshotter.uninstallPatch" -}}
 {{- $env := list (dict "name" "HOST_SYSTEMD_ACTION" "value" "uninstall") -}}
 {{- $spec := dict "containers" (list (dict "name" "host-systemd" "env" $env)) -}}
+{{- $rolling := dict "maxUnavailable" "100%" -}}
+{{- if ne .Values.deploymentMode "hostSystemd" -}}
+{{- $_ := set $spec "containers" (list (dict "name" "containerd-nydus" "command" (list "sleep" "infinity") "args" nil "livenessProbe" nil "readinessProbe" nil)) -}}
+{{- $rolling = dict "maxUnavailable" 0 "maxSurge" "100%" -}}
+{{- end -}}
 {{- if .Values.containerd.install.enable -}}
 {{- $_ := set $spec "initContainers" (list (dict "name" "containerd-config-installer" "env" $env)) -}}
 {{- end -}}
-{{- dict "spec" (dict "updateStrategy" (dict "type" "RollingUpdate" "rollingUpdate" (dict "maxUnavailable" "100%")) "template" (dict "spec" $spec)) | toJson -}}
+{{- dict "spec" (dict "updateStrategy" (dict "type" "RollingUpdate" "rollingUpdate" $rolling) "template" (dict "spec" $spec)) | toJson -}}
 {{- end -}}
