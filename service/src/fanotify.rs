@@ -10,8 +10,8 @@
 //!    block every open including the daemon's own) on each sparse data blob that is
 //!    not already fully cached. The mark goes on the blob's `.blob.data` cache file,
 //!    which is the same inode as its `blob_<i>` EROFS device file. A blob is unmarked
-//!    again once its cache fills, so warm reads bypass the daemon and regain kernel
-//!    readahead — see [`FanotifyHandler::disarm_if_complete`].
+//!    again once its cache fills, so warm reads bypass the daemon — see
+//!    [`FanotifyHandler::disarm_if_complete`].
 //! 3. Issuing a file-backed EROFS mount with the **bootstrap as the mount source**
 //!    and the data blobs as `device=` options, one `fsconfig(2)` call each:
 //!    `source=<bootstrap>`, `ro`, `device=blob_0`, `device=blob_1`, ..., then `fsmount(2)`
@@ -1144,11 +1144,10 @@ impl FanotifyHandler {
     /// every open block would stall the mount and the daemon's own descriptors.
     ///
     /// A blob whose cache is *already complete* is not marked at all. Every event it could raise
-    /// would be answered `FAN_ALLOW` after a no-op fetch, and the mark's real cost is not that
-    /// round trip but that a pre-content mark suppresses kernel readahead on the file it guards.
-    /// Leaving one armed over a fully-cached blob therefore slows down exactly the reads that
-    /// need the daemon least. See [`Self::disarm_if_complete`] for the same decision taken later,
-    /// once a blob finishes filling while the mount is live.
+    /// would be answered `FAN_ALLOW` after a no-op fetch, so leaving the mark armed only adds a
+    /// round trip through the daemon to reads that do not need it. See
+    /// [`Self::disarm_if_complete`] for the same decision taken later, once a blob finishes
+    /// filling while the mount is live.
     pub fn arm(&self) -> Result<()> {
         // `device_blobs[i]` is the hardlink to `blob_backings[i]`'s cache file: the vector is
         // built from the backings, in order, immediately after they are sorted. A hard assert
