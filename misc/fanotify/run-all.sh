@@ -70,6 +70,7 @@ run export-block-test "==== EXPORT BLOCK (4096): PASS"
 BATCH_SIZE=0x100000 run export-block-test "==== EXPORT BLOCK (4096): PASS"
 run prefetch-optimize-test "==== PREFETCH OPTIMIZE: PASS ===="
 run overlay-upper-reuse-test "==== OVERLAY UPPER REUSE: PASS ===="
+run idmap-test "==== IDMAPPED MOUNTS: PASS ===="
 run throughput-smoke "==== THROUGHPUT SMOKE: PASS ===="
 # Skips only before 7.0. A 7.0+ kernel built without CONFIG_EROFS_FS_PAGE_CACHE_SHARE fails here:
 # the Ubuntu mainline builds CI boots enable it, and a skip would hide that they stopped.

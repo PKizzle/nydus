@@ -1014,16 +1014,24 @@ impl NydusSnapshotter {
         }
     }
 
+    /// `labels` are the snapshot's own, which carry its ID mapping.
     fn rewrite_mounts_with_daemon(
         &self,
         key: &str,
         daemon_mountpoint: &Path,
         readonly: bool,
-    ) -> Vec<snapshots::api::types::Mount> {
-        vec![
-            self.overlay
-                .mount_with_daemon(key, daemon_mountpoint, readonly),
-        ]
+        labels: &HashMap<String, String>,
+    ) -> Result<Vec<snapshots::api::types::Mount>, SnapshotterError> {
+        let idmap = self
+            .overlay
+            .idmap(labels)
+            .map_err(|e| SnapshotterError::invalid_argument(format!("{e:#}")))?;
+        Ok(vec![self.overlay.mount_with_daemon(
+            key,
+            daemon_mountpoint,
+            readonly,
+            idmap.as_ref(),
+        )])
     }
 }
 
@@ -1162,7 +1170,7 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                 .resolve_nydus_mount(&parent, &labels, &key, stamp.as_ref())
                 .await?
             {
-                return Ok(self.rewrite_mounts_with_daemon(&key, &daemon_mnt, readonly));
+                return self.rewrite_mounts_with_daemon(&key, &daemon_mnt, readonly, &labels);
             }
             // A committed snapshot can inherit the stamp but has no mounts;
             // the overlay engine answers it below.
@@ -1172,7 +1180,7 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                     .resolve_stamped_daemon_mount(&parent, stamp, &key)
                     .await?
             {
-                return Ok(self.rewrite_mounts_with_daemon(&key, &daemon_mnt, readonly));
+                return self.rewrite_mounts_with_daemon(&key, &daemon_mnt, readonly, &labels);
             }
 
             self.overlay.mounts(store, &key).map_err(|e| {
@@ -1222,7 +1230,7 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                         self.resolve_nydus_mount(&parent, &labels, &key, None).await?
                     {
                         debug!(key, parent, mountpoint = %daemon_mnt.display(), "prepared nydus rootfs");
-                        return Ok(self.rewrite_mounts_with_daemon(&key, &daemon_mnt, false));
+                        return self.rewrite_mounts_with_daemon(&key, &daemon_mnt, false, &labels);
                     }
                     // Name the image for this prepare. containerd's CRI plugin
                     // sends no image label on the container rootfs prepare,
@@ -1255,7 +1263,7 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                         // No nydus meta layer exists in this chain for remove()
                         // to find the daemon by — record it on the snapshot.
                         self.stamp_daemon_ref_label(&key, image_ref, &bootstrap);
-                        return Ok(self.rewrite_mounts_with_daemon(&key, &daemon_mnt, false));
+                        return self.rewrite_mounts_with_daemon(&key, &daemon_mnt, false, &labels);
                     }
 
                     // Published nydus images: a nydus entry of the image's own
@@ -1278,7 +1286,7 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                                 // Like the auto-accel branch: no meta layer for
                                 // remove() to find the daemon by.
                                 self.stamp_daemon_ref_label(&key, &image_ref, &bootstrap);
-                                return Ok(self.rewrite_mounts_with_daemon(&key, &mountpoint, false));
+                                return self.rewrite_mounts_with_daemon(&key, &mountpoint, false, &labels);
                             }
                         }
                     }
@@ -1378,7 +1386,7 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                 .resolve_nydus_mount(&parent, &labels, &key, None)
                 .await?
             {
-                return Ok(self.rewrite_mounts_with_daemon(&key, &daemon_mnt, true));
+                return self.rewrite_mounts_with_daemon(&key, &daemon_mnt, true, &labels);
             }
             Ok(mounts)
         }
