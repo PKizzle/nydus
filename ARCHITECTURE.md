@@ -407,7 +407,8 @@ profiles still capture and persist to disk, but nothing enqueues a conversion jo
 ### 11. Containerd Contract Fidelity
 
 The proxy-plugin server honors the full containerd snapshotter contract: `Update` respects
-field-masks, `List` respects Walk filters, and the `Cleanup` RPC is wired through `clear()` into the
+field-masks, `List` respects Walk filters, `Remove` leaves the snapshot's files to the `Cleanup` RPC
+that follows containerd's garbage collection, and `Cleanup` then runs through `clear()` into the
 reconciler (`snapshotter/src/grpc/mod.rs`).
 
 ## Crate Layout

@@ -20,7 +20,7 @@ use crate::sysctl::serve_unix as serve_sysctl_unix;
 use anyhow::{Context as _, Result};
 use containerd_snapshots::{self as snapshots, Info, Kind, Usage};
 use futures::Stream;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -668,6 +668,16 @@ impl NydusSnapshotter {
             );
             self.metrics.record_unapplied_chain_refused();
         }
+    }
+
+    /// Delete the files of removed snapshots, off the reactor.
+    fn sweep_removed(&self) -> blocking::Task<()> {
+        let (overlay, store) = (self.overlay.clone(), Arc::clone(&self.store));
+        blocking::unblock(move || {
+            if let Err(e) = overlay.sweep_dirs(&store, &HashSet::new()) {
+                warn!(error = %format!("{e:#}"), "failed to delete the files of removed snapshots");
+            }
+        })
     }
 
     /// Release the references `key` held, once its row is gone from the store.
@@ -1424,8 +1434,8 @@ impl snapshots::Snapshotter for NydusSnapshotter {
             debug!(key, "remove snapshot");
             let holds = self.daemon_holds(&key);
             {
-                // remove_dir_all over an arbitrarily large snapshot tree —
-                // never inline on the shared gRPC reactor thread.
+                // Waits for the disk: never inline on the shared gRPC reactor
+                // thread.
                 let overlay = self.overlay.clone();
                 let store = Arc::clone(&self.store);
                 let remove_key = key.clone();
@@ -1434,6 +1444,9 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                     .inspect(|_| debug!(key, "removed snapshot"))
                     .map_err(|e| {
                         warn!(key, error = %e, "remove snapshot failed");
+                        // containerd's garbage collection ends here, without the
+                        // Cleanup for the snapshots it removed before.
+                        self.sweep_removed().detach();
                         grpc_error(&e)
                     })?;
             }
@@ -1490,13 +1503,16 @@ impl snapshots::Snapshotter for NydusSnapshotter {
         result
     }
 
-    /// Cleanup RPC. containerd calls this for orphan reclamation; run a single
-    /// synchronous reconciler pass (recover daemons, sweep stale daemon dirs,
-    /// cache GC, auto-zran debris) rather than the default no-op.
+    /// Cleanup RPC. containerd calls this after a garbage collection: delete
+    /// the files of the snapshots it removed, then run a single synchronous
+    /// reconciler pass (recover daemons, sweep stale daemon dirs, cache GC,
+    /// auto-zran debris). The files come first, so that a slow daemon recovery
+    /// does not hold back their space.
     async fn clear(&self) -> Result<(), Self::Error> {
         let timer = self.metrics.start_snapshot_operation("clear");
         let result = async {
             info!("cleanup RPC: running one-shot reconciler pass");
+            self.sweep_removed().await;
             self.reconciler.run_once().await.map_err(|e| {
                 warn!(error = %e, "cleanup reconciler pass failed");
                 grpc_error(&e)
@@ -1966,6 +1982,7 @@ pub(crate) mod tests {
     use crate::source::{NYDUS_DATA_LAYER, SNAPSHOT_DIFF_ID, TARGET_SNAPSHOT_REF};
     use containerd_snapshots::Snapshotter as _;
     use std::path::Path;
+    use std::time::{Duration, Instant};
     use tempfile::tempdir;
 
     fn test_snapshotter(root: &Path) -> NydusSnapshotter {
@@ -2341,12 +2358,12 @@ pub(crate) mod tests {
         pull("active-4").await;
     }
 
-    /// Cleanup finishes a Remove that was cut off while deleting the tree.
+    /// Cleanup deletes the files of removed snapshots, also those a release
+    /// that names them differently left behind.
     #[compio::test]
-    async fn cleanup_finishes_an_interrupted_remove() {
+    async fn cleanup_deletes_removed_snapshots() {
         let dir = tempfile::tempdir().unwrap();
-        let mut snapshotter = test_snapshotter(dir.path());
-        snapshotter.reconciler = Arc::new(refcount_reconciler(&snapshotter));
+        let snapshotter = test_snapshotter(dir.path());
         let removed = dir.path().join("snapshots").join(format!(
             "rm-{}",
             crate::overlay::snapshot_dir_name("sha256:gone")
@@ -2354,8 +2371,47 @@ pub(crate) mod tests {
         std::fs::create_dir_all(removed.join("fs/etc")).unwrap();
         std::fs::write(removed.join("fs/etc/passwd"), b"x").unwrap();
 
+        for key in ["a", "b"] {
+            let no_parent = String::new();
+            snapshotter
+                .prepare(key.to_string(), no_parent, HashMap::new())
+                .await
+                .unwrap();
+            snapshotter.remove(key.to_string()).await.unwrap();
+        }
+        let left = || {
+            std::fs::read_dir(dir.path().join("snapshots"))
+                .unwrap()
+                .count()
+        };
+        assert_eq!(left(), 3);
+
         snapshotter.clear().await.unwrap();
         assert!(!removed.exists());
+        assert_eq!(left(), 0);
+    }
+
+    /// containerd calls no Cleanup after a garbage collection in which a Remove failed.
+    #[compio::test]
+    async fn a_failed_remove_deletes_removed_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshotter = test_snapshotter(dir.path());
+        snapshotter
+            .prepare("a".to_string(), String::new(), HashMap::new())
+            .await
+            .unwrap();
+        snapshotter.remove("a".to_string()).await.unwrap();
+        assert!(snapshotter.remove("a".to_string()).await.is_err());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_dir(dir.path().join("snapshots"))
+            .unwrap()
+            .count()
+            > 0
+        {
+            assert!(Instant::now() < deadline, "the files were not deleted");
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[compio::test]
