@@ -6,13 +6,13 @@
 > current architecture see [ARCHITECTURE.md](../ARCHITECTURE.md).
 
 
-This document describes the design and implementation of nydus's integration
+This document describes the design and implementation of Eutykos' integration
 with [Dragonfly](https://d7y.io/) for P2P-accelerated container image
 distribution.
 
 ## Overview
 
-Nydus supports routing storage backend requests through Dragonfly's dfdaemon
+Eutykos supports routing storage backend requests through Dragonfly's dfdaemon
 to enable peer-to-peer data distribution. This reduces bandwidth pressure on
 source registries and improves pull performance in large-scale deployments.
 
@@ -171,7 +171,7 @@ Additional headers defined but used by Dragonfly internally:
 
 ### Request Priority
 
-Nydus maps its internal `RequestSource` to Dragonfly priority levels:
+Eutykos maps its internal `RequestSource` to Dragonfly priority levels:
 
 - **Prefetch** (background reads for startup optimization): priority 3 (lower
   urgency). Dragonfly can schedule these with more aggressive P2P, tolerating

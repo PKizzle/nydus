@@ -6,7 +6,7 @@ This document will walk through how to setup a nydus image service to work with 
 
 Get `nydus-image`, `nydusd`, `nydusify`, `nydusctl` and the snapshotter binaries
 (`containerd-nydus`, `nydus-migrate`, `nydus-credential-bridge`) from the
-[release](https://github.com/PKizzle/nydus/releases/latest) page — the Linux
+[release](https://github.com/PKizzle/eutykos/releases/latest) page — the Linux
 tarball ships them all, and so do the `.deb` and `.rpm` packages, which install them to `/usr/bin`
 together with a systemd unit and `/etc/nydus/config.toml`.
 
@@ -37,7 +37,7 @@ For more details about how to build nydus image, please refer to [Nydusify](./ny
 
 ## Start Nydus Snapshotter
 
-Nydus provides a containerd remote snapshotter, the single `containerd-nydus`
+Eutykos provides a containerd remote snapshotter, the single `containerd-nydus`
 binary, to prepare container rootfs with nydus formatted images. It runs the
 nydus daemon in-process (no separate `nydusd` child) and is configured by one
 unified TOML file that replaces both the legacy Go-snapshotter TOML and the
@@ -80,7 +80,7 @@ deployment) see [quickstart-containerd.md](./quickstart-containerd.md).
 
 ## [Option 1] Configure as Containerd Global Snapshotter
 
-Nydus depends on two features of Containerd:
+Eutykos depends on two features of Containerd:
 
 - Support remote snapshotter plugin
 - Support passing annotations to remote snapshotter
@@ -268,4 +268,4 @@ f4a6c6dc47e34       localhost:5000/ubuntu-nydus:latest   9 seconds ago       Run
 
 ## Integrate P2P with Dragonfly
 
-Nydus is deeply integrated with [Dragonfly](https://d7y.io/) P2P system, which can greatly reduce the network latency and the single point of network pressure for registry server, testing in the production environment shows that using Dragonfly can reduce network latency by more than 80%, to understand the performance test data and how to configure Nydus to use Dragonfly, please refer to the [doc](https://d7y.io/docs/operations/integrations/container-runtime/nydus/).
+Eutykos inherits the integration of Nydus with the [Dragonfly](https://d7y.io/) P2P system, which can greatly reduce the network latency and the single point of network pressure for registry server, testing in the production environment shows that using Dragonfly can reduce network latency by more than 80%, to understand the performance test data and how to configure Nydus to use Dragonfly, please refer to the [doc](https://d7y.io/docs/operations/integrations/container-runtime/nydus/).

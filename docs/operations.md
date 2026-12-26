@@ -114,7 +114,7 @@ their own; they block only on the local disk. On a node whose disk can stall lon
 ## cgroup v2 memory controls
 
 The snapshotter and its in-process Nydus daemons share the snapshotter
-systemd service cgroup. Nydus never moves itself into a child cgroup: doing so
+systemd service cgroup. The snapshotter never moves itself into a child cgroup: doing so
 would make systemd's service accounting incomplete. An operator can configure
 the existing cgroup at snapshotter startup instead:
 

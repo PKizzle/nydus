@@ -6,6 +6,7 @@
 
 image:
   # Image must bundle: containerd-nydus, nydus-image, nydusify (see deploy/docker/Dockerfile).
+  # ghcr.io/pkizzle/eutykos holds the same images from v3.7.0 on; this name has every release.
   repository: ghcr.io/pkizzle/nydus
   tag: ""            # defaults to .Chart.appVersion (set to the release tag by helm-release.yml)
   pullPolicy: IfNotPresent

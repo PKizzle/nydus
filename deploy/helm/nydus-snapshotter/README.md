@@ -1,9 +1,9 @@
 # nydus-snapshotter
 
-A Helm chart that deploys the Rust nydus v3 containerd remote snapshotter (`containerd-nydus`) as a
-privileged DaemonSet, either inside the pod or as a host systemd service the pod installs. The
-snapshotter provides fanotify/EROFS on-demand image mounting, a FUSE fallback, and node-local zran
-acceleration.
+A Helm chart that deploys the containerd remote snapshotter of Eutykos, a fork of Nydus
+(`containerd-nydus`), as a privileged DaemonSet, either inside the pod or as a host systemd service
+the pod installs. The snapshotter provides fanotify/EROFS on-demand image mounting, a FUSE fallback,
+and node-local zran acceleration.
 
 ## Contents
 
@@ -261,6 +261,23 @@ In `global-default` mode the installer writes the configuration but never restar
 automatically; see the [bootstrap-ordering hazard](#bootstrap-ordering-with-global-default).
 
 ### 3. Install the chart
+
+Every release publishes the chart as an OCI artifact and in a Helm repository:
+
+```bash
+helm install nydus oci://ghcr.io/pkizzle/eutykos/helm/nydus-snapshotter --version <version> \
+  --namespace nydus-system --create-namespace
+
+helm repo add nydus-snapshotter https://pkizzle.github.io/eutykos
+```
+
+> **Upgrading to 3.7.0:** GitHub Pages does not redirect the earlier address of the Helm repository,
+> `https://pkizzle.github.io/nydus`. If you added it, set the new one once with
+> `helm repo add nydus-snapshotter https://pkizzle.github.io/eutykos --force-update`, using the name
+> you gave the repository. Releases, values and the OCI location `oci://ghcr.io/pkizzle/nydus/helm`
+> need no change.
+
+To install from a checkout with an image of your own:
 
 ```bash
 helm install nydus deploy/helm/nydus-snapshotter \

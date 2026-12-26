@@ -1,6 +1,12 @@
-# CLAUDE.md — AI Agent Guide for Nydus
+# CLAUDE.md — AI Agent Guide for Eutykos
 
-> This file provides context for AI coding agents (Claude, Copilot, etc.) working on the Nydus project.
+> This file provides context for AI coding agents (Claude, Copilot, etc.) working on Eutykos, a fork of
+> [Nydus](https://github.com/dragonflyoss/nydus).
+
+> **Naming:** Eutykos is the project. "Nydus" stays for upstream, the image format and every
+> interface: programs, crates, systemd unit, paths, sockets, settings, metrics, snapshot labels,
+> media types, chart, package and download file names, and the containerd snapshotter `nydus`.
+> Never rename those: existing nodes, images and scripts depend on them.
 
 ## Quick Start
 

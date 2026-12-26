@@ -321,7 +321,7 @@ jobs:
       if: github.event_name == 'push'
       uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
       with:
-        name: "Nydus Image Service ${{ env.tag }}"
+        name: "Eutykos ${{ env.tag }}"
         prerelease: ${{ steps.latest.outputs.prerelease }}
         make_latest: ${{ steps.latest.outputs.make_latest }}
         body: ${{ env.notes }}
