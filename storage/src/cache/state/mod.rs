@@ -245,6 +245,19 @@ pub trait RangeMap: Send + Sync {
         false
     }
 
+    /// How many chunks are not marked ready, if the map counts them. The count is this
+    /// process's, so it can only say a chunk is missing: confirm a "none missing" with
+    /// [Self::is_ready_except].
+    fn not_ready_count(&self) -> Option<u32> {
+        None
+    }
+
+    /// Whether every chunk is marked ready but those `skip` names, from the map's shared state.
+    /// `false` when the map cannot tell.
+    fn is_ready_except(&self, _skip: &dyn Fn(u32) -> bool) -> bool {
+        false
+    }
+
     /// Record every ready chunk as checked against its digest with the data file at
     /// `data_stamp`, or with `None` that they are not.
     fn set_verified(&self, _data_stamp: Option<u64>) -> StorageResult<()> {

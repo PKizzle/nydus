@@ -8,6 +8,10 @@
 #   3. a successor that took over a mount revokes a corrupt cached chunk only when that mount
 #      opened the blob marked (the root-only nydus-service test, run from SERVICE_TEST_BIN, the
 #      `cargo test -p nydus-service --lib --no-run` binary, or through cargo when unset).
+#   4. a corrupt cached chunk is not punched while another mount, which opened the cache file
+#      unmarked or whose group dropped its mark, serves it, and is once that mount is gone (the
+#      same way), and a successor taking over a complete, unmarked blob leaves it unmarked and
+#      still revokes a chunk later found corrupt under a mark.
 # Requirements as for runtime-test.sh: Linux >= 6.14, root, ROOT on ext4 (not tmpfs).
 set -u
 
@@ -119,6 +123,19 @@ OUT=$(NYDUS_FANOTIFY_TEST_DIR="$ROOT/takeover" "${TEST[@]}" \
 echo "$OUT" | tail -5
 echo "$OUT" | grep -q "test result: ok. 1 passed" || fail "the takeover revoke test failed"
 echo "case 3: a successor revokes only over a mount that opened the blob marked"
+
+step "case 4: no revoke while another mount serves the cache file"
+for t in a_chunk_is_not_punched_while_another_mount_serves_the_cache \
+         a_chunk_is_not_punched_while_a_disarmed_mount_serves_the_cache \
+         a_takeover_of_a_disarmed_blob_keeps_it_unmarked_and_revokes_safely \
+         a_takeover_is_not_held_up_by_a_locked_mount_registry \
+         a_failed_mount_leaves_no_registry_entry; do
+  mkdir -p "$ROOT/$t"
+  OUT=$(NYDUS_FANOTIFY_TEST_DIR="$ROOT/$t" "${TEST[@]}" "fanotify::tests::$t" --ignored --exact --nocapture 2>&1)
+  echo "$OUT" | tail -5
+  echo "$OUT" | grep -q "test result: ok. 1 passed" || fail "$t failed"
+done
+echo "case 4: a chunk is revoked only once no other mount serves its cache file, and safely after a takeover of an unmarked blob"
 
 echo
 echo "==== FANOTIFY FILL VALIDATION: PASS ===="

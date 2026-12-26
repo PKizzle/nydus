@@ -87,6 +87,14 @@ impl RangeMap for IndexedChunkMap {
         self.map.bitmap_ready_chunks() == Some(0)
     }
 
+    fn not_ready_count(&self) -> Option<u32> {
+        Some(self.map.not_ready_count())
+    }
+
+    fn is_ready_except(&self, skip: &dyn Fn(u32) -> bool) -> bool {
+        self.map.is_ready_except(skip)
+    }
+
     fn set_verified(&self, data_stamp: Option<u64>) -> StorageResult<()> {
         self.map.set_verified(data_stamp)
     }

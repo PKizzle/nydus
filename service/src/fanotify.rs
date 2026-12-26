@@ -24,7 +24,8 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{ErrorKind, Result};
+use std::io::{ErrorKind, Result, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -162,22 +163,22 @@ struct BlobBacking {
     dev: u64,
     ino: u64,
     blob: AssertBlobThreadSafe,
-    /// Excludes cache invalidation from in-flight fetches for *this* blob.
+    /// Excludes chunk revocation from in-flight fetches for *this* blob.
     ///
     /// Serving takes it shared (many worker threads fill ranges concurrently, which is the
-    /// whole point of the worker pool); [`FanotifyHandler::invalidate`] takes it exclusively.
+    /// whole point of the worker pool); the verifier's revocation takes it exclusively.
     ///
-    /// Without it, a fetch that started before an invalidation can write its chunk *after* the
+    /// Without it, a fetch that started before a revocation can write its chunk *after* the
     /// hole punch and then mark that chunk ready — leaving the map claiming ready for bytes
     /// that were just discarded, which is served to the next reader as zeros. Per-blob rather
-    /// than global so invalidating one blob does not stall reads of the others.
+    /// than global so revoking a chunk of one blob does not stall reads of the others.
     io_lock: RwLock<()>,
     /// Whether this blob's `FAN_PRE_ACCESS` mark is believed to be armed.
     ///
     /// Only ever a syscall-avoidance hint, never a correctness input: [`FanotifyHandler::arm`]
     /// clears it for blobs that were already complete at startup and
-    /// [`FanotifyHandler::disarm_if_complete`] clears it once a blob finishes filling, but
-    /// [`FanotifyHandler::invalidate`] re-marks *unconditionally* rather than consulting it.
+    /// [`FanotifyHandler::disarm_if_complete`] clears it once a blob finishes filling, but a
+    /// revocation re-marks *unconditionally* rather than consulting it.
     /// So a stale value in either direction costs at most one redundant `fanotify_mark`, and
     /// cannot leave an unmarked blob whose bytes are about to be punched away.
     ///
@@ -187,6 +188,9 @@ struct BlobBacking {
     armed: AtomicBool,
     /// The cache file's path, next to which the mount's marked-open record lives.
     cache_path: PathBuf,
+    /// This handler's entry in the cache file's mount registry, held locked shared while the
+    /// handler lives (see [`other_live_mounts`]).
+    mount_entry: Mutex<Option<File>>,
 }
 
 impl BlobBacking {
@@ -236,7 +240,8 @@ impl BlobBacking {
             .is_some_and(|obj| obj.is_served_data_verified())
     }
 
-    /// Whether every byte of this blob is already in its cache file.
+    /// Whether every byte of this blob that a file of the mount maps is already in its cache
+    /// file; chunks no bootstrap references stay holes the kernel never serves as file data.
     ///
     /// `false` whenever the answer is unavailable, which keeps the mark armed -- the direction
     /// that costs performance rather than correctness.
@@ -906,6 +911,8 @@ impl FanotifyHandler {
         for backing in &handler.blob_backings {
             backing.armed.store(true, Ordering::Release);
         }
+        // Not entered in the mount registry here: its lock may be held, and events queued on
+        // the group wait for workers. The caller enters it once they run (`enter_live_mount`).
 
         Ok(handler)
     }
@@ -1031,6 +1038,7 @@ impl FanotifyHandler {
                 io_lock: RwLock::new(()),
                 armed: AtomicBool::new(false),
                 cache_path,
+                mount_entry: Mutex::new(None),
             });
         }
 
@@ -1206,15 +1214,15 @@ impl FanotifyHandler {
     ///
     /// Two different things make this safe, and it is worth keeping them apart:
     ///
-    /// * Against [`Self::invalidate`]: the caller still holds the blob's `io_lock` **shared**,
-    ///   and invalidation takes it exclusively, so bytes cannot be punched out from under a
-    ///   blob we are in the middle of unmarking.
+    /// * Against a revocation: the caller still holds the blob's `io_lock` **shared**, and
+    ///   revocation takes it exclusively, so bytes cannot be punched out from under a blob we
+    ///   are in the middle of unmarking.
     /// * Against a *concurrent fetch* on another worker, the lock gives nothing -- it is shared,
     ///   so those workers hold it too. What rules that race out is the storage layer's ordering:
     ///   a chunk's bytes are pwritten before its ready bit is set (`persist_chunk_data` in
-    ///   `storage/src/cache/cachedfile.rs`), and `is_all_data_ready` is exactly "no chunk is
-    ///   still not-ready". So an all-ready blob cannot have a write still in flight, and
-    ///   unmarking it cannot expose an unfilled hole.
+    ///   `storage/src/cache/cachedfile.rs`), and `is_all_data_ready` is exactly "no referenced
+    ///   chunk is still not-ready". So such a blob cannot have a write of file data still in
+    ///   flight, and unmarking it cannot expose an unfilled hole as file data.
     ///
     /// Failure is logged and swallowed. The mark staying on is the status quo, not a hazard, and
     /// a read that has just been served correctly must not be turned into a denial because an
@@ -1242,8 +1250,8 @@ impl FanotifyHandler {
                 blob_id
             ),
             Err(e) => {
-                // Restore the hint. Believing a mark is armed when it is not merely costs
-                // `invalidate` a redundant `FAN_MARK_ADD`; it re-marks unconditionally either
+                // Restore the hint. Believing a mark is armed when it is not merely costs a
+                // revocation a redundant `FAN_MARK_ADD`; it re-marks unconditionally either
                 // way, so neither value can strand a blob unmarked over punched-out bytes.
                 backing.armed.store(true, Ordering::Release);
                 warn!(
@@ -1279,6 +1287,67 @@ impl FanotifyHandler {
         match (recorded, mount_unique_id(&self.mountpoint)) {
             (Ok(recorded), Ok(live)) => recorded.trim() == live.to_string(),
             _ => false,
+        }
+    }
+
+    /// Whether a chunk of this blob may be punched out now: [`Self::can_revoke`], and no other
+    /// live mount serves the cache file. A punched chunk must be re-marked on every group that
+    /// serves the file, and this handler can re-mark only its own: another group whose mark is
+    /// already dropped, or a mount that opened the file unmarked, would read the hole as
+    /// zeros. Call it with the mount registry locked.
+    fn may_punch(&self, backing: &BlobBacking) -> bool {
+        if !self.can_revoke(backing) {
+            return false;
+        }
+        let others = mount_unique_id(&self.mountpoint)
+            .and_then(|own| other_live_mounts(&backing.cache_path, own));
+        match others {
+            Ok(others) if others.is_empty() => true,
+            Ok(others) => {
+                warn!(
+                    "fanotify: not revoking chunks of blob {}: its cache file is also served by                      {others:?}",
+                    backing.blob.blob_info().blob_id()
+                );
+                false
+            }
+            Err(e) => {
+                warn!(
+                    "fanotify: not revoking chunks of blob {}: cannot tell which mounts serve                      its cache file: {e}",
+                    backing.blob.blob_info().blob_id()
+                );
+                false
+            }
+        }
+    }
+
+    /// Enter the live mount at the mountpoint in the mount registry of every blob, for a
+    /// handler that serves a mount it did not make (a takeover, or a heal over a live mount).
+    /// A failure leaves the mount unregistered, which only keeps others from punching less
+    /// often than they could: an entry that cannot be made is logged.
+    pub(crate) fn enter_live_mount(&self) {
+        let id = match mount_unique_id(&self.mountpoint) {
+            Ok(id) => id,
+            Err(e) => {
+                warn!(
+                    "fanotify: cannot identify the mount at {}: {e}; it is not in the mount \
+                     registry of its blobs",
+                    self.mountpoint.display()
+                );
+                return;
+            }
+        };
+        for backing in &self.blob_backings {
+            let entry = lock_mount_registry(&backing.cache_path).and_then(|_registry| {
+                hold_mount_entry(&backing.cache_path, &id.to_string(), &self.mountpoint)
+            });
+            match entry {
+                Ok(file) => *backing.mount_entry.lock().unwrap() = Some(file),
+                Err(e) => warn!(
+                    "fanotify: cannot enter {} in the mount registry of {:?}: {e}",
+                    self.mountpoint.display(),
+                    backing.cache_path
+                ),
+            }
         }
     }
 
@@ -1329,10 +1398,12 @@ impl FanotifyHandler {
             return Ok(());
         }
         let stop = || !self.active.load(Ordering::Acquire) || self.is_failed();
-        let revocable = self.can_revoke(backing);
         let mut users: Option<HashMap<u32, Vec<PathBuf>>> = None;
         let mut revoke = |chunk: &dyn BlobChunkInfo| -> nydus_storage::StorageResult<bool> {
-            if !revocable {
+            // Held through the punch, so no other mount of the file starts meanwhile.
+            let _registry = lock_mount_registry(&backing.cache_path)
+                .map_err(|e| nydus_storage::StorageError::cache_io("lock the mount registry", e))?;
+            if !self.may_punch(backing) {
                 return Ok(false);
             }
             let users = match &mut users {
@@ -1452,7 +1523,55 @@ impl FanotifyHandler {
                  instead of stacking a second one",
                 self.mountpoint.display()
             );
+            self.enter_live_mount();
             return Ok(());
+        }
+        // Every mount of a cache file is entered in its mount registry before it opens the file,
+        // under the registry lock a revocation holds through its punch. So a revocation either
+        // finishes first, and the blob is found incomplete or unverified below (from the shared
+        // bitmap, so also when another process revoked) and marked, or sees this mount and
+        // punches nothing.
+        let mut caches: Vec<&Path> = self
+            .blob_backings
+            .iter()
+            .map(|b| b.cache_path.as_path())
+            .collect();
+        caches.sort_unstable();
+        caches.dedup();
+        let _registries = caches
+            .iter()
+            .map(|cache| lock_mount_registry(cache))
+            .collect::<Result<Vec<_>>>()?;
+        for backing in &self.blob_backings {
+            let complete = backing.is_fully_cached() && backing.is_verified();
+            if !backing.armed.load(Ordering::Acquire) && !complete {
+                self.rearm(backing)?;
+            }
+        }
+        static PENDING: AtomicU64 = AtomicU64::new(0);
+        let pending = format!(
+            "pending-{}-{}",
+            std::process::id(),
+            PENDING.fetch_add(1, Ordering::Relaxed)
+        );
+        // A mount that did not happen leaves no entry behind.
+        let forget_pending = |entries: Vec<File>| {
+            drop(entries);
+            for backing in &self.blob_backings {
+                let _ = std::fs::remove_file(mount_entry_path(&backing.cache_path, &pending));
+            }
+        };
+        let mut entries = Vec::with_capacity(self.blob_backings.len());
+        for backing in &self.blob_backings {
+            // Prunes the entries of mounts that are gone, so they do not pile up.
+            let _ = other_live_mounts(&backing.cache_path, u64::MAX);
+            match hold_mount_entry(&backing.cache_path, &pending, &self.mountpoint) {
+                Ok(entry) => entries.push(entry),
+                Err(e) => {
+                    forget_pending(entries);
+                    return Err(e);
+                }
+            }
         }
         let share = self.inode_share_domain.as_deref().filter(|domain| {
             let unverified = self.unverified_blobs();
@@ -1472,15 +1591,34 @@ impl FanotifyHandler {
             }
             refused.is_none()
         });
-        mount_erofs(
+        if let Err(e) = mount_erofs(
             &self.bootstrap_path,
             &self.device_blobs,
             &self.mountpoint,
             share,
-        )?;
+        ) {
+            forget_pending(entries);
+            return Err(e);
+        }
         // Record, per blob, that this mount opened it marked, so that this handler and any that
         // takes the mount over may revoke its chunks; a blob it opened unmarked has none.
-        match mount_unique_id(&self.mountpoint) {
+        let id = mount_unique_id(&self.mountpoint);
+        for (backing, entry) in self.blob_backings.iter().zip(entries) {
+            // An entry left pending still counts while this handler holds it.
+            if let Ok(id) = &id
+                && let Err(e) = std::fs::rename(
+                    mount_entry_path(&backing.cache_path, &pending),
+                    mount_entry_path(&backing.cache_path, &id.to_string()),
+                )
+            {
+                warn!(
+                    "fanotify: cannot name the mount registry entry of {:?}: {e}",
+                    backing.cache_path
+                );
+            }
+            *backing.mount_entry.lock().unwrap() = Some(entry);
+        }
+        match id {
             Ok(id) => {
                 for backing in &self.blob_backings {
                     let record = marked_mount_record(&backing.cache_path);
@@ -2160,102 +2298,11 @@ impl FanotifyHandler {
         record_event(outcome, started.elapsed());
 
         // That fetch may have been the one that completed the blob. Still under the shared
-        // `io_lock`, so this cannot interleave with an invalidation.
+        // `io_lock`, so this cannot interleave with a revocation.
         self.disarm_if_complete(backing);
 
         Ok(())
     }
-
-    /// Invalidate the on-demand cache for a blob, so its data is fetched afresh on next access.
-    ///
-    /// Three things make the cached data "present", and **all** have to be revoked, in this
-    /// order:
-    ///
-    /// 0. the `FAN_PRE_ACCESS` mark, which [`Self::arm`] and [`Self::disarm_if_complete`] drop
-    ///    from blobs whose cache is complete. An unmarked blob raises no event, so punching its
-    ///    bytes without re-marking first hands the next reader a hole full of zeros -- the exact
-    ///    corruption this path exists to prevent. Re-marking is unconditional rather than
-    ///    conditional on [`BlobBacking::armed`]: `FAN_MARK_ADD` on an already-marked inode is a
-    ///    no-op, so doing it always is both cheaper to reason about and immune to a stale hint.
-    /// 1. the chunk map, which records which chunks have been fetched. The fetch path consults
-    ///    it first ([`is_range_all_ready`] short-circuits, and every chunk goes through
-    ///    `check_ready_and_mark_pending`), so a stale map means a `FAN_PRE_ACCESS` event is
-    ///    answered without fetching anything;
-    /// 2. the bytes themselves, deallocated with `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`
-    ///    so the file keeps its size and reads still raise events.
-    ///
-    /// Clearing the map *before* punching is the whole correctness argument. The bad window in
-    /// this order is "map says not-ready, bytes still there" — a wasted re-fetch, correct data.
-    /// The reverse order's window is "map says ready, bytes gone", which the kernel serves to
-    /// the reader as zeros: silent corruption, and precisely what the pre-content path exists
-    /// to prevent. The `io_lock` closes the matching race against fetches already in flight.
-    ///
-    /// [`is_range_all_ready`]: nydus_storage::cache::state::RangeMap::is_range_all_ready
-    pub fn invalidate(&self, blob_id: String) -> Result<()> {
-        let backing = self
-            .blob_backings
-            .iter()
-            .find(|b| b.blob.blob_info().blob_id() == blob_id)
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    ErrorKind::NotFound,
-                    format!("fanotify: cannot invalidate unknown blob {}", blob_id),
-                )
-            })?;
-
-        // Exclusive: no fetch may be between "wrote the bytes" and "marked them ready" while
-        // the steps below run.
-        let _invalidating = backing
-            .io_lock
-            .write()
-            .map_err(|_| std::io::Error::other("fanotify: blob io lock poisoned"))?;
-
-        let obj = backing.blob.blob().get_blob_object().ok_or_else(|| {
-            std::io::Error::other(format!("fanotify: blob object unavailable for {}", blob_id))
-        })?;
-        let fd = backing.blob.file().as_raw_fd();
-
-        invalidate_in_order(
-            // Step 0 — re-arm, so the punched blob raises events again.
-            || self.rearm(backing),
-            // Step 1 — revoke the readiness bookkeeping.
-            || {
-                obj.reset_data_ready().map_err(|e| {
-                    std::io::Error::other(format!(
-                        "fanotify: cannot revoke ready state for blob {}: {}; \
-                         refusing to punch its cache (would serve zeros)",
-                        blob_id, e
-                    ))
-                })
-            },
-            // Step 2 — discard the bytes.
-            || punch_hole(fd, 0, fd_file_size(fd)?),
-        )?;
-
-        info!("fanotify: invalidated cache for blob {}", blob_id);
-        Ok(())
-    }
-}
-
-/// Run a cache invalidation in the only safe order: re-arm the mark, revoke the readiness
-/// bookkeeping, *then* discard the bytes.
-///
-/// Factored out of [`FanotifyHandler::invalidate`] so both the ordering and the fail-closed
-/// behaviour are unit-testable without a live blob or a 6.14 kernel.
-///
-/// Every step is a promise that the data is present, and each must be withdrawn before the
-/// bytes go away. If either withdrawal fails the bytes MUST stay: punching them while the mark
-/// is off (no event is raised at all) or while the chunk map still claims they are cached is
-/// exactly what makes a later reader see zeros. Leaving a populated cache in place is merely
-/// wasteful, so the failure direction is the safe one.
-fn invalidate_in_order(
-    rearm_mark: impl FnOnce() -> Result<()>,
-    revoke_ready: impl FnOnce() -> Result<()>,
-    discard_bytes: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    rearm_mark()?;
-    revoke_ready()?;
-    discard_bytes()
 }
 
 /// Where [`FanotifyHandler::mount`] records that the live mount opened a blob marked.
@@ -2263,6 +2310,127 @@ fn marked_mount_record(cache_path: &Path) -> PathBuf {
     let mut name = cache_path.as_os_str().to_owned();
     name.push(".marked-mount");
     PathBuf::from(name)
+}
+
+/// The entry `name` of the mount registry of the cache file `cache_path`.
+///
+/// Every mount that serves a cache file has an entry `<cache>.mount-<unique mount id>` holding
+/// its mountpoint, kept locked shared by each handler serving that mount, and entered under
+/// [`lock_mount_registry`] before the mount opens the file. A chunk punched out of the file
+/// must be re-marked on every group that serves it, and a handler can re-mark only its own, so
+/// a handler revokes only while no other mount is live ([`other_live_mounts`]). This assumes
+/// every mount of the file is made by this code in one mount namespace: a mount made by a
+/// release without the registry, or one in another namespace once its handler is gone, is not
+/// seen. Both ways it can err keep chunks rather than punch them: a daemon that died without a
+/// successor leaves its mount, and so its entry, live until the mount goes, and no other
+/// handler revokes meanwhile.
+fn mount_entry_path(cache_path: &Path, name: &str) -> PathBuf {
+    let mut path = cache_path.as_os_str().to_owned();
+    path.push(".mount-");
+    path.push(name);
+    PathBuf::from(path)
+}
+
+/// `flock(2)` on `file`, retried when interrupted.
+fn flock(file: &File, operation: libc::c_int) -> Result<()> {
+    loop {
+        // SAFETY: `flock` only takes the descriptor of the open `file` and an integer.
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// Lock the mount registry of `cache_path` exclusively, until the returned file is dropped.
+fn lock_mount_registry(cache_path: &Path) -> Result<File> {
+    let mut path = cache_path.as_os_str().to_owned();
+    path.push(".mounts.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(PathBuf::from(path))?;
+    flock(&file, libc::LOCK_EX)?;
+    Ok(file)
+}
+
+/// Create or open the registry entry `name` of `cache_path` for the mount at `mountpoint`,
+/// locked shared until the returned file is dropped. Call it with the registry locked.
+fn hold_mount_entry(cache_path: &Path, name: &str, mountpoint: &Path) -> Result<File> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(mount_entry_path(cache_path, name))?;
+    flock(&file, libc::LOCK_SH)?;
+    (&file).write_all(mountpoint.as_os_str().as_encoded_bytes())?;
+    Ok(file)
+}
+
+/// The entries of the mount registry of `cache_path` other than the mount `own` that are
+/// live, removing the others. An entry is live while a handler holds it, or while the mount it
+/// names is still at its mountpoint (a takeover before the successor holds it). Call it with
+/// the registry locked.
+fn other_live_mounts(cache_path: &Path, own: u64) -> Result<Vec<String>> {
+    let (Some(dir), Some(file_name)) = (cache_path.parent(), cache_path.file_name()) else {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("{cache_path:?} names no file in a directory"),
+        ));
+    };
+    let mut prefix = file_name.to_owned();
+    prefix.push(".mount-");
+    let prefix = prefix.as_encoded_bytes();
+    let own = own.to_string();
+    let mut live = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.as_encoded_bytes().strip_prefix(prefix) else {
+            continue;
+        };
+        let suffix = String::from_utf8_lossy(suffix).into_owned();
+        if suffix == own {
+            continue;
+        }
+        if mount_entry_is_live(&entry.path(), &suffix)? {
+            live.push(suffix);
+        } else if let Err(e) = std::fs::remove_file(entry.path())
+            && e.kind() != ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+    }
+    Ok(live)
+}
+
+fn mount_entry_is_live(path: &Path, name: &str) -> Result<bool> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    match flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(true),
+        Err(e) => return Err(e),
+    }
+    // Held by nobody: live while its mount is still at its mountpoint. A pending entry has no
+    // id to tell its mount from a later one there (its daemon died, or the rename after the
+    // mount failed), so any mount there keeps it.
+    let mountpoint = std::fs::read(path)?;
+    let mountpoint = Path::new(std::ffi::OsStr::from_bytes(&mountpoint));
+    Ok(match name.parse::<u64>() {
+        Ok(id) => mount_unique_id(mountpoint).is_ok_and(|live| live == id),
+        Err(_) => is_mounted_at(mountpoint),
+    })
 }
 
 /// The kernel's unique id (`STATX_MNT_ID_UNIQUE`) of the mount at `mountpoint`, which no later
@@ -2326,27 +2494,6 @@ fn drop_page_cache(path: &Path) {
             path.display()
         );
     }
-}
-
-/// Deallocate `[offset, offset + len)` of the cache file `fd`, keeping its size, so the range
-/// reads as a hole and raises pre-content events again.
-fn punch_hole(fd: RawFd, offset: u64, len: u64) -> Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
-    // SAFETY: `fallocate` only takes integers; `fd` is the blob's open cache file descriptor.
-    let ret = unsafe {
-        libc::fallocate(
-            fd,
-            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-            offset as libc::off_t,
-            len as libc::off_t,
-        )
-    };
-    if ret != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// Lower the calling thread to the lowest CPU priority and the idle I/O class, best effort.
@@ -2697,18 +2844,6 @@ pub fn fuzz_event_buffer(buf: &[u8]) -> usize {
         }
     });
     ranges
-}
-
-/// Get the current size of an open file descriptor.
-fn fd_file_size(fd: RawFd) -> Result<u64> {
-    // SAFETY: `stat` is plain-old-data; `fstat` only writes into it.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `st` is a writable `stat` that outlives the call; a bad fd only makes `fstat` fail.
-    let ret = unsafe { libc::fstat(fd, &mut st) };
-    if ret != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(st.st_size as u64)
 }
 
 // The fanotify fd is closed when OwnedFd drops. `FanotifyHandler` derives Send/Sync
@@ -3234,6 +3369,328 @@ pub(crate) mod tests {
         assert_eq!(read_all_cold(&mnt), good);
         second.stop();
         umount(&mnt);
+    }
+
+    /// A handler finding a corrupt chunk does not punch it out while another mount serves the
+    /// cache file: a mount that opened the file unmarked (its cache was complete and verified)
+    /// raises no event for the hole and would read it as zeros, and so would one whose group
+    /// dropped its mark, once this handler's mark goes. Once the other mount is gone, the chunk
+    /// is revoked and filled again.
+    #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
+    fn a_chunk_is_not_punched_while_another_mount_serves_the_cache() {
+        use super::*;
+
+        let (work, mgr) = fanotify_fixture("punch-shared");
+        let stage = work.path().join("stage");
+        let stage_s = stage.to_str().unwrap();
+        let mnt = |n: u32| work.path().join(format!("mnt{n}"));
+        let start = |n: u32| {
+            let handler = Arc::new(
+                FanotifyHandler::new(stage_s, mnt(n).to_str().unwrap(), mgr.clone(), 1).unwrap(),
+            );
+            spawn_worker(&handler);
+            handler.arm().unwrap();
+            handler.mount().unwrap();
+            handler
+        };
+        // A complete, verified, sealed cache.
+        let first = start(0);
+        let good = read_all_cold(&mnt(0));
+        first.spawn_verifier().unwrap().join().unwrap();
+        assert!(first.is_blob_verified(FIXTURE_BLOB));
+        first.stop();
+        umount(&mnt(0));
+        first.seal();
+        drop(first);
+        nydus_storage::factory::BLOB_FACTORY.forget("punch-shared");
+
+        // Opened unmarked, since it is complete and verified.
+        let unmarked = start(1);
+        assert!(!unmarked.blob_backings[0].armed.load(Ordering::Acquire));
+        let backing = &unmarked.blob_backings[0];
+        let users = unmarked.chunk_users(backing).unwrap();
+        let (&victim, paths) = users.iter().next().unwrap();
+        let chunk = backing.blob.blob().get_chunk_info(victim).unwrap();
+        let is_ready = || {
+            backing
+                .blob
+                .blob()
+                .get_chunk_map()
+                .is_ready(chunk.as_ref())
+                .unwrap()
+        };
+        // Corrupt the chunk on disk: the cache is no longer verified, so the next mount opens
+        // it marked and its verifier finds the chunk.
+        let corrupt = vec![0x5au8; chunk.uncompressed_size() as usize];
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&backing.cache_path)
+            .unwrap()
+            .write_all_at(&corrupt, chunk.uncompressed_offset())
+            .unwrap();
+        let marked = start(2);
+        assert!(marked.blob_backings[0].armed.load(Ordering::Acquire));
+        marked.spawn_verifier().unwrap().join().unwrap();
+        assert!(
+            is_ready(),
+            "chunk {victim} was punched under a mount that opened it unmarked"
+        );
+        let read = |n: u32, path: &Path| {
+            let file = mnt(n).join(path);
+            drop_page_cache(&file);
+            std::fs::read(file).unwrap()
+        };
+        let good: HashMap<_, _> = good
+            .into_iter()
+            .map(|(p, d)| (p.strip_prefix(mnt(0)).unwrap().to_path_buf(), d))
+            .collect();
+        for path in paths {
+            let before = read(1, path);
+            assert_eq!(before.len(), good[path].len());
+            // The corrupt bytes or the right ones, never a hole.
+            assert!(
+                before
+                    .iter()
+                    .zip(&good[path])
+                    .all(|(r, g)| r == g || *r == 0x5a),
+                "the unmarked mount reads zeros in {path:?}"
+            );
+        }
+
+        // With the other mount gone, the chunk is revoked and read right again.
+        unmarked.stop();
+        umount(&mnt(1));
+        drop(unmarked);
+        marked.spawn_verifier().unwrap().join().unwrap();
+        for path in paths {
+            assert_eq!(read(2, path), good[path], "{path:?}");
+        }
+        marked.stop();
+        umount(&mnt(2));
+    }
+
+    /// A handler finding a corrupt chunk does not punch it out while another mount whose group
+    /// dropped its mark serves the cache file: that mount would read the hole as zeros once
+    /// this handler, the only one marking the file, stops.
+    #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
+    fn a_chunk_is_not_punched_while_a_disarmed_mount_serves_the_cache() {
+        use super::*;
+
+        let (work, mgr) = fanotify_fixture("punch-disarmed");
+        let stage = work.path().join("stage");
+        let stage_s = stage.to_str().unwrap();
+        let mnt = |n: u32| work.path().join(format!("mnt{n}"));
+        let start = |n: u32| {
+            let handler = Arc::new(
+                FanotifyHandler::new(stage_s, mnt(n).to_str().unwrap(), mgr.clone(), 1).unwrap(),
+            );
+            spawn_worker(&handler);
+            handler.arm().unwrap();
+            handler.mount().unwrap();
+            handler
+        };
+        // Filled through its mark, which drops once the cache is complete and verified.
+        let disarmed = start(1);
+        let good = read_all_cold(&mnt(1));
+        disarmed.spawn_verifier().unwrap().join().unwrap();
+        assert!(!disarmed.blob_backings[0].armed.load(Ordering::Acquire));
+        let backing = &disarmed.blob_backings[0];
+        let users = disarmed.chunk_users(backing).unwrap();
+        let (&victim, paths) = users.iter().next().unwrap();
+        let chunk = backing.blob.blob().get_chunk_info(victim).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&backing.cache_path)
+            .unwrap()
+            .write_all_at(
+                &vec![0x5au8; chunk.uncompressed_size() as usize],
+                chunk.uncompressed_offset(),
+            )
+            .unwrap();
+        let marked = start(2);
+        marked.spawn_verifier().unwrap().join().unwrap();
+        assert!(
+            backing
+                .blob
+                .blob()
+                .get_chunk_map()
+                .is_ready(chunk.as_ref())
+                .unwrap(),
+            "chunk {victim} was punched under a mount whose group dropped its mark"
+        );
+        marked.stop();
+        umount(&mnt(2));
+        drop(marked);
+        let good: HashMap<_, _> = good
+            .into_iter()
+            .map(|(p, d)| (p.strip_prefix(mnt(1)).unwrap().to_path_buf(), d))
+            .collect();
+        for path in paths {
+            let file = mnt(1).join(path);
+            drop_page_cache(&file);
+            let read = std::fs::read(&file).unwrap();
+            assert_eq!(read.len(), good[path].len());
+            // The corrupt bytes or the right ones, never a hole.
+            assert!(
+                read.iter()
+                    .zip(&good[path])
+                    .all(|(r, g)| r == g || *r == 0x5a),
+                "{path:?} reads zeros"
+            );
+        }
+        disarmed.stop();
+        umount(&mnt(1));
+    }
+
+    /// The marks `group` holds, from its fdinfo.
+    fn marks_of(group: &impl AsRawFd) -> usize {
+        std::fs::read_to_string(format!("/proc/self/fdinfo/{}", group.as_raw_fd()))
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("fanotify ino:"))
+            .count()
+    }
+
+    /// A successor that takes over a group whose blob is complete and unmarked (the restart
+    /// takeover, and the in-place heal, which takes the group over the same way) leaves it
+    /// unmarked and serves its reads from the cache without filling. A chunk later found
+    /// corrupt is still revoked safely: the successor marks the blob again first, and the read
+    /// is filled and right.
+    #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
+    fn a_takeover_of_a_disarmed_blob_keeps_it_unmarked_and_revokes_safely() {
+        use super::*;
+
+        let (work, mgr) = fanotify_fixture("takeover-disarmed");
+        let (stage, mnt) = (work.path().join("stage"), work.path().join("mnt"));
+        let (stage_s, mnt_s) = (stage.to_str().unwrap(), mnt.to_str().unwrap());
+        let first = Arc::new(FanotifyHandler::new(stage_s, mnt_s, mgr.clone(), 1).unwrap());
+        spawn_worker(&first);
+        first.arm().unwrap();
+        first.mount().unwrap();
+        let good = read_all_cold(&mnt);
+        first.spawn_verifier().unwrap().join().unwrap();
+        assert!(!first.blob_backings[0].armed.load(Ordering::Acquire));
+        assert_eq!(marks_of(&first.fan_fd), 0);
+
+        let group = first.get_file().unwrap();
+        first.stop_workers();
+        let second = Arc::new(
+            FanotifyHandler::from_restored_fd(stage_s, mnt_s, mgr.clone(), 1, group).unwrap(),
+        );
+        spawn_worker(&second);
+        second.spawn_verifier().unwrap().join().unwrap();
+        assert_eq!(
+            marks_of(&second.fan_fd),
+            0,
+            "the successor marked a complete blob"
+        );
+        let backing = &second.blob_backings[0];
+        let ctime = || {
+            let m = std::fs::metadata(&backing.cache_path).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        let before = ctime();
+        assert_eq!(read_all_cold(&mnt), good);
+        assert_eq!(ctime(), before, "the successor filled a complete blob");
+
+        // A chunk corrupted on disk is found by the next check and revoked under a mark.
+        let users = second.chunk_users(backing).unwrap();
+        let (&victim, paths) = users.iter().next().unwrap();
+        let chunk = backing.blob.blob().get_chunk_info(victim).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&backing.cache_path)
+            .unwrap()
+            .write_all_at(
+                &vec![0x5au8; chunk.uncompressed_size() as usize],
+                chunk.uncompressed_offset(),
+            )
+            .unwrap();
+        second.spawn_verifier().unwrap().join().unwrap();
+        assert_eq!(
+            marks_of(&second.fan_fd),
+            1,
+            "revoked without marking the blob"
+        );
+        let good: HashMap<_, _> = good.into_iter().collect();
+        for path in paths {
+            let file = mnt.join(path);
+            drop_page_cache(&file);
+            assert_eq!(std::fs::read(&file).unwrap(), good[&file], "{path:?}");
+        }
+        second.stop();
+        umount(&mnt);
+        drop(first);
+    }
+
+    /// A takeover builds its handler without waiting for the mount registry, which another
+    /// handler's revocation may hold: the inherited queue needs workers, not the registry.
+    #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
+    fn a_takeover_is_not_held_up_by_a_locked_mount_registry() {
+        use super::*;
+
+        let (work, mgr) = fanotify_fixture("takeover-locked");
+        let (stage, mnt) = (work.path().join("stage"), work.path().join("mnt"));
+        let (stage_s, mnt_s) = (
+            stage.to_str().unwrap().to_string(),
+            mnt.to_str().unwrap().to_string(),
+        );
+        let first = Arc::new(FanotifyHandler::new(&stage_s, &mnt_s, mgr.clone(), 1).unwrap());
+        spawn_worker(&first);
+        first.arm().unwrap();
+        first.mount().unwrap();
+        let group = first.get_file().unwrap();
+        first.stop_workers();
+        let registry = lock_mount_registry(&first.blob_backings[0].cache_path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let successor = std::thread::spawn(move || {
+            let handler = FanotifyHandler::from_restored_fd(&stage_s, &mnt_s, mgr, 1, group);
+            let _ = tx.send(handler.is_ok());
+            handler
+        });
+        let built = rx.recv_timeout(std::time::Duration::from_secs(10));
+        drop(registry);
+        assert_eq!(
+            built,
+            Ok(true),
+            "the takeover waited for the mount registry"
+        );
+        let successor = Arc::new(successor.join().unwrap().unwrap());
+        spawn_worker(&successor);
+        successor.enter_live_mount();
+        successor.stop();
+        umount(&mnt);
+        drop(first);
+    }
+
+    /// A mount that fails leaves no pending entry in the mount registry of its blobs.
+    #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
+    fn a_failed_mount_leaves_no_registry_entry() {
+        use super::*;
+
+        let (work, mgr) = fanotify_fixture("failed-mount");
+        let stage = work.path().join("stage");
+        // A regular file, so the mount fails after the entries are made.
+        let mnt = work.path().join("not-a-directory");
+        std::fs::write(&mnt, b"").unwrap();
+        let handler = Arc::new(
+            FanotifyHandler::new(stage.to_str().unwrap(), mnt.to_str().unwrap(), mgr, 1).unwrap(),
+        );
+        spawn_worker(&handler);
+        handler.arm().unwrap();
+        assert!(handler.mount().is_err());
+        let left: Vec<_> = std::fs::read_dir(&stage)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".mount-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        handler.stop();
     }
 
     /// A failed handler seals nothing: whatever failed may have left its caches half-updated,
@@ -4207,88 +4664,18 @@ pub(crate) mod tests {
         fds
     }
 
+    /// An unheld pending registry entry (its daemon died, or the rename after its mount
+    /// failed) counts as live while its mountpoint is mounted, since it may name that mount.
     #[test]
-    fn invalidation_rearms_and_revokes_readiness_before_discarding_bytes() {
-        use std::cell::RefCell;
-
-        // Both promises that the data is present — the mark being off, and the chunk map
-        // saying "ready" — must be withdrawn before the bytes go. Either one left standing
-        // over a punched cache is served to the reader as zeros.
-        let log = RefCell::new(Vec::new());
-        invalidate_in_order(
-            || {
-                log.borrow_mut().push("rearm");
-                Ok(())
-            },
-            || {
-                log.borrow_mut().push("revoke");
-                Ok(())
-            },
-            || {
-                log.borrow_mut().push("discard");
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(*log.borrow(), vec!["rearm", "revoke", "discard"]);
-    }
-
-    #[test]
-    fn invalidation_keeps_the_bytes_when_the_mark_cannot_be_rearmed() {
-        use std::cell::Cell;
-
-        // Fail-closed, and the reason this step is first: an unmarked blob raises no
-        // pre-content event at all, so punching its cache is not a wasted re-fetch but a
-        // silent read of zeros. Nothing after the failed re-arm may run.
-        let revoked = Cell::new(false);
-        let discarded = Cell::new(false);
-        let err = invalidate_in_order(
-            || Err(std::io::Error::other("mark target vanished")),
-            || {
-                revoked.set(true);
-                Ok(())
-            },
-            || {
-                discarded.set(true);
-                Ok(())
-            },
-        )
-        .unwrap_err();
-
-        assert!(
-            !revoked.get(),
-            "readiness was revoked despite a failed re-arm"
-        );
-        assert!(
-            !discarded.get(),
-            "bytes were discarded despite a failed re-arm"
-        );
-        assert!(err.to_string().contains("vanished"), "unexpected: {err}");
-    }
-
-    #[test]
-    fn invalidation_keeps_the_bytes_when_readiness_cannot_be_revoked() {
-        use std::cell::Cell;
-
-        // Fail-closed: a cache that could not be marked stale must keep its data. Punching it
-        // anyway would produce precisely the ready-map-over-a-hole state this ordering exists
-        // to prevent.
-        let discarded = Cell::new(false);
-        let err = invalidate_in_order(
-            || Ok(()),
-            || Err(std::io::Error::other("chunk map is read-only")),
-            || {
-                discarded.set(true);
-                Ok(())
-            },
-        )
-        .unwrap_err();
-
-        assert!(
-            !discarded.get(),
-            "bytes were discarded despite a failed revoke"
-        );
-        assert!(err.to_string().contains("read-only"), "unexpected: {err}");
+    fn an_unheld_pending_entry_is_live_while_its_mountpoint_is_mounted() {
+        use super::{mount_entry_is_live, mount_entry_path};
+        let dir = tempfile::tempdir().unwrap();
+        let entry = mount_entry_path(&dir.path().join("b.blob.data"), "pending-1-0");
+        // `/proc` is mounted on every host this code runs on; the temp dir is not a mountpoint.
+        std::fs::write(&entry, "/proc").unwrap();
+        assert!(mount_entry_is_live(&entry, "pending-1-0").unwrap());
+        std::fs::write(&entry, dir.path().as_os_str().as_encoded_bytes()).unwrap();
+        assert!(!mount_entry_is_live(&entry, "pending-1-0").unwrap());
     }
 
     #[test]

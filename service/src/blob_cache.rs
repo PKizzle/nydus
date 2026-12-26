@@ -2086,4 +2086,34 @@ mod tests {
             }
         }
     }
+
+    /// A blob whose bootstrap leaves chunks unreferenced is complete once every referenced
+    /// chunk is ready, though the unreferenced ones stay holes, and incomplete again once a
+    /// referenced chunk is revoked.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support copy_file_range")]
+    fn a_blob_is_complete_once_every_referenced_chunk_is_ready() {
+        let unreferenced = |i: usize| i % 3 == 1;
+        let digests: Vec<_> = boot_digests(SMALL_FILES_BOOT)
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| if unreferenced(i) { None } else { d })
+            .collect();
+        let (blob, _tmp) = create_fixture_blob("fanotify", SMALL_FILES_BLOB, SMALL_FILES_BOOT);
+        let obj = blob.blob().get_blob_object().unwrap();
+        blob.blob().add_chunk_digests(&digests).unwrap();
+        let referenced: Vec<u32> = (0..digests.len() as u32)
+            .filter(|&i| !unreferenced(i as usize))
+            .collect();
+        for (n, &i) in referenced.iter().enumerate() {
+            assert!(!obj.is_all_data_ready(), "complete before chunk {i}");
+            let c = blob.blob().get_chunk_info(i).unwrap();
+            obj.fetch_range_uncompressed(c.uncompressed_offset(), c.uncompressed_size() as u64)
+                .unwrap_or_else(|e| panic!("chunk {i} ({n} filled): {e}"));
+        }
+        assert!((0..digests.len() as u32).any(|i| !is_ready(&blob, i)));
+        assert!(obj.is_all_data_ready());
+        obj.revoke_chunk(referenced[0]).unwrap();
+        assert!(!obj.is_all_data_ready());
+    }
 }

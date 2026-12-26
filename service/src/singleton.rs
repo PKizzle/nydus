@@ -234,6 +234,8 @@ impl ServiceController {
         )?);
 
         self.spawn_fanotify_workers(image_id, &fanotify);
+        // With workers answering the inherited queue, so a held registry lock stalls no reader.
+        fanotify.enter_live_mount();
         self.spawn_fanotify_verifier(image_id, &fanotify);
 
         let mut handlers = self.fanotify.lock().unwrap();
@@ -534,8 +536,8 @@ impl NydusDaemon for ServiceController {
     /// teardown path does anyway (snapshot removed → instance stopped → cache reclaimed).
     ///
     /// Invalidating the cache of a *live* blob is a different operation with different
-    /// correctness requirements — see [`FanotifyHandler::invalidate`], which must revoke the
-    /// chunk map before discarding bytes. It is deliberately not reachable from here.
+    /// correctness requirements — see [`FanotifyHandler::spawn_verifier`], which must revoke a
+    /// chunk's ready bit before discarding its bytes. It is deliberately not reachable from here.
     #[cfg(target_os = "linux")]
     fn delete_blob(&self, blob_id: String) -> Result<()> {
         {
