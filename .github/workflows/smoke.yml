@@ -870,8 +870,16 @@ jobs:
         echo "${NERDCTL_SHA256}  ${tarball}" | sha256sum -c
         mkdir nerdctl-v2
         tar -xzf "$tarball" -C nerdctl-v2 nerdctl
-    - name: Snapshotter E2E
+    # The oldest containerd the Helm chart supports and the newest release, both with the config the
+    # chart writes. In one job, because a run takes seconds and a runner of its own minutes.
+    - name: Snapshotter E2E on containerd 1.7.30
       run: |
+        sudo bash misc/use-containerd.sh 1.7.30
+        sudo FS_DRIVER=${{ matrix.fs_driver }} NERDCTL_CONVERT="$PWD/nerdctl-v2/nerdctl" bash misc/snapshotter-e2e.sh
+    - name: Snapshotter E2E on containerd 2.4.4
+      if: ${{ !cancelled() }}
+      run: |
+        sudo bash misc/use-containerd.sh 2.4.4
         sudo FS_DRIVER=${{ matrix.fs_driver }} NERDCTL_CONVERT="$PWD/nerdctl-v2/nerdctl" bash misc/snapshotter-e2e.sh
     - name: Dump nydus-snapshotter logs
       if: always()
