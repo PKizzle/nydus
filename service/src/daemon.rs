@@ -338,6 +338,10 @@ impl DaemonStateMachineContext {
             if d.get_state() == DaemonState::STOPPED {
                 break;
             }
+            // A takeover frees large tables here, and the next event may never come.
+            if let Some(hook) = crate::idle::idle_hook() {
+                (hook.run)();
+            }
         }
 
         info!("state_machine thread exits");
@@ -687,6 +691,25 @@ mod tests {
         assert_eq!(DaemonState::from(-1), DaemonState::UNKNOWN);
         assert_eq!(DaemonState::from(99), DaemonState::UNKNOWN);
         assert_eq!(DaemonState::from(6), DaemonState::UNKNOWN);
+    }
+
+    #[test]
+    fn the_state_machine_thread_calls_the_idle_hook_after_a_restore() {
+        use crate::idle::testing as idle;
+        idle::install();
+        let (request, requests) = std::sync::mpsc::channel();
+        let (results, result) = std::sync::mpsc::channel();
+        let daemon = Arc::new(MockDaemon::new(DaemonState::INIT));
+        let machine = DaemonStateMachineContext::new(daemon, requests, results);
+        let machine = machine.kick_state_machine().unwrap();
+        request.send(DaemonStateMachineInput::Takeover).unwrap();
+        result.recv().unwrap().unwrap();
+        idle::wait_for("the hook after the restore", || {
+            idle::calls_of(machine.thread().id()).len() == 1
+        });
+        request.send(DaemonStateMachineInput::Exit).unwrap();
+        result.recv().unwrap().unwrap();
+        machine.join().unwrap().unwrap();
     }
 
     #[test]

@@ -20,6 +20,20 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Return what the calling thread freed to the kernel. mimalloc cleans up only the heap of the
+/// thread that calls it, so a worker that went idle after many reads otherwise keeps it.
+#[cfg(not(any(miri, test)))]
+fn return_freed_memory() {
+    // Part of the mimalloc library the allocator above links; the crate declares it only behind
+    // a feature that adds a dependency.
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: `void mi_collect(bool)` of mimalloc.h may be called by any thread at any time and
+    // touches only free memory.
+    unsafe { mi_collect(true) }
+}
+
 use anyhow::Result;
 use clap::Parser;
 use futures::FutureExt;
@@ -220,6 +234,11 @@ async fn run(nofile: std::io::Result<(u64, u64)>) -> Result<()> {
             recover_policy = value,
             "recover_policy is ignored; FUSE/fanotify failover is always on"
         );
+    }
+
+    #[cfg(not(any(miri, test)))]
+    if let Some(after) = config.snapshotter.daemon.idle_reclaim() {
+        nydus_service::set_idle_hook(after, return_freed_memory);
     }
 
     // Apply CLI overrides.

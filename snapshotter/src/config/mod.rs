@@ -511,7 +511,18 @@ pub struct DaemonConfig {
     /// opened, one legacy snapshot migrated (see docs/operations.md). Must be positive.
     #[serde(default)]
     pub startup_timeout_secs: Option<u64>,
+    /// Seconds a fanotify worker waits for its next event before it returns its freed memory to
+    /// the kernel (default [`DEFAULT_IDLE_RECLAIM_SECS`]). It does so once, then sleeps until the
+    /// next event. 0 keeps the memory.
+    #[serde(default)]
+    pub idle_reclaim_secs: Option<u64>,
 }
+
+/// The idle time before a worker returns its memory when `idle_reclaim_secs` is unset. It happens
+/// at most once per idle period, so this bounds the cost: even if returning the memory and
+/// faulting it in again took a millisecond, a worker would spend 0.1 % of its time on it. It also
+/// is how long mimalloc keeps freed memory by default, for the same reason.
+pub const DEFAULT_IDLE_RECLAIM_SECS: u64 = 1;
 
 /// The wait for a daemon to reach RUNNING when `startup_timeout_secs` is unset: the value the
 /// supervisor used before it was configurable, so an unset field changes nothing.
@@ -530,6 +541,14 @@ impl DaemonConfig {
 }
 
 impl DaemonConfig {
+    /// `idle_reclaim_secs` or its default; `None` if it is switched off.
+    pub fn idle_reclaim(&self) -> Option<std::time::Duration> {
+        match self.idle_reclaim_secs.unwrap_or(DEFAULT_IDLE_RECLAIM_SECS) {
+            0 => None,
+            secs => Some(std::time::Duration::from_secs(secs)),
+        }
+    }
+
     /// The `recover_policy` value the config sets, which is ignored: startup warns with it.
     pub fn ignored_recover_policy(&self) -> Option<&str> {
         self.recover_policy.as_deref()
@@ -2938,6 +2957,19 @@ mirrors = ["https://mirror.example.test"]
             config.validate(),
             Err(ConfigError::InvalidDaemonStartupTimeout)
         ));
+    }
+
+    #[test]
+    fn config_idle_reclaim_defaults_to_on_and_zero_switches_it_off() {
+        let idle = |daemon: &str| {
+            toml::from_str::<DaemonConfig>(daemon)
+                .unwrap()
+                .idle_reclaim()
+        };
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(idle(""), Some(secs(DEFAULT_IDLE_RECLAIM_SECS)));
+        assert_eq!(idle("idle_reclaim_secs = 30"), Some(secs(30)));
+        assert_eq!(idle("idle_reclaim_secs = 0"), None);
     }
 
     #[test]

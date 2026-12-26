@@ -33,7 +33,7 @@ use std::sync::{Arc, Barrier, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use mio::unix::SourceFd;
-use mio::{Events, Interest, Poll, Token, Waker};
+use mio::{Interest, Poll, Token, Waker};
 use nydus_rafs::metadata::RafsSuper;
 use nydus_rafs::metadata::kernel_layout::chunk_digest_tables;
 use nydus_rafs::metadata::layout::v6::{EROFS_SUPER_OFFSET, RafsV6Device, RafsV6SuperBlock};
@@ -52,11 +52,10 @@ use crate::fanotify_sys::{
 const TOKEN_EVENT_WAKER: usize = 1;
 const TOKEN_EVENT_FANOTIFY: usize = 2;
 
-/// Default capacity of the event buffer (must be ≥ `fanotify(7)` minimum of 4096).
-const EVENT_BUF_SIZE: usize = 256 * 1024;
-
-/// Maximum number of events to process per poll wakeup.
-const MAX_EVENTS_PER_POLL: usize = 64;
+/// Capacity of an event buffer, the size `fanotify(7)` recommends at least. A pre-content event
+/// takes 48 bytes and blocks its reader, so one read takes the events of 85 readers; every user
+/// reads again until the queue is empty. Each worker of each image keeps one.
+const EVENT_BUF_SIZE: usize = 4096;
 
 /// Allow response for fanotify permission events.
 const FAN_ALLOW: u32 = 0x01;
@@ -435,8 +434,10 @@ pub struct FanotifyHandler {
     threads: usize,
     /// Fanotify notification fd (owned — `close(2)` on drop).
     fan_fd: OwnedFd,
-    /// mio poll instance.
-    poller: Mutex<Poll>,
+    /// Watches the group fd and `waker`; every worker waits on its epoll fd at once.
+    poller: Poll,
+    /// Held by the one worker that may run the idle hook, so the others stay ready to answer.
+    reclaiming: Mutex<()>,
     /// Waker to unblock poll when `stop()` is called.
     waker: Arc<Waker>,
     /// Directory containing sparse blob files (bootstrap + `blob_*`).
@@ -1121,7 +1122,8 @@ impl FanotifyHandler {
             workers: Mutex::new(Vec::new()),
             threads,
             fan_fd,
-            poller: Mutex::new(poller),
+            poller,
+            reclaiming: Mutex::new(()),
             waker: Arc::new(waker),
             blob_dir: blob_dir_path.to_path_buf(),
             mountpoint: mp.to_path_buf(),
@@ -1800,46 +1802,82 @@ impl FanotifyHandler {
     }
 
     fn run_loop_inner(&self) -> Result<()> {
-        let mut events = Events::with_capacity(MAX_EVENTS_PER_POLL);
         let mut buf = vec![0u8; EVENT_BUF_SIZE];
         // The registration is edge-triggered, and events queued while no worker ran (before a
         // takeover, or while suspended) may have had their edge consumed already.
         self.drain_events(&mut buf)?;
 
+        let idle = crate::idle::idle_hook();
+        // Whether this worker ran since it last called the idle hook. Without that, it waits
+        // without a timeout, so an idle node has no periodic wakeups.
+        let mut ran = true;
+        // One record for each fd the poller watches: the group and the waker.
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 2];
         loop {
-            // Only a panic inside `Poll::poll` itself can poison this lock; the poller holds no
-            // state of ours, so it can still drain events once the handler is marked failed.
-            let mut poller = self.poller.lock().unwrap_or_else(|poisoned| {
-                self.fail(&"poller lock poisoned");
-                poisoned.into_inner()
-            });
-            let polled = poller.poll(&mut events, None);
-            drop(poller);
-            match polled {
-                Ok(_) => {}
+            let hook = idle.filter(|_| ran);
+            match self.wait(&mut events, hook.map(|h| h.after)) {
+                Ok([]) => {
+                    // Several workers of one burst become idle together. Only one of them leaves
+                    // the wait at a time; the others try again after another idle period.
+                    if let (Some(hook), Ok(_turn)) = (hook, self.reclaiming.try_lock()) {
+                        (hook.run)();
+                        ran = false;
+                    }
+                }
+                Ok(ready) => {
+                    for event in ready {
+                        if event.events & libc::EPOLLERR as u32 != 0 {
+                            error!("fanotify: error event on poll");
+                            continue;
+                        }
+                        match event.u64 as usize {
+                            TOKEN_EVENT_FANOTIFY if event.events & libc::EPOLLIN as u32 != 0 => {
+                                ran = true;
+                                self.drain_events(&mut buf)?;
+                            }
+                            TOKEN_EVENT_WAKER if !self.active.load(Ordering::Acquire) => {
+                                return Ok(());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
                     warn!("fanotify: poll failed: {}", e);
                     return Err(e);
                 }
             }
-
-            for event in events.iter() {
-                if event.is_error() {
-                    error!("fanotify: error event on poll");
-                    continue;
-                }
-                match event.token() {
-                    Token(TOKEN_EVENT_FANOTIFY) if event.is_readable() => {
-                        self.drain_events(&mut buf)?;
-                    }
-                    Token(TOKEN_EVENT_WAKER) if !self.active.load(Ordering::Acquire) => {
-                        return Ok(());
-                    }
-                    _ => {}
-                }
-            }
         }
+    }
+
+    /// Wait for the group fd or the waker, for at most `timeout`; nothing is ready after that.
+    ///
+    /// `epoll_wait(2)` itself rather than `Poll::poll`, which takes `&mut self` and so would need
+    /// a lock around the wait. The kernel wakes one waiting thread per edge, the one that began
+    /// to wait last, so a few reads keep one worker busy and leave the others idle.
+    fn wait<'e>(
+        &self,
+        events: &'e mut [libc::epoll_event; 2],
+        timeout: Option<Duration>,
+    ) -> Result<&'e [libc::epoll_event]> {
+        let timeout_ms = timeout.map_or(-1, |t| {
+            libc::c_int::try_from(t.as_millis()).unwrap_or(libc::c_int::MAX)
+        });
+        // SAFETY: `events` is writable for `events.len()` records, and the epoll fd is owned by
+        // `self.poller`.
+        let n = unsafe {
+            libc::epoll_wait(
+                self.poller.as_raw_fd(),
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                timeout_ms,
+            )
+        };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(&events[..n as usize])
     }
 
     /// Read and process all pending fanotify events in a non-blocking loop.
@@ -2926,6 +2964,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::testing::*;
+    use crate::idle::testing as idle;
 
     #[test]
     fn served_events_are_counted_by_outcome_with_their_fill_bytes() {
@@ -3850,6 +3889,118 @@ pub(crate) mod tests {
         // counts on instead of starting the series over.
         assert_eq!(after_stop("allow", ""), Some(1));
         assert_eq!(after_stop("deny", "EIO"), Some(1));
+    }
+
+    /// Handler whose workers log each idle call. The hook is process-wide, so handlers of other
+    /// tests may run it as well.
+    fn start_with_idle_hook(threads: usize) -> SocketHandler {
+        idle::install();
+        SocketHandler::start(threads)
+    }
+
+    /// How often each worker of `h` called the idle hook, sorted.
+    fn idle_calls(h: &SocketHandler) -> Vec<usize> {
+        let calls = |w: &std::thread::JoinHandle<_>| idle::calls_of(w.thread().id()).len();
+        let mut counts: Vec<_> = h.workers.iter().map(calls).collect();
+        counts.sort();
+        counts
+    }
+
+    /// When a worker of `h` last called the idle hook.
+    fn last_idle_call(h: &SocketHandler) -> Instant {
+        let calls = h.workers.iter().map(|w| idle::calls_of(w.thread().id()));
+        calls.flatten().max().unwrap()
+    }
+
+    /// A worker calls the idle hook once per idle period, only if it handled an event since the
+    /// last call, and a failed handler still denies events afterwards.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support copy_file_range")]
+    fn an_idle_worker_calls_the_hook_once_until_it_handles_an_event() {
+        let h = start_with_idle_hook(2);
+        idle::wait_for("both workers idle", || idle_calls(&h) == [1, 1]);
+        std::thread::sleep(idle::AFTER * 10);
+        assert_eq!(idle_calls(&h), [1, 1], "no call without an event");
+
+        let fd = event_fd();
+        let sent = Instant::now();
+        h.send(&pre_access_event(fd));
+        assert_eq!(h.response(), (fd, FAN_ALLOW));
+        idle::wait_for("the serving worker idle", || idle_calls(&h) == [1, 2]);
+        let waited = last_idle_call(&h) - sent;
+        assert!(waited >= idle::AFTER, "called after only {waited:?}");
+        std::thread::sleep(idle::AFTER * 10);
+        assert_eq!(
+            idle_calls(&h),
+            [1, 2],
+            "only the worker that served calls again"
+        );
+
+        h.handler.fail(&"test");
+        let fd = event_fd();
+        h.send(&pre_access_event(fd));
+        assert_eq!(h.response(), (fd, fan_deny_errno(libc::EIO)));
+        h.stop();
+    }
+
+    /// While one worker runs the idle hook, another answers events, and stopping waits for it.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support copy_file_range")]
+    fn events_are_answered_while_a_worker_runs_the_idle_hook() {
+        let _user = idle::GATE_USER.lock().unwrap();
+        let gate = idle::GATE.write().unwrap();
+        let h = start_with_idle_hook(2);
+        idle::wait_for("one worker in the hook", || idle_calls(&h) == [0, 1]);
+        // The other worker is idle too, but must not join it.
+        std::thread::sleep(idle::AFTER * 10);
+        assert_eq!(idle_calls(&h), [0, 1]);
+        for _ in 0..3 {
+            let fd = event_fd();
+            h.send(&pre_access_event(fd));
+            assert_eq!(h.response(), (fd, FAN_ALLOW));
+        }
+        let handler = h.handler.clone();
+        let stopping = std::thread::spawn(move || handler.stop_workers());
+        std::thread::sleep(idle::AFTER * 2);
+        assert!(!stopping.is_finished(), "a worker is still in the hook");
+        drop(gate);
+        stopping.join().unwrap();
+        h.stop();
+    }
+
+    /// A resumed worker serves, although the last stop left the waker signalled, and so does
+    /// one whose wait a signal interrupted.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support copy_file_range")]
+    fn a_resumed_worker_serves_after_a_stale_wakeup_and_a_signal() {
+        use std::os::unix::thread::JoinHandleExt;
+        extern "C" fn ignore(_: libc::c_int) {}
+        let _user = idle::GATE_USER.lock().unwrap();
+        // SAFETY: a zeroed `sigaction` is valid, and the handler does nothing.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as *const () as usize;
+            let ret = libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut());
+            assert_eq!(ret, 0);
+        }
+        let mut h = start_with_idle_hook(1);
+        h.handler.stop_workers();
+        h.workers.pop().unwrap().join().unwrap().unwrap();
+        h.handler.reactivate();
+        let handler = h.handler.clone();
+        h.workers
+            .push(std::thread::spawn(move || handler.run_loop()));
+        // Once it called the hook, the worker has nothing left to do but wait.
+        idle::wait_for("the resumed worker idle", || idle_calls(&h) == [1]);
+        std::thread::sleep(idle::AFTER);
+        // SAFETY: the thread is not joined yet, so its id is valid.
+        let ret = unsafe { libc::pthread_kill(h.workers[0].as_pthread_t() as _, libc::SIGUSR1) };
+        assert_eq!(ret, 0);
+        std::thread::sleep(idle::AFTER);
+        let fd = event_fd();
+        h.send(&pre_access_event(fd));
+        assert_eq!(h.response(), (fd, FAN_ALLOW));
+        h.stop();
     }
 
     /// `FAN_Q_OVERFLOW` fails the whole handler: no worker serves the stream afterwards.

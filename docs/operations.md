@@ -142,6 +142,22 @@ controls are applied on every snapshotter start, so the configuration remains
 the source of truth if another service-manager action rewrites the cgroup
 files.
 
+Start the snapshotter with `MIMALLOC_ALLOW_THP=0` and `MIMALLOC_PURGE_DELAY=0`, as the shipped
+systemd unit and the Helm chart do. Every fanotify image has worker threads of its own, and the
+allocator otherwise keeps what an idle thread last freed until that thread allocates again, in
+huge pages where the kernel gives them. Setting only one of the two keeps most of that memory.
+The cost is more page faults while data is fetched.
+
+A worker that got no event for `idle_reclaim_secs` also returns what its own heap still holds, once
+per idle period; an idle node has no periodic wakeups from it. While one worker of an image does
+so, the others keep answering reads. The thread that took over a daemon after a restart returns its
+memory as soon as the takeover is done.
+
+```toml
+[snapshotter.daemon]
+idle_reclaim_secs = 1   # default; 0 keeps the memory
+```
+
 ## Prometheus metrics
 
 `GET /metrics` (Prometheus text) is always served on the sysctl Unix socket. An **optional** TCP

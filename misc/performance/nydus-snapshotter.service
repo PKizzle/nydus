@@ -14,6 +14,10 @@ FileDescriptorStoreMax=512
 FileDescriptorStorePreserve=restart
 Environment=HOME=/root
 Environment=RUST_BACKTRACE=1
+# Every image has threads of its own, and mimalloc returns what a thread freed only when that
+# thread allocates again: without these, idle workers keep the buffers of their last fetches.
+Environment=MIMALLOC_ALLOW_THP=0
+Environment=MIMALLOC_PURGE_DELAY=0
 ExecStart=/usr/local/bin/containerd-nydus --config /etc/nydus/config.toml
 Restart=always
 RestartSec=1
