@@ -7,6 +7,9 @@
 #   K2  a plain image, and (if the generated config imports drop-ins) a nydus image, run on nydus
 #   K3  helm uninstall removes the config again and k3s starts without it
 #
+# MODE=global-default runs the snapshotter in a pod although the chart refuses that combination: this
+# node has no systemd, and it is what `helm uninstall` meets on a release of an older chart.
+#
 # Requirements: docker (privileged containers, cgroup v2 host), helm, yq (mikefarah), curl.
 #   K3S_IMAGE=rancher/k3s:v1.37.2-k3s1 MODE=global-default misc/helm/k3s-test.sh
 # RELEASE names the nydus release whose image and nydusify are used; NYDUS_BIN=<dir> replaces the latter.
@@ -101,9 +104,11 @@ node nydusify copy --source docker.io/library/alpine:3.20 --target $PLAIN --targ
 node nydusify convert --source $PLAIN --target $NYDUS --plain-http --nydus-image /bin/nydus-image --work-dir /tmp 2>&1 | tail -n 1
 
 step "K1 helm install, snapshotterMode=$MODE"
-helm template nydus "$CHART" --no-hooks --set containerd.install.enable=true --set snapshotterMode="$MODE" \
+helm template nydus "$CHART" --no-hooks --set containerd.install.enable=true \
   --set image.tag="$RELEASE" --set daemonset.hostNetwork=true --set config.peerMirror.preset=none \
-  --set-string config.extraToml=$'[backends.registry]\nplain_http = true' > "$WORK/chart.yaml"
+  --set-string config.extraToml=$'[backends.registry]\nplain_http = true' |
+  MODE=$MODE yq '(select(.kind == "DaemonSet") | .spec.template.spec.initContainers[].env[] |
+    select(.name == "SNAPSHOTTER_MODE") | .value) = strenv(MODE)' > "$WORK/chart.yaml"
 kube apply -f - < "$WORK/chart.yaml"
 check "DaemonSet rolls out" kube rollout status daemonset/nydus-nydus-snapshotter --timeout=300s
 kube logs daemonset/nydus-nydus-snapshotter -c containerd-config-installer
@@ -123,7 +128,7 @@ else
 fi
 
 step "K3 uninstall"
-patch=$(helm template nydus "$CHART" --set containerd.install.enable=true --set snapshotterMode="$MODE" |
+patch=$(helm template nydus "$CHART" --set containerd.install.enable=true |
   yq ea 'select(.kind == "Job") | .spec.template.spec.initContainers[0].args[-1]')
 kube patch daemonset/nydus-nydus-snapshotter --type=strategic --patch "$patch"
 check "uninstall rollout" kube rollout status daemonset/nydus-nydus-snapshotter --timeout=300s

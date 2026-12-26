@@ -37,7 +37,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 
 {{- /*
 Strategic merge patch that turns the DaemonSet into its removal mode. In pod mode the snapshotter's pod
-goes last (maxSurge): with global-default, containerd needs it to start the removal pod.
+goes last (maxSurge): on a node whose default snapshotter is nydus, containerd needs it to start the
+removal pod.
 */}}
 {{- define "nydus-snapshotter.uninstallPatch" -}}
 {{- $env := list (dict "name" "HOST_SYSTEMD_ACTION" "value" "uninstall") -}}

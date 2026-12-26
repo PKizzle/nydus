@@ -52,7 +52,7 @@ trap cleanup EXIT
 installer() {
   local mode=$1; shift
   helm template t "$CHART" --set containerd.install.enable=true --set snapshotterMode="$mode" \
-    --set containerd.install.autoRestart=true > "$WORK/$mode.yaml"
+    --set deploymentMode=hostSystemd --set containerd.install.autoRestart=true > "$WORK/$mode.yaml"
   yq ea 'select(.metadata.name == "t-nydus-snapshotter-installer") | .data["install.sh"]' \
     "$WORK/$mode.yaml" | node sh -c 'cat > /src/install.sh'
   yq ea 'select(.kind == "DaemonSet") | .spec.template.spec.initContainers[]
