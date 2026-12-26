@@ -1125,10 +1125,12 @@ mod tests {
             })
         };
         let deadline = Instant::now() + Duration::from_secs(5);
-        while alive() && Instant::now() < deadline {
+        // One look decides: a zombie being reaped is briefly in state X, which counts as alive.
+        let mut survived = alive();
+        while survived && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
+            survived = alive();
         }
-        let survived = alive();
         // SAFETY: kill(2) on the fake tool's pid, which this test read from it.
         unsafe { libc::kill(pid, libc::SIGKILL) };
         assert!(!survived, "the node-view child outlived its parent");
