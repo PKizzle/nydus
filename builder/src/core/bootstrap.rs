@@ -61,7 +61,10 @@ impl Bootstrap {
     ) -> Result<()> {
         match blob_table {
             RafsBlobTable::V5(table) => self.v5_dump(ctx, bootstrap_ctx, table)?,
-            RafsBlobTable::V6(table) => self.v6_dump(ctx, bootstrap_ctx, table)?,
+            RafsBlobTable::V6(table) => {
+                self.v6_dump(ctx, bootstrap_ctx, table)?;
+                Self::v6_store_uuid(bootstrap_ctx)?;
+            }
         }
 
         if let Some(ArtifactStorage::FileDir(p)) = bootstrap_storage {

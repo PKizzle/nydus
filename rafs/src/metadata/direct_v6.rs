@@ -1479,6 +1479,46 @@ impl RafsInode for OndiskInodeWrapper {
         Err(RafsError::NotFound("invalid child index".to_string()))
     }
 
+    /// All entries but `.` and `..`. A directory without exactly those two extra entries is
+    /// corrupt: `get_child_count` assumes them, so a child would go unseen by whoever checks it.
+    fn get_children(&self) -> RafsResult<Vec<Arc<dyn RafsInodeExt>>> {
+        if !self.is_dir() {
+            return Err(RafsError::InvalidMetadata(
+                "inode is not a directory".to_string(),
+            ));
+        }
+        let state = self.state();
+        let inode = self.disk_inode(&state);
+        let mut children: Vec<Arc<dyn RafsInodeExt>> = Vec::new();
+        for i in 0..self.blocks_count() as usize {
+            let entries_count = self.get_entry_count(&state, inode, i)?;
+            for j in 0..entries_count {
+                let de = self
+                    .get_entry(&state, inode, i, j)
+                    .map_err(err_invalidate_data)?;
+                let name = self
+                    .entry_name(&state, inode, i, j, entries_count)
+                    .map_err(err_invalidate_data)?;
+                if name == "." || name == ".." {
+                    continue;
+                }
+                children.push(Arc::new(self.mapping.inode_wrapper_with_info(
+                    &state,
+                    de.e_nid,
+                    self.ino(),
+                    OsString::from(name),
+                )?));
+            }
+        }
+        if children.len() != self.get_child_count() as usize {
+            return Err(RafsError::InvalidMetadata(format!(
+                "v6: directory inode {} lacks its `.` or `..` entry",
+                self.ino()
+            )));
+        }
+        Ok(children)
+    }
+
     fn get_child_count(&self) -> u32 {
         // For regular file, return chunk info count.
         if !self.is_dir() {
@@ -2312,6 +2352,48 @@ mod tests {
         ));
     }
 
+    /// `get_children` lists what `get_child_by_index` finds one by one, and
+    /// refuses a directory without `..`, whose last child would go unseen by index.
+    #[test]
+    fn get_children_matches_the_child_indexes() {
+        let (path, mut data) = v6_fixture();
+        let sb = load_v6(&data).unwrap();
+        let root_ino = sb.superblock.root_ino();
+        let list = |sb: &crate::metadata::RafsSuper| {
+            let root = sb.get_inode(root_ino, false).unwrap();
+            let by_index: Vec<_> = (0..root.get_child_count())
+                .map(|i| root.get_child_by_index(i).unwrap())
+                .map(|c| (c.ino(), c.name(), c.parent().unwrap()))
+                .collect();
+            let children = root.get_children().map(|children| {
+                children
+                    .iter()
+                    .map(|c| (c.ino(), c.name(), c.parent().unwrap()))
+                    .collect::<Vec<_>>()
+            });
+            (by_index, children)
+        };
+        let (by_index, children) = list(&sb);
+        assert!(!by_index.is_empty());
+        assert_eq!(children.unwrap(), by_index);
+
+        let mut dsb = DirectSuperBlockV6::new(&sb.meta, superblocks_of(&path));
+        dsb.load(&mut open_bootstrap(&path)).unwrap();
+        let state = dsb.state.load();
+        let root = dsb.inode_wrapper(&state, root_ino).unwrap();
+        let block = root
+            .data_block_offset(&state, root.disk_inode(&state), 0)
+            .unwrap();
+        drop(state);
+        // The names `.` and `..` come first, right behind the dirents.
+        let names = block + u16::from_le_bytes([data[block + 8], data[block + 9]]) as usize;
+        assert_eq!(&data[names..names + 3], b"...");
+        data[names + 1..names + 3].copy_from_slice(b".a");
+        let (by_index, children) = list(&load_v6(&data).unwrap());
+        assert_eq!(by_index[0].1, ".a", "the last child is missing instead");
+        assert!(matches!(children, Err(RafsError::InvalidMetadata(_))));
+    }
+
     /// A dirent of the root pointed back at the root makes the root reachable
     /// twice; the block address check refuses it instead of walking the loop forever.
     #[test]
@@ -2361,6 +2443,11 @@ mod tests {
         assert!(
             matches!(&err, RafsError::InvalidMetadata(m) if m.contains("reachable twice")),
             "{err}"
+        );
+        let err = crate::metadata::kernel_layout::check_kernel_layout(&sb, file.as_path());
+        assert!(
+            matches!(&err, Err(RafsError::InvalidMetadata(m)) if m.contains("reachable twice")),
+            "{err:?}"
         );
     }
 

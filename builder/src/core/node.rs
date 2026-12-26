@@ -127,7 +127,7 @@ pub struct NodeInfo {
     pub source: PathBuf,
     /// Absolute path of the source file/directory.
     pub path: PathBuf,
-    /// Absolute path within the target RAFS filesystem.
+    /// Absolute path within the target RAFS filesystem, empty when it equals `path`.
     pub target: PathBuf,
     /// Parsed version of `target`.
     pub target_vec: Vec<OsString>,
@@ -1023,7 +1023,12 @@ impl Node {
 
     /// Get the absolute path of the inode within the RAFS filesystem.
     pub fn target(&self) -> &PathBuf {
-        &self.info.target
+        // A node loaded from a bootstrap leaves it empty, as its path is the same.
+        if self.info.target.as_os_str().is_empty() {
+            self.path()
+        } else {
+            &self.info.target
+        }
     }
 
     /// Set symlink target for the node.

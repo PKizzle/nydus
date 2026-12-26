@@ -238,13 +238,10 @@ impl BlobPrefetcher {
                             .insert(chunk.compressed_offset(), chunk);
                     }
                 }
-            } else if inode.is_dir() {
-                let child_count = inode.get_child_count();
-                for idx in 0..child_count {
-                    if let Ok(child) = inode.get_child_by_index(idx) {
-                        stack.push(child);
-                    }
-                }
+            } else if inode.is_dir()
+                && let Ok(children) = inode.get_children()
+            {
+                stack.extend(children);
             }
         }
 

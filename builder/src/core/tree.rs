@@ -64,13 +64,13 @@ impl Tree {
     /// Load a `Tree` from a bootstrap file, and optionally caches chunk information.
     pub fn from_bootstrap<T: ChunkDict>(rs: &RafsSuper, chunk_dict: &mut T) -> Result<Self> {
         let tree_builder = MetadataTreeBuilder::new(rs);
-        let root_ino = rs.superblock.root_ino();
-        let root_inode = rs.get_extended_inode(root_ino, true)?;
-        let root_node = MetadataTreeBuilder::parse_node(rs, root_inode, PathBuf::from("/"))?;
+        let root_inode = rs.get_extended_inode(rs.superblock.root_ino(), true)?;
+        let root_node =
+            MetadataTreeBuilder::parse_node(rs, root_inode.clone(), PathBuf::from("/"))?;
         let mut tree = Tree::new(root_node);
 
         tree.children = timing_tracer!(
-            { tree_builder.load_children(root_ino, Option::<PathBuf>::None, chunk_dict, true,) },
+            { tree_builder.load_children(root_inode, Option::<PathBuf>::None, chunk_dict) },
             "load_tree_from_bootstrap"
         )?;
 
@@ -299,18 +299,17 @@ impl<'a> MetadataTreeBuilder<'a> {
         }
     }
 
-    /// Build node tree by loading bootstrap file
+    /// Load the subtrees below the directory `inode`, whose digest has been validated.
     fn load_children<T: ChunkDict, P: AsRef<Path>>(
         &self,
-        ino: Inode,
+        inode: Arc<dyn RafsInodeExt>,
         parent: Option<P>,
         chunk_dict: &mut T,
-        validate_digest: bool,
     ) -> Result<Vec<Tree>> {
-        let inode = self.rs.get_extended_inode(ino, validate_digest)?;
         if !inode.is_dir() {
             return Ok(Vec::new());
         }
+        let ino = inode.ino();
         if !self.loaded_dirs.borrow_mut().insert(ino) {
             bail!("directory inode {} is reachable more than once", ino);
         }
@@ -322,13 +321,16 @@ impl<'a> MetadataTreeBuilder<'a> {
         };
 
         let blobs = self.rs.superblock.get_blob_infos();
-        let child_count = inode.get_child_count();
-        // Counts come from untrusted inode fields, so they do not size allocations up front.
         let mut children = Vec::new();
-        for idx in 0..child_count {
-            let child = inode.get_child_by_index(idx)?;
-            let child_path = parent_path.join(child.name());
-            let child = Self::parse_node(self.rs, child.clone(), child_path)?;
+        for child in inode.get_children()? {
+            let dir = child.is_dir().then(|| child.clone());
+            let name = child.name();
+            // An untrusted name must not lead out of its directory.
+            if Path::new(&name).file_name() != Some(name.as_os_str()) {
+                bail!("directory inode {ino} has an entry with the invalid name {name:?}");
+            }
+            let child_path = parent_path.join(name);
+            let child = Self::parse_node(self.rs, child, child_path)?;
 
             if child.is_reg() {
                 for chunk in &child.chunks {
@@ -339,22 +341,24 @@ impl<'a> MetadataTreeBuilder<'a> {
                 }
             }
 
-            let child = Tree::new(child);
-            children.push(child);
+            children.push((Tree::new(child), dir));
         }
-        children.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        children.sort_unstable_by(|(a, _), (b, _)| a.name.cmp(&b.name));
 
-        for child in children.iter_mut() {
-            let child_node = child.borrow_mut_node();
-            if child_node.is_dir() {
-                let child_ino = child_node.inode.ino();
-                drop(child_node);
-                child.children =
-                    self.load_children(child_ino, Some(&parent_path), chunk_dict, validate_digest)?;
-            }
-        }
-
-        Ok(children)
+        children
+            .into_iter()
+            .map(|(mut child, dir)| {
+                if let Some(mut dir) = dir {
+                    // A v5 child is not validated against its digest until fetched by number. For
+                    // v6 that would only search the parent directory for the inode at hand.
+                    if self.rs.meta.is_v5() {
+                        dir = self.rs.get_extended_inode(dir.ino(), true)?;
+                    }
+                    child.children = self.load_children(dir, Some(&parent_path), chunk_dict)?;
+                }
+                Ok(child)
+            })
+            .collect()
     }
 
     /// Convert a `RafsInode` object to an in-memory `Node` object.
@@ -396,18 +400,16 @@ impl<'a> MetadataTreeBuilder<'a> {
         {
             inode.set_implicit_dir(true);
         }
-        let source = PathBuf::from("/");
-        let target = Node::generate_target(&path, &source);
-        let target_vec = Node::generate_target_vec(&target);
         let info = NodeInfo {
             explicit_uidgid: rs.meta.explicit_uidgid(),
             src_ino: inode.ino(),
             src_dev,
             rdev,
             path,
-            source,
-            target,
-            target_vec,
+            source: PathBuf::from("/"),
+            // Both follow from `path`, and would be a good part of a large image's tree.
+            target: PathBuf::new(),
+            target_vec: Vec::new(),
             symlink,
             xattrs,
             v6_force_extended_inode: false,
@@ -592,9 +594,9 @@ mod tests {
     }
 
     /// A bootstrap whose root directory lists itself as a child must fail to load instead of
-    /// recursing until the stack overflows.
+    /// recursing until the stack overflows, and so must one with a path for an entry name.
     #[test]
-    fn test_from_bootstrap_rejects_directory_cycle() {
+    fn test_from_bootstrap_rejects_corrupt_directories() {
         let root_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
         let fixture = PathBuf::from(root_dir).join("../tests/texture/bootstrap/rafs-v6-2.2.boot");
         let mut data = std::fs::read(&fixture).unwrap();
@@ -620,14 +622,25 @@ mod tests {
             })
             .expect("root dirent block");
         let child = pos + 24;
-        data[child..child + 8].copy_from_slice(&root_nid.to_le_bytes());
-
-        let tmp = TempFile::new().unwrap();
-        std::fs::write(tmp.as_path(), &data).unwrap();
-        let (rs, _) = RafsSuper::load_from_file(tmp.as_path(), config, false).unwrap();
-        let Err(err) = Tree::from_bootstrap(&rs, &mut ()) else {
-            panic!("a directory cycle loaded");
+        let load_err = |data: &[u8]| {
+            let tmp = TempFile::new().unwrap();
+            std::fs::write(tmp.as_path(), data).unwrap();
+            let (rs, _) = RafsSuper::load_from_file(tmp.as_path(), config.clone(), false).unwrap();
+            let Err(err) = Tree::from_bootstrap(&rs, &mut ()) else {
+                panic!("a corrupt directory loaded");
+            };
+            err.to_string()
         };
-        assert!(err.to_string().contains("more than once"), "{err:#}");
+
+        // The first child's name is an absolute path, which would replace its parent's.
+        let name = pos + u16::from_le_bytes([data[child + 8], data[child + 9]]) as usize;
+        let mut renamed = data.clone();
+        renamed[name] = b'/';
+        let err = load_err(&renamed);
+        assert!(err.contains("invalid name"), "{err}");
+
+        data[child..child + 8].copy_from_slice(&root_nid.to_le_bytes());
+        let err = load_err(&data);
+        assert!(err.contains("more than once"), "{err}");
     }
 }

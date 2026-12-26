@@ -4215,7 +4215,8 @@ const VIEW_CHECK_RECORD: &str = "bootstrap.view-checked";
 use nydus_rafs::metadata::kernel_layout::NODE_VIEW_FORMAT;
 
 fn source_digest(src: &Path) -> io::Result<String> {
-    Ok(hex::encode(Sha256::digest(fs::read(src)?)))
+    use nydus_utils::digest::{Algorithm, RafsDigest};
+    Ok(RafsDigest::from_reader(&mut fs::File::open(src)?, Algorithm::Sha256)?.to_string())
 }
 
 /// How this node runs `nydus-image node-view`, and how long a run may take. It blocks the
@@ -4365,7 +4366,8 @@ fn build_checked_view(
 /// exactly the fingerprints its chunks give, and a kernel mount reads it exactly.
 fn check_view(path: &Path) -> std::result::Result<(), NodeViewError> {
     let config = Arc::new(nydus_api::ConfigV2::default());
-    crate::source::contain_parse(
+    // Loaded once for all checks: only this process writes the file.
+    let rs = crate::source::contain_parse(
         || {
             let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(path, config, false)
                 .map_err(|e| view_error(e, "the node view does not load"))?;
@@ -4374,11 +4376,12 @@ fn check_view(path: &Path) -> std::result::Result<(), NodeViewError> {
                     e,
                     "the node view stores other fingerprints than its chunks give",
                 )
-            })
+            })?;
+            Ok(rs)
         },
         || NodeViewError::Refused("the node view check panicked".to_string()),
     )?;
-    match source_unfit(FsDriverType::Fanotify, path, nydus_utils::host_page_size())
+    match superblock_unfit(&rs, path, nydus_utils::host_page_size())
         .map_err(|e| view_error(e, "cannot check the node view"))?
     {
         None => Ok(()),
@@ -4414,11 +4417,16 @@ fn stage_mount_source(
     if staged_from_other(src, &digest, stage_dir)? {
         wipe_stage(stage_dir, trial.as_ref().map(BuiltView::path).as_deref())?;
     }
-    let unfit = source_unfit(FsDriverType::Fanotify, src, nydus_utils::host_page_size())?;
-    if let Some(Unfit::Final(reason)) = &unfit {
-        bail!("cannot mount {} with EROFS: {reason}", src.display());
-    }
-    if !want_view && unfit.is_none() {
+    // Why `src` cannot be mounted itself. Read only where that matters: a view passes the same
+    // checks on its own.
+    let unfit = || match source_unfit(FsDriverType::Fanotify, src, nydus_utils::host_page_size())? {
+        Some(Unfit::Final(reason)) => {
+            bail!("cannot mount {} with EROFS: {reason}", src.display())
+        }
+        Some(Unfit::Layout(reason)) => Ok(Some(reason)),
+        None => Ok(None),
+    };
+    if !want_view && unfit()?.is_none() {
         remove_view_records(stage_dir)?;
         stage_copy(src, &staged)?;
         return Ok(false);
@@ -4447,7 +4455,7 @@ fn stage_mount_source(
             Ok(true)
         }
         Err(e) => {
-            if let Some(Unfit::Layout(reason)) = unfit {
+            if let Some(reason) = unfit()? {
                 return Err(anyhow::Error::new(e).context(format!(
                     "{} is unfit ({reason}) and has no node view",
                     src.display()
@@ -5529,7 +5537,6 @@ fn source_unfit(
     bootstrap: &Path,
     page_size: u64,
 ) -> Result<Option<Unfit>> {
-    use nydus_rafs::RafsError;
     use nydus_rafs::metadata::RafsSuper;
 
     if node_driver != FsDriverType::Fanotify {
@@ -5544,6 +5551,17 @@ fn source_unfit(
         || anyhow::anyhow!("the bootstrap parser panicked"),
     )
     .with_context(|| format!("failed to load bootstrap {}", bootstrap.display()))?;
+    superblock_unfit(&sb, bootstrap, page_size)
+}
+
+/// [`source_unfit`] on a node serving with fanotify, for `sb` loaded from `bootstrap`.
+fn superblock_unfit(
+    sb: &nydus_rafs::metadata::RafsSuper,
+    bootstrap: &Path,
+    page_size: u64,
+) -> Result<Option<Unfit>> {
+    use nydus_rafs::RafsError;
+
     if !sb.meta.is_v6() {
         return Ok(Some(Unfit::Final("RAFS v5 bootstrap".to_string())));
     }

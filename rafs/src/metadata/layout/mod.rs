@@ -5,7 +5,6 @@
 
 //! Rafs filesystem metadata layout and data structures.
 
-use std::collections::BTreeMap;
 use std::convert::TryInto;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{Debug, Formatter};
@@ -247,7 +246,8 @@ pub const RAFS_XATTR_PREFIXES: [&str; 5] = [
 /// An extended attribute is a (String, String) pair associated with a inode.
 #[derive(Clone, Default)]
 pub struct RafsXAttrs {
-    pairs: BTreeMap<OsString, XattrValue>,
+    // Sorted by name. A map would take over half a KiB for the one or two pairs of most inodes.
+    pairs: Vec<(OsString, XattrValue)>,
 }
 
 impl Debug for RafsXAttrs {
@@ -259,9 +259,7 @@ impl Debug for RafsXAttrs {
 impl RafsXAttrs {
     /// Create a new instance of `RafsXattrs`.
     pub fn new() -> Self {
-        Self {
-            pairs: BTreeMap::new(),
-        }
+        Self { pairs: Vec::new() }
     }
 
     /// Get size needed to store the extended attributes.
@@ -278,7 +276,8 @@ impl RafsXAttrs {
 
     /// Get extended attribute with  key `name`.
     pub fn get(&self, name: &OsStr) -> Option<&XattrValue> {
-        self.pairs.get(name)
+        let idx = self.find(name).ok()?;
+        Some(&self.pairs[idx].1)
     }
 
     /// Add or update an extended attribute.
@@ -291,7 +290,7 @@ impl RafsXAttrs {
         }
         for p in RAFS_XATTR_PREFIXES {
             if buf.len() >= p.len() && &buf[..p.len()] == p.as_bytes() {
-                self.pairs.insert(name, value);
+                self.insert(name, value);
                 return Ok(());
             }
         }
@@ -300,7 +299,25 @@ impl RafsXAttrs {
 
     /// Remove an extended attribute
     pub fn remove(&mut self, name: &OsStr) {
-        self.pairs.remove(name);
+        if let Ok(idx) = self.find(name) {
+            self.pairs.remove(idx);
+        }
+    }
+
+    fn find(&self, name: &OsStr) -> std::result::Result<usize, usize> {
+        self.pairs
+            .binary_search_by(|(key, _)| key.as_os_str().cmp(name))
+    }
+
+    /// Add or replace the pair without checking the name.
+    fn insert(&mut self, name: OsString, value: XattrValue) {
+        match self.find(&name) {
+            Ok(idx) => self.pairs[idx].1 = value,
+            Err(idx) => {
+                self.pairs.reserve_exact(1);
+                self.pairs.insert(idx, (name, value));
+            }
+        }
     }
 
     /// Check whether there's any extended attribute.
@@ -410,6 +427,30 @@ mod tests {
         assert_eq!(str2, "b\0");
 
         parse_string(&[0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]).unwrap_err();
+    }
+
+    /// Builders store the pairs in this order, so it decides the bytes of an image.
+    #[test]
+    fn xattrs_are_kept_sorted_and_unique() {
+        let mut xattrs = RafsXAttrs::new();
+        for (name, value) in [("user.b", 1), ("user.a", 2), ("user.c", 3), ("user.b", 4)] {
+            xattrs.add(name.into(), vec![value]).unwrap();
+        }
+        let pairs =
+            |x: &RafsXAttrs| -> Vec<_> { x.pairs.iter().map(|(k, v)| (k.clone(), v[0])).collect() };
+        assert_eq!(
+            pairs(&xattrs),
+            [
+                ("user.a".into(), 2),
+                ("user.b".into(), 4),
+                ("user.c".into(), 3)
+            ]
+        );
+        assert_eq!(xattrs.get("user.b".as_ref()), Some(&vec![4]));
+        xattrs.remove("user.b".as_ref());
+        xattrs.remove("user.missing".as_ref());
+        assert_eq!(pairs(&xattrs), [("user.a".into(), 2), ("user.c".into(), 3)]);
+        assert_eq!(xattrs.get("user.b".as_ref()), None);
     }
 
     #[test]

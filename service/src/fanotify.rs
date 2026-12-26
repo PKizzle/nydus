@@ -1397,8 +1397,7 @@ impl FanotifyHandler {
         let mut pending = vec![(PathBuf::new(), root)];
         while let Some((path, inode)) = pending.pop() {
             if inode.is_dir() {
-                for idx in 0..inode.get_child_count() {
-                    let child = inode.get_child_by_index(idx)?;
+                for child in inode.get_children()? {
                     // The bootstrap is untrusted: a name must stay one component under the mount.
                     let name = child.name();
                     if !matches!(
