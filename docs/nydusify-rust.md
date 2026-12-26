@@ -151,6 +151,37 @@ separate single-platform runs, and those are left alone.
 > index, and the compat feature lives here under `--attach-oci-manifest` instead. If you are
 > migrating scripts from the Go tool, `--merge-platform` does not do what it did there.
 
+## Images in the v3 format
+
+`--fs-version 7` publishes an image in the format of upstream Nydus v3, which upstream's snapshotter
+and tools read. The default stays RAFS v6.
+
+```shell
+nydusify convert \
+  --source myregistry/repo:tag \
+  --target myregistry/repo:tag-v3 \
+  --fs-version 7 --all-platforms --merge-platform
+```
+
+The image has the shape upstream's converter gives it:
+
+- an OCI manifest, `--oci` or not, with the annotations of the source manifest;
+- one `application/vnd.oci.image.layer.nydus.blob.v1` layer per source layer;
+- the bootstrap layer, annotated `containerd.io/snapshot/nydus-fs-version: "7"`, with
+  `image/image.boot`, a copy of each blob's chunk tables as `image/<blob>.blob.meta`, and the
+  `--append-in-bootstrap` files, all below `image/`;
+- with a prefetch option, one more blob layer in front of the bootstrap, annotated
+  `containerd.io/snapshot/nydus-blob-optimized`.
+
+`optimize` keeps the format of its source. `check` also downloads the data blobs of such an image and
+verifies all digests, the copies of the chunk tables, and the diff ids. `copy` handles it like any
+other image.
+
+A v3 image has a tag of its own. Nothing in an index tells it from an ordinary OCI image, so
+`--attach-oci-manifest` is refused with `--fs-version 7`, and refuses to add a RAFS image to a tag
+that holds a v3 one. `--oci-ref` and `--with-referrer` do not apply to the format.
+`convert --reverse`, `commit` and `chunkdict generate` take RAFS images only.
+
 ## `nydusify optimize`
 
 Rebuild an already-published nydus image's prefetch layout without re-converting it:
@@ -275,8 +306,8 @@ Useful flags (see `--help` for the full list; `nydusify/src/cli.rs` is the sourc
 
 - `--target-suffix <suffix>` — derive `--target` from `--source` by appending a suffix, instead of
   specifying `--target` explicitly (mutually exclusive with `--target`).
-- `--fs-version {5,6}` (default `6`), `--compressor` (default `zstd`), `--fs-chunk-size` /
-  `--chunk-size` (default `0x100000`).
+- `--fs-version {5,6,7}` (default `6`; `7` is the [v3 format](#images-in-the-v3-format)),
+  `--compressor` (default `zstd`), `--fs-chunk-size` / `--chunk-size` (default `0x100000`).
 - `--prefetch-dir` / `--prefetch-patterns` (read patterns from stdin) / `--prefetch-pattern-file`
   — honored via `nydus-image optimize --prefetch-files`, which packs the listed files into a data
   blob of their own; not with `--oci-ref`. The three are mutually exclusive. See [Prefetch pattern files](#prefetch-pattern-files).
@@ -452,7 +483,8 @@ source manifest digest, or `check` fails.
 
 There is no mount-diff / rootfs-comparison in this version (that needs a live `nydusd` mount of
 both images) — `check` validates manifest, bootstrap, and (when applicable) referrer linkage only,
-and it reads no data blob. It therefore has no `--nydusd`, `--multi-platform` or
+and it reads no data blob, except for an image in the [v3 format](#images-in-the-v3-format). It
+therefore has no `--nydusd`, `--multi-platform` or
 `--{source,target}-backend-*` flags: passing one is an error rather than a silent no-op.
 
 ## `nydusify copy`

@@ -112,6 +112,7 @@ mod deduplicate;
 mod inspect;
 mod stat;
 mod unpack;
+mod v3;
 mod validator;
 
 const BLOB_ID_MAXIMUM_LENGTH: usize = 255;
@@ -132,9 +133,9 @@ pub struct OutputSerializer {
     external_blobs: Vec<String>,
     /// Performance trace info for current build.
     trace: serde_json::Map<String, serde_json::Value>,
-    /// RAFS filesystem version (5 or 6).
+    /// Filesystem version: 5 or 6 for RAFS, 7 for the v3 format.
     fs_version: String,
-    /// Chunk compression algorithm.
+    /// Chunk compression algorithm, empty for a v3 image whose layers may differ in it.
     compressor: String,
 }
 
@@ -143,8 +144,8 @@ impl OutputSerializer {
         matches: &ArgMatches,
         build_output: BuildOutput,
         build_info: &BuildTimeInfo,
-        compressor: compress::Algorithm,
-        fs_version: RafsVersion,
+        compressor: impl std::fmt::Display,
+        fs_version: impl std::fmt::Display,
     ) -> Result<()> {
         let output_json: Option<PathBuf> = matches
             .get_one::<String>("output-json")
@@ -182,8 +183,8 @@ impl OutputSerializer {
         build_info: &BuildTimeInfo,
         blob_ids: Vec<String>,
         bootstrap: &Path,
-        compressor: compress::Algorithm,
-        fs_version: RafsVersion,
+        compressor: impl std::fmt::Display,
+        fs_version: impl std::fmt::Display,
     ) -> Result<()> {
         let output_json: Option<PathBuf> = matches
             .get_one::<String>("output-json")
@@ -402,9 +403,9 @@ fn prepare_cmd_args(bti_string: &'static str) -> App {
                     Arg::new("fs-version")
                         .long("fs-version")
                         .short('v')
-                        .help("Set RAFS format version number (new builds support RAFS v6 only):")
+                        .help("Set the format version: 6 for RAFS v6, 7 for the v3 format of Nydus 3.0 (types dir-rafs, tar-rafs and targz-rafs):")
                         .default_value("6")
-                        .value_parser(["6"]),
+                        .value_parser(["6", "7"]),
                 )
                 .arg(
                     Arg::new("features")
@@ -1060,6 +1061,11 @@ fn main() -> Result<()> {
     register_tracer!(TraceClass::Timing, TimingTracerClass);
     register_tracer!(TraceClass::Event, EventTracerClass);
 
+    if let Some((command @ ("inspect" | "stat" | "compact" | "unpack" | "export"), matches)) =
+        cmd.subcommand()
+    {
+        v3::refuse_image(command, matches)?;
+    }
     if let Some(matches) = cmd.subcommand_matches("create") {
         let result = Command::create(matches, &build_info);
         if let Err(ref err) = result
@@ -1123,6 +1129,11 @@ struct Command {}
 
 impl Command {
     fn create(matches: &ArgMatches, build_info: &BuildTimeInfo) -> Result<()> {
+        if matches.get_one::<String>("fs-version").map(String::as_str)
+            == Some(nydus_builder::v3::FS_VERSION)
+        {
+            return v3::create(matches, build_info);
+        }
         let blob_id = Self::get_blob_id(matches)?;
         let blob_offset = Self::get_blob_offset(matches)?;
         let parent_path = Self::get_parent_bootstrap(matches)?;
@@ -1726,6 +1737,9 @@ impl Command {
             .get_many::<String>("SOURCE")
             .map(|paths| paths.map(PathBuf::from).collect())
             .unwrap();
+        if nydus_builder::v3::is_v3(&source_bootstrap_paths[0])? {
+            return v3::merge(matches, build_info, &source_bootstrap_paths);
+        }
         let blob_sizes: Option<Vec<u64>> = matches.get_one::<String>("blob-sizes").map(|list| {
             list.split(',')
                 .map(|item| {
@@ -1804,7 +1818,7 @@ impl Command {
             output,
             build_info,
             meta.get_compressor(),
-            meta.version.try_into().unwrap(),
+            RafsVersion::try_from(meta.version).unwrap(),
         )
     }
 
@@ -1849,7 +1863,7 @@ impl Command {
 
         compact_config.blobs_dir = matches.get_one::<String>("blob-dir").unwrap().clone();
 
-        let version = rs.meta.version.try_into().unwrap();
+        let version: RafsVersion = rs.meta.version.try_into().unwrap();
         let compressor = rs.meta.get_compressor();
         if let Some(build_output) =
             BlobCompactor::compact(rs, dst_bootstrap, chunk_dict, backend, &compact_config)?
@@ -1900,6 +1914,9 @@ impl Command {
 
     fn check(matches: &ArgMatches, build_info: &BuildTimeInfo) -> Result<()> {
         let bootstrap_path = Self::get_bootstrap(matches)?;
+        if nydus_builder::v3::is_v3(bootstrap_path)? {
+            return v3::check(matches, build_info, bootstrap_path);
+        }
         let verbose = matches.get_flag("verbose");
         let config = Self::get_configuration(matches)?;
         // For backward compatibility with v2.1
@@ -1948,6 +1965,9 @@ impl Command {
             None => ArtifactStorage::SingleFile(PathBuf::from("optimized_bootstrap")),
             Some(s) => ArtifactStorage::SingleFile(PathBuf::from(s)),
         };
+        if nydus_builder::v3::is_v3(bootstrap_path)? {
+            return v3::optimize(matches, build_info, bootstrap_path, dst_bootstrap);
+        }
 
         let config = Self::get_configuration(matches)?;
         config.internal.set_blob_accessible(true);

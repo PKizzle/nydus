@@ -281,6 +281,11 @@ impl RafsXAttrs {
         self.pairs.get(name)
     }
 
+    /// Names and values in the byte order of the names.
+    pub fn iter(&self) -> impl Iterator<Item = (&OsString, &XattrValue)> {
+        self.pairs.iter()
+    }
+
     /// Add or update an extended attribute.
     pub fn add(&mut self, name: OsString, value: XattrValue) -> RafsResult<()> {
         let buf = name.as_bytes();

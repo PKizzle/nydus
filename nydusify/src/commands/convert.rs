@@ -12,6 +12,7 @@ use tracing::info;
 
 use crate::cli::ConvertArgs;
 use crate::engine::containerd_converter::{ContainerdConverter, ConvertRequest, ImageConverter};
+use crate::engine::manifest::V3_FS_VERSION;
 
 use super::common::{
     add_reference_suffix, parse_chunk_dict_reference, resolve_backend_config,
@@ -407,8 +408,32 @@ pub fn plan(args: &ConvertArgs) -> Result<ConvertPlan> {
     if let Some(path) = &args.target_archive {
         validate_output_parent_dir(path, "--target-archive")?;
     }
-    if !matches!(args.fs_version.as_str(), "5" | "6") {
-        bail!("--fs-version should be one of [5, 6]");
+    if !matches!(args.fs_version.as_str(), "5" | "6" | V3_FS_VERSION) {
+        bail!("--fs-version should be one of [5, 6, 7]");
+    }
+    let v3 = args.fs_version == V3_FS_VERSION;
+    if v3 {
+        for (rejected, flag, why) in [
+            (
+                args.oci_ref,
+                "--oci-ref",
+                "the v3 format cannot refer to the data of the original layers",
+            ),
+            (
+                args.attach_oci_manifest,
+                "--attach-oci-manifest",
+                "a v3 image is published under a tag of its own",
+            ),
+            (
+                args.with_referrer,
+                "--with-referrer",
+                "referrer artifacts carry RAFS bootstraps",
+            ),
+        ] {
+            if rejected {
+                bail!("{flag} cannot be combined with --fs-version 7: {why}");
+            }
+        }
     }
     validate_platform_selection(args.all_platforms, args.platform.as_deref())?;
     let _ = resolve_backend_config(
@@ -447,7 +472,8 @@ pub fn plan(args: &ConvertArgs) -> Result<ConvertPlan> {
             ConversionMode::Forward
         },
         oci_ref: args.oci_ref,
-        effective_oci: args.oci || args.oci_ref,
+        // The bootstrap layer of a v3 image is an OCI layer, so its manifest is one as well.
+        effective_oci: args.oci || args.oci_ref || v3,
         fs_version: args.fs_version.clone(),
         prefetch,
         append_in_bootstrap,
@@ -578,7 +604,7 @@ mod tests {
             "--target",
             "registry.local/app:nydus",
             "--fs-version",
-            "7",
+            "8",
         ]);
         let Commands::Convert(args) = cli.command else {
             panic!("expected convert command");
@@ -586,6 +612,27 @@ mod tests {
 
         let err = plan(&args).unwrap_err();
         assert!(err.to_string().contains("--fs-version should be one of"));
+    }
+
+    #[test]
+    fn a_v3_image_is_an_oci_image_under_a_tag_of_its_own() {
+        let plan_of = |extra: &[&str]| {
+            let mut argv = vec!["nydusify", "convert", "--source", "r.example.com/a:b"];
+            argv.extend(["--target", "r.example.com/a:v3", "--fs-version", "7"]);
+            argv.extend(extra);
+            let Commands::Convert(args) = Cli::parse_from(argv).command else {
+                panic!("expected convert command");
+            };
+            plan(&args)
+        };
+        assert!(plan_of(&[]).unwrap().effective_oci);
+        for flag in ["--oci-ref", "--attach-oci-manifest", "--with-referrer"] {
+            let err = plan_of(&[flag]).unwrap_err().to_string();
+            assert!(
+                err.contains(flag) && err.contains("--fs-version 7"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

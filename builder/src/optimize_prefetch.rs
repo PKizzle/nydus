@@ -55,15 +55,15 @@ struct WrittenChunk {
 }
 
 #[derive(Clone)]
-struct PrefetchFileRange {
-    offset: u64,
-    size: usize,
+pub(crate) struct PrefetchFileRange {
+    pub(crate) offset: u64,
+    pub(crate) size: usize,
 }
 
 #[derive(Clone)]
 pub struct PrefetchFileInfo {
-    path: PathBuf,
-    ranges: Option<Vec<PrefetchFileRange>>,
+    pub(crate) path: PathBuf,
+    pub(crate) ranges: Option<Vec<PrefetchFileRange>>,
 }
 
 #[derive(Deserialize)]

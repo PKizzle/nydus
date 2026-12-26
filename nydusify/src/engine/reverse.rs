@@ -47,7 +47,7 @@ use crate::engine::containerd_converter::ConvertRequest;
 use crate::engine::converter::{format_platform, platform_from_config};
 use crate::engine::manifest::{
     ANNOTATION_UNCOMPRESSED, BOOTSTRAP_HISTORY_COMMENT, BOOTSTRAP_HISTORY_CREATED_BY,
-    assemble_index, config_media_type, is_nydus_data_layer, validate_nydus_manifest,
+    assemble_index, config_media_type, is_nydus_data_layer, refuse_v3, validate_nydus_manifest,
 };
 use crate::engine::oci::{
     all_platform_selectors, blob_hex, client_options, is_index, parse_platform,
@@ -476,6 +476,7 @@ async fn convert_manifest(
     workspace: &Path,
 ) -> Result<(Vec<u8>, String, Vec<ArchiveBlob>)> {
     let bootstrap_desc = validate_nydus_manifest(manifest)?.clone();
+    refuse_v3(&bootstrap_desc, "nydusify convert --reverse")?;
     let blob_dir = workspace.join("blobs");
     let out_dir = workspace.join("layers");
     for dir in [&blob_dir, &out_dir] {

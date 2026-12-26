@@ -1100,6 +1100,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1606,7 +1615,7 @@ dependencies = [
  "reqwest-tracing",
  "rustls-pki-types",
  "serde_json",
- "sha2",
+ "sha2 0.11.0",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
@@ -3469,6 +3478,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
+ "crc32c",
  "gix-attributes",
  "hex",
  "indexmap",
@@ -3476,18 +3486,20 @@ dependencies = [
  "log",
  "nix 0.31.3",
  "nydus-api",
+ "nydus-format",
  "nydus-rafs",
  "nydus-storage",
  "nydus-utils",
  "parse-size",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.0",
  "tar",
  "tempfile",
  "thiserror 2.0.18",
  "vmm-sys-util 0.15.0",
  "xattr",
+ "zstd",
 ]
 
 [[package]]
@@ -3501,6 +3513,20 @@ dependencies = [
  "nydus-rafs",
  "nydus-storage",
  "nydus-utils",
+]
+
+[[package]]
+name = "nydus-format"
+version = "3.0.1"
+dependencies = [
+ "blake3",
+ "crc32c",
+ "hex",
+ "libc",
+ "memmap2",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "zerocopy",
 ]
 
 [[package]]
@@ -3654,7 +3680,7 @@ dependencies = [
  "serde",
  "serde_ignored",
  "serde_json",
- "sha2",
+ "sha2 0.11.0",
  "signal-hook",
  "tar",
  "tempfile",
@@ -3716,7 +3742,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
- "sha2",
+ "sha2 0.11.0",
  "tar",
  "tempfile",
  "thiserror 2.0.18",
@@ -3763,7 +3789,7 @@ dependencies = [
  "rlimit",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.0",
  "tar",
  "tempfile",
  "thiserror 2.0.18",
@@ -3785,10 +3811,11 @@ dependencies = [
  "futures",
  "hyper-util",
  "libc",
+ "nydus-format",
  "registry-client",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.0",
  "tar",
  "tempfile",
  "tracing",
@@ -4594,7 +4621,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.18",
  "tracing",
@@ -5112,6 +5139,18 @@ dependencies = [
 
 [[package]]
 name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+ "sha2-asm",
+]
+
+[[package]]
+name = "sha2"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
@@ -5119,6 +5158,15 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
  "digest 0.11.3",
+]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

@@ -38,7 +38,7 @@ use crate::cli::ChunkdictArgs;
 use crate::engine::bootstrap_layer;
 use crate::engine::manifest::{
     assemble_manifest, bootstrap_descriptor, config_media_type, data_blob_descriptor,
-    manifest_media_type, rebuild_image_config, validate_nydus_manifest,
+    manifest_media_type, rebuild_image_config, refuse_v3, validate_nydus_manifest,
 };
 use crate::engine::oci::{
     BlobSource, client_options, ensure_blob_in_repo, fetch_platform_manifest,
@@ -206,6 +206,7 @@ async fn stage_source(
         .with_context(|| format!("parse manifest {source}"))?;
     let bootstrap = validate_nydus_manifest(&manifest)
         .with_context(|| format!("{source} is not a valid nydus image"))?;
+    refuse_v3(bootstrap, "nydusify chunkdict generate")?;
 
     let dir = work_dir.join(staging_dir_name(source));
     std::fs::create_dir_all(&dir)

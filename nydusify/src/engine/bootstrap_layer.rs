@@ -20,21 +20,33 @@
 //! crate used to — produces an image that no standard nydus deployment can
 //! consume: containerd fails the pull with "no processor for media-type".
 //!
+//! The bootstrap layer of a v3 image also holds the blob meta of every data blob, as
+//! `image/<blob digest>.blob.meta`, so a reader finds the chunk tables without a request to
+//! the registry.
+//!
 //! Referrer artifacts are a separate matter: there the bootstrap legitimately
 //! travels raw under `MEDIA_TYPE_NYDUS_BOOTSTRAP`, because the snapshotter
 //! fetches that blob itself rather than having containerd unpack it.
 
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use nydus_format::blob::BlobFooter;
 use registry_client::types::sha256_digest;
 use registry_client::{Descriptor, RegistryClient};
+
+use super::manifest::{ANNOTATION_FS_VERSION, V3_FS_VERSION, bootstrap_descriptor};
 
 /// Path of the bootstrap entry inside the layer tarball. Matches the Go
 /// converter's `BootstrapFileNameInLayer`; the snapshotter looks for exactly
 /// this path under the unpacked snapshot.
 pub const BOOTSTRAP_FILE_NAME_IN_LAYER: &str = "image/image.boot";
+
+/// End of the file names of the blob metas in the layer of a v3 image.
+const BLOB_META_SUFFIX: &str = ".blob.meta";
 
 /// Ceiling on the *decompressed* size of a bootstrap layer.
 ///
@@ -57,6 +69,25 @@ pub struct BootstrapLayer {
     /// disagrees with the config's `rootfs.diff_ids`, so it must be the digest of
     /// the tar, never of the gzip stream.
     pub diff_id: String,
+    /// Whether the layer belongs to a v3 image.
+    v3: bool,
+}
+
+impl BootstrapLayer {
+    /// The manifest entry of the layer.
+    pub fn descriptor(&self) -> Descriptor {
+        let mut desc = bootstrap_descriptor(
+            self.digest.clone(),
+            self.diff_id.clone(),
+            self.gzip_bytes.len() as u64,
+        );
+        if self.v3 {
+            desc.annotations
+                .get_or_insert_default()
+                .insert(ANNOTATION_FS_VERSION.to_string(), V3_FS_VERSION.to_string());
+        }
+        desc
+    }
 }
 
 /// Append one file to the layer tar with fixed ownership and mtime.
@@ -67,11 +98,12 @@ fn append_entry(
     builder: &mut tar::Builder<&mut Vec<u8>>,
     name: &str,
     bytes: &[u8],
+    mode: u32,
     what: &str,
 ) -> Result<()> {
     let mut header = tar::Header::new_gnu();
     header.set_size(bytes.len() as u64);
-    header.set_mode(0o644);
+    header.set_mode(mode);
     header.set_mtime(0);
     header.set_uid(0);
     header.set_gid(0);
@@ -95,6 +127,7 @@ pub fn pack(bootstrap: &Path, append_files: &[PathBuf]) -> Result<BootstrapLayer
             &mut builder,
             BOOTSTRAP_FILE_NAME_IN_LAYER,
             &data,
+            0o644,
             "image/image.boot",
         )?;
 
@@ -107,13 +140,116 @@ pub fn pack(bootstrap: &Path, append_files: &[PathBuf]) -> Result<BootstrapLayer
             let name = path.file_name().and_then(|n| n.to_str()).with_context(|| {
                 format!("--append-in-bootstrap {} has no file name", path.display())
             })?;
-            append_entry(&mut builder, name, &bytes, name)?;
+            append_entry(&mut builder, name, &bytes, 0o644, name)?;
         }
 
         builder
             .into_inner()
             .context("finish the bootstrap layer tar")?;
     }
+    compress(tar_bytes, false)
+}
+
+/// Package the bootstrap of a v3 image with the blob metas of its data blobs, in the order of
+/// the layers. A blob that is two layers of the image is stored once.
+///
+/// Everything sits below `image/`, `append_files` included.
+pub fn pack_v3(
+    bootstrap: &Path,
+    metas: &[(String, Vec<u8>)],
+    append_files: &[PathBuf],
+) -> Result<BootstrapLayer> {
+    let data = std::fs::read(bootstrap)
+        .with_context(|| format!("read bootstrap {}", bootstrap.display()))?;
+    let mut tar_bytes = Vec::new();
+    let mut builder = tar::Builder::new(&mut tar_bytes);
+
+    let mut dir = tar::Header::new_gnu();
+    dir.set_size(0);
+    dir.set_mode(0o755);
+    dir.set_mtime(0);
+    dir.set_uid(0);
+    dir.set_gid(0);
+    dir.set_entry_type(tar::EntryType::Directory);
+    builder
+        .append_data(&mut dir, "image", std::io::empty())
+        .context("append image/ to the bootstrap layer tar")?;
+    append_entry(
+        &mut builder,
+        BOOTSTRAP_FILE_NAME_IN_LAYER,
+        &data,
+        0o444,
+        "image/image.boot",
+    )?;
+
+    let mut seen = std::collections::HashSet::new();
+    for (blob, meta) in metas {
+        if seen.insert(blob) {
+            let name = format!("image/{blob}{BLOB_META_SUFFIX}");
+            append_entry(&mut builder, &name, meta, 0o444, &name)?;
+        }
+    }
+    for path in append_files {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("read --append-in-bootstrap {}", path.display()))?;
+        let name = path.file_name().and_then(|n| n.to_str()).with_context(|| {
+            format!("--append-in-bootstrap {} has no file name", path.display())
+        })?;
+        if name == "image.boot" || name.ends_with(BLOB_META_SUFFIX) {
+            anyhow::bail!("--append-in-bootstrap {name}: a v3 image has a file of its own there");
+        }
+        append_entry(&mut builder, &format!("image/{name}"), &bytes, 0o444, name)?;
+    }
+    builder
+        .into_inner()
+        .context("finish the bootstrap layer tar")?;
+    compress(tar_bytes, true)
+}
+
+/// Name and blob meta of a v3 data blob on disk, for [`pack_v3`].
+pub fn blob_meta(blob: &Path) -> Result<(String, Vec<u8>)> {
+    let name = blob
+        .file_name()
+        .and_then(|name| name.to_str())
+        .with_context(|| format!("blob {} has no usable name", blob.display()))?;
+    let read = || -> Result<Vec<u8>> {
+        // The footer is checked against the size of the file, which bounds the region.
+        let footer = BlobFooter::from_blob_path(blob)?;
+        let mut meta = vec![0; usize::try_from(footer.blob_metadata_size())?];
+        std::fs::File::open(blob)?.read_exact_at(&mut meta, footer.blob_metadata_offset())?;
+        Ok(meta)
+    };
+    let meta = read().with_context(|| format!("read the blob meta of {}", blob.display()))?;
+    Ok((name.to_string(), meta))
+}
+
+/// The blob metas in the bootstrap layer of a v3 image, by the digest of their blob.
+pub fn blob_metas(layer: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+    let tar_bytes = read_tar(layer, MAX_BOOTSTRAP_BYTES)?;
+    let mut metas = BTreeMap::new();
+    for entry in tar::Archive::new(tar_bytes.as_slice())
+        .entries()
+        .context("read bootstrap layer tar")?
+    {
+        let mut entry = entry.context("read bootstrap layer tar entry")?;
+        let path = entry.path().context("bootstrap layer tar entry path")?;
+        let blob = path
+            .to_str()
+            .and_then(|path| path.strip_prefix("image/"))
+            .and_then(|name| name.strip_suffix(BLOB_META_SUFFIX))
+            .map(str::to_string);
+        if let Some(blob) = blob {
+            let mut meta = Vec::new();
+            entry
+                .read_to_end(&mut meta)
+                .with_context(|| format!("read the blob meta of {blob}"))?;
+            metas.insert(blob, meta);
+        }
+    }
+    Ok(metas)
+}
+
+fn compress(tar_bytes: Vec<u8>, v3: bool) -> Result<BootstrapLayer> {
     let diff_id = sha256_digest(&tar_bytes);
 
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -127,6 +263,7 @@ pub fn pack(bootstrap: &Path, append_files: &[PathBuf]) -> Result<BootstrapLayer
         gzip_bytes,
         digest,
         diff_id,
+        v3,
     })
 }
 
@@ -151,35 +288,7 @@ pub fn extract(layer: &Path, out: &Path) -> Result<()> {
 /// [`extract`] with an explicit decompression ceiling, so the bound itself is
 /// testable without materializing a gigabyte.
 fn extract_bounded(layer: &Path, out: &Path, max_bytes: u64) -> Result<()> {
-    let bytes = std::fs::read(layer)
-        .with_context(|| format!("read bootstrap layer {}", layer.display()))?;
-
-    // gzip magic; a plain tar starts with the file name instead.
-    let tar_bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
-        use std::io::Read as _;
-        let mut buf = Vec::new();
-        // Bounded on purpose. The layer is registry-supplied, and verifying its
-        // digest only proves it is the blob the manifest named — the manifest is
-        // written by whoever published the image, so a small blob that inflates
-        // to tens of gigabytes is theirs to choose. Read one byte past the
-        // ceiling so overshoot is detectable rather than silently truncated.
-        flate2::read::GzDecoder::new(bytes.as_slice())
-            .take(max_bytes.saturating_add(1))
-            .read_to_end(&mut buf)
-            .context("gunzip bootstrap layer")?;
-        if buf.len() as u64 > max_bytes {
-            anyhow::bail!(
-                "bootstrap layer {} decompresses to more than {} bytes; \
-                 refusing to buffer it (a RAFS bootstrap is far smaller)",
-                layer.display(),
-                max_bytes
-            );
-        }
-        buf
-    } else {
-        bytes
-    };
-
+    let tar_bytes = read_tar(layer, max_bytes)?;
     let mut archive = tar::Archive::new(tar_bytes.as_slice());
     for entry in archive.entries().context("read bootstrap layer tar")? {
         let mut entry = entry.context("read bootstrap layer tar entry")?;
@@ -198,6 +307,40 @@ fn extract_bounded(layer: &Path, out: &Path, max_bytes: u64) -> Result<()> {
     )
 }
 
+/// The tar in a layer blob, decompressed if it is a gzip stream.
+fn read_tar(layer: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(layer)
+        .with_context(|| format!("read bootstrap layer {}", layer.display()))?;
+
+    // gzip magic; a plain tar starts with the file name instead.
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut buf = Vec::new();
+        // Bounded on purpose. The layer is registry-supplied, and verifying its
+        // digest only proves it is the blob the manifest named — the manifest is
+        // written by whoever published the image, so a small blob that inflates
+        // to tens of gigabytes is theirs to choose. Read one byte past the
+        // ceiling so overshoot is detectable rather than silently truncated.
+        flate2::read::GzDecoder::new(bytes.as_slice())
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut buf)
+            .context("gunzip bootstrap layer")?;
+        if buf.len() as u64 > max_bytes {
+            anyhow::bail!(
+                "bootstrap layer {} decompresses to more than {} bytes; \
+                 refusing to buffer it (a RAFS bootstrap is far smaller)",
+                layer.display(),
+                max_bytes
+            );
+        }
+        Ok(buf)
+    } else {
+        Ok(bytes)
+    }
+}
+
+/// Where [`fetch`] leaves the layer it unpacked, for [`blob_metas`].
+pub const FETCHED_LAYER: &str = "bootstrap.layer";
+
 /// Download a manifest's bootstrap layer and leave the **raw** bootstrap at
 /// `<work_dir>/bootstrap`, unpacking it when the layer is a tar.
 ///
@@ -211,7 +354,7 @@ pub async fn fetch(
 ) -> Result<PathBuf> {
     let bootstrap_path = work_dir.join("bootstrap");
     if is_tar_layer(&descriptor.media_type) {
-        let layer_path = work_dir.join("bootstrap.layer");
+        let layer_path = work_dir.join(FETCHED_LAYER);
         client
             .get_blob_to_file(repo, &descriptor.digest, descriptor.size, &layer_path)
             .await
@@ -473,5 +616,48 @@ mod tests {
 
         assert_eq!(a.digest, b.digest);
         assert_eq!(a.diff_id, b.diff_id);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls the C zlib library")]
+    fn the_layer_of_a_v3_image_holds_each_blob_meta_once() {
+        let (dir, path) = write_temp(b"BOOT");
+        let extra = dir.path().join("card.json");
+        std::fs::write(&extra, b"{}").unwrap();
+        let meta = |name: &str| (name.to_string(), name.as_bytes().to_vec());
+        let metas = [meta("bb"), meta("aa"), meta("bb")];
+        let layer = pack_v3(&path, &metas, std::slice::from_ref(&extra)).unwrap();
+
+        let names: Vec<_> = entries_of(&layer)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "image",
+                "image/image.boot",
+                "image/bb.blob.meta",
+                "image/aa.blob.meta",
+                "image/card.json"
+            ]
+        );
+        assert!(crate::engine::manifest::is_v3(&layer.descriptor()));
+        assert!(!crate::engine::manifest::is_v3(
+            &pack(&path, &[]).unwrap().descriptor()
+        ));
+
+        let packed = dir.path().join("layer");
+        std::fs::write(&packed, &layer.gzip_bytes).unwrap();
+        assert_eq!(blob_metas(&packed).unwrap(), BTreeMap::from(metas.clone()));
+        let out = dir.path().join("out");
+        extract(&packed, &out).unwrap();
+        assert_eq!(std::fs::read(out).unwrap(), b"BOOT");
+
+        for reserved in ["image.boot", "aa.blob.meta"] {
+            let file = dir.path().join(reserved);
+            std::fs::write(&file, b"x").unwrap();
+            assert!(pack_v3(&path, &metas, &[file]).is_err(), "{reserved}");
+        }
     }
 }

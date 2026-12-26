@@ -420,6 +420,7 @@ impl<'a> MetadataTreeBuilder<'a> {
             overlay: Overlay::Lower,
             inode,
             chunks,
+            v3_chunks: Arc::default(),
             v6_offset: 0,
             v6_dirents: Vec::new(),
             v6_datalayout: 0,

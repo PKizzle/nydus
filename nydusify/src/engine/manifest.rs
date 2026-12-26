@@ -39,6 +39,13 @@ pub const ANNOTATION_NYDUS_BOOTSTRAP: &str = "containerd.io/snapshot/nydus-boots
 /// `rootfs.diff_ids` is assembled from these.
 pub const ANNOTATION_UNCOMPRESSED: &str = "containerd.io/uncompressed";
 
+/// Marks a prefetch blob in a v3 image; its other data layers hold the files.
+pub const ANNOTATION_NYDUS_OPTIMIZED: &str = "containerd.io/snapshot/nydus-blob-optimized";
+/// Format version of the image, on the bootstrap layer. Only v3 images carry it here.
+pub const ANNOTATION_FS_VERSION: &str = "containerd.io/snapshot/nydus-fs-version";
+/// `--fs-version` and [`ANNOTATION_FS_VERSION`] of a v3 image.
+pub const V3_FS_VERSION: &str = "7";
+
 /// The manifest media type to publish under, per `docker2oci`.
 pub fn manifest_media_type(docker2oci: bool) -> &'static str {
     if docker2oci {
@@ -74,6 +81,15 @@ pub fn data_blob_descriptor(digest: String, size: u64) -> Descriptor {
     }
 }
 
+/// [`data_blob_descriptor`] of the prefetch blob of a v3 image.
+pub fn optimized_blob_descriptor(digest: String, size: u64) -> Descriptor {
+    let mut desc = data_blob_descriptor(digest, size);
+    desc.annotations
+        .get_or_insert_default()
+        .insert(ANNOTATION_NYDUS_OPTIMIZED.to_string(), "true".to_string());
+    desc
+}
+
 /// Build the nydus **bootstrap** layer descriptor (annotated `nydus-bootstrap`).
 ///
 /// The bootstrap ships as an ordinary gzip'd tar holding `image/image.boot`
@@ -92,6 +108,23 @@ pub fn bootstrap_descriptor(digest: String, diff_id: String, size: u64) -> Descr
         ])),
         ..Descriptor::default()
     }
+}
+
+/// Whether the bootstrap layer `bootstrap` is that of a v3 image.
+pub fn is_v3(bootstrap: &Descriptor) -> bool {
+    bootstrap
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(ANNOTATION_FS_VERSION))
+        .is_some_and(|v| v == V3_FS_VERSION)
+}
+
+/// Fails for a v3 image in a command that handles RAFS images only.
+pub fn refuse_v3(bootstrap: &Descriptor, command: &str) -> Result<()> {
+    if is_v3(bootstrap) {
+        bail!("`{command}` does not support images in the v3 format (--fs-version 7)");
+    }
+    Ok(())
 }
 
 /// `created_by` recorded on the appended bootstrap-layer history entry.
@@ -117,6 +150,22 @@ pub const BOOTSTRAP_HISTORY_COMMENT: &str = "Nydus Bootstrap Layer";
 /// uncompressed bootstrap equals the layer's own content digest. A single
 /// bootstrap history entry is appended (original history is preserved).
 pub fn rebuild_image_config(config_bytes: &[u8], layer_digests: &[String]) -> Result<Vec<u8>> {
+    rebuild_config_with_history(
+        config_bytes,
+        layer_digests,
+        &[(BOOTSTRAP_HISTORY_CREATED_BY, BOOTSTRAP_HISTORY_COMMENT)],
+    )
+}
+
+/// `created_by` and `comment` of the history entry for the prefetch blob of a v3 image.
+pub const OPTIMIZED_HISTORY: (&str, &str) = ("Nydus Optimizer", "Nydus Ondemand Blob Layer");
+
+/// [`rebuild_image_config`] with the `(created_by, comment)` of the history entries to append.
+pub fn rebuild_config_with_history(
+    config_bytes: &[u8],
+    layer_digests: &[String],
+    history: &[(&str, &str)],
+) -> Result<Vec<u8>> {
     let mut config: ImageConfig =
         serde_json::from_slice(config_bytes).context("parse source image config JSON")?;
 
@@ -125,11 +174,13 @@ pub fn rebuild_image_config(config_bytes: &[u8], layer_digests: &[String]) -> Re
     }
     config.rootfs.diff_ids = layer_digests.to_vec();
 
-    config.history.push(History {
-        created_by: Some(BOOTSTRAP_HISTORY_CREATED_BY.to_string()),
-        comment: Some(BOOTSTRAP_HISTORY_COMMENT.to_string()),
-        ..History::default()
-    });
+    config
+        .history
+        .extend(history.iter().map(|(created_by, comment)| History {
+            created_by: Some(created_by.to_string()),
+            comment: Some(comment.to_string()),
+            ..History::default()
+        }));
 
     serde_json::to_vec(&config).context("serialize rewritten nydus image config")
 }

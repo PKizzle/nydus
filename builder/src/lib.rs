@@ -60,6 +60,7 @@ mod optimize_prefetch;
 mod stargz;
 mod tar_reader;
 mod tarball;
+pub mod v3;
 
 /// Trait to generate a RAFS filesystem from the source.
 pub trait Builder {
