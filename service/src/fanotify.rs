@@ -3994,7 +3994,7 @@ pub(crate) mod tests {
         idle::wait_for("the resumed worker idle", || idle_calls(&h) == [1]);
         std::thread::sleep(idle::AFTER);
         // SAFETY: the thread is not joined yet, so its id is valid.
-        let ret = unsafe { libc::pthread_kill(h.workers[0].as_pthread_t(), libc::SIGUSR1) };
+        let ret = unsafe { libc::pthread_kill(h.workers[0].as_pthread_t() as _, libc::SIGUSR1) };
         assert_eq!(ret, 0);
         std::thread::sleep(idle::AFTER);
         let fd = event_fd();
