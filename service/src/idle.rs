@@ -21,9 +21,9 @@ pub(crate) struct IdleHook {
 static HOOK: OnceLock<IdleHook> = OnceLock::new();
 
 /// Have every fanotify worker started from now on call `run` once whenever it got no event for
-/// `after`, and then sleep until its next event. `run` acts for the thread that calls it, which
-/// holds no permission event, and must not panic. Only the first call of this function has an
-/// effect.
+/// `after`, and then sleep until its next event. A daemon's state machine thread calls it after
+/// each transition it answered. `run` acts for the thread that calls it, which holds no
+/// permission event, and must not panic. Only the first call of this function has an effect.
 pub fn set_idle_hook(after: Duration, run: fn()) {
     let _ = HOOK.set(IdleHook { after, run });
 }

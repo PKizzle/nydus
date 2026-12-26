@@ -150,7 +150,8 @@ The cost is more page faults while data is fetched.
 
 A worker that got no event for `idle_reclaim_secs` also returns what its own heap still holds, once
 per idle period; an idle node has no periodic wakeups from it. While one worker of an image does
-so, the others keep answering reads.
+so, the others keep answering reads. The thread that took over a daemon after a restart returns its
+memory as soon as the takeover is done.
 
 ```toml
 [snapshotter.daemon]
