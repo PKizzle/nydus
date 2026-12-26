@@ -72,8 +72,10 @@ jobs:
         mkdir -p "$stage"
         # containerd-nydus is the snapshotter; nydus-migrate carries the manual
         # reconcile-snapshots/repair-labels subcommands operators need;
-        # nydus-credential-bridge is its deployment companion.
-        for b in nydusd nydus-image nydusctl nydusify containerd-nydus nydus-migrate nydus-credential-bridge; do
+        # nydus-credential-bridge is its deployment companion; the two
+        # NRI plugins are described in docs/nri-plugins.md.
+        for b in nydusd nydus-image nydusctl nydusify containerd-nydus nydus-migrate nydus-credential-bridge \
+                 nydus-optimizer-nri-plugin nydus-prefetchfiles-nri-plugin; do
           sudo mv "target/$RUST_TARGET/release/$b" "$stage/$b"
         done
         sudo cp -r misc/configs "$stage/"

@@ -5,7 +5,8 @@ This document will walk through how to setup a nydus image service to work with 
 ## Install All Nydus Binaries
 
 Get `nydus-image`, `nydusd`, `nydusify`, `nydusctl` and the snapshotter binaries
-(`containerd-nydus`, `nydus-migrate`, `nydus-credential-bridge`) from the
+(`containerd-nydus`, `nydus-migrate`, `nydus-credential-bridge`, and the optional
+[NRI plugins](./nri-plugins.md)) from the
 [release](https://github.com/PKizzle/eutykos/releases/latest) page — the Linux
 tarball ships them all, and so do the `.deb` and `.rpm` packages, which install them to `/usr/bin`
 together with a systemd unit and `/etc/nydus/config.toml`.

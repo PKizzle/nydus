@@ -14,7 +14,8 @@ done
 
 # One build per binary: goreleaser compiles a placeholder, which the hook replaces with the real one.
 builds() {
-    for b in nydusify nydus-image nydusctl nydusd containerd-nydus nydus-migrate nydus-credential-bridge; do
+    for b in nydusify nydus-image nydusctl nydusd containerd-nydus nydus-migrate nydus-credential-bridge \
+        nydus-optimizer-nri-plugin nydus-prefetchfiles-nri-plugin; do
         cat <<EOB
   - main: contrib/goreleaser/main.go
     id: $b

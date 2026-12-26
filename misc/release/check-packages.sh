@@ -8,7 +8,8 @@ set -euo pipefail
 rc=0
 for pkg in "$@"; do
   want=(nydusd nydusctl nydus-image nydusify)
-  [[ $pkg == *-darwin-* ]] || want+=(containerd-nydus nydus-migrate nydus-credential-bridge)
+  [[ $pkg == *-darwin-* ]] || want+=(containerd-nydus nydus-migrate nydus-credential-bridge
+    nydus-optimizer-nri-plugin nydus-prefetchfiles-nri-plugin)
   conffiles=
   case "$pkg" in
     *.tgz) files=$(tar tzf "$pkg") ;;

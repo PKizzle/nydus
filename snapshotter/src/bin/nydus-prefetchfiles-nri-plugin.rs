@@ -4,9 +4,10 @@
 
 //! Rust prefetch-files NRI plugin entrypoint.
 //!
-//! The containerd NRI/ttrpc transport can feed this binary JSON event payloads
-//! containing image annotations; the binary normalizes them and forwards the
-//! resulting hints to the Nydus system-controller.
+//! Launched by containerd, or with `--nri-runtime-socket`, it is an NRI plugin
+//! that forwards the prefetch annotations of pods and containers to the
+//! snapshotter's system-controller. Otherwise it submits hints once, from its
+//! arguments or from JSON on stdin.
 
 #![deny(warnings)]
 #![warn(clippy::all)]
@@ -16,7 +17,7 @@ use clap::Parser;
 use nydus_snapshotter::nri::{
     DEFAULT_SYSCTL_SOCKET, PrefetchHint, SysctlClient, prefetch_hint_from_annotations,
 };
-use nydus_snapshotter::nri_ttrpc::{NriTtrpcConfig, serve_prefetch_plugin};
+use nydus_snapshotter::nri_ttrpc::{NriArgs, serve_prefetch_plugin};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::Read;
@@ -29,7 +30,7 @@ use std::path::PathBuf;
 )]
 struct Args {
     /// Nydus sysctl Unix socket used by /api/v1/prefetch.
-    #[arg(long, default_value = DEFAULT_SYSCTL_SOCKET)]
+    #[arg(long, visible_alias = "socket-addr", default_value = DEFAULT_SYSCTL_SOCKET)]
     sysctl_socket: PathBuf,
 
     /// Image reference for one-shot annotation injection.
@@ -44,21 +45,8 @@ struct Args {
     #[arg(long)]
     input: Option<PathBuf>,
 
-    /// Listen on this Unix socket as a native NRI ttrpc Plugin service.
-    #[arg(long)]
-    nri_listen_socket: Option<PathBuf>,
-
-    /// Optional containerd NRI runtime socket to register with.
-    #[arg(long)]
-    nri_runtime_socket: Option<PathBuf>,
-
-    /// NRI plugin name used during registration.
-    #[arg(long, default_value = "nydus-prefetch")]
-    name: String,
-
-    /// NRI plugin invocation index used during registration.
-    #[arg(long, default_value = "90")]
-    idx: String,
+    #[command(flatten)]
+    nri: NriArgs,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,20 +63,19 @@ struct PrefetchEvent {
 fn main() -> Result<()> {
     nydus_utils::panic_policy::abort_on_uncontained_panic();
     let args = Args::parse();
-    if let Some(listen_socket) = args.nri_listen_socket.clone() {
-        return serve_prefetch_plugin(NriTtrpcConfig {
-            listen_socket,
-            runtime_socket: args.nri_runtime_socket.clone(),
-            sysctl_socket: args.sysctl_socket.clone(),
-            plugin_name: args.name.clone(),
-            plugin_idx: args.idx.clone(),
-        });
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+    let sysctl = SysctlClient::new(&args.sysctl_socket);
+    if serve_prefetch_plugin(&args.nri, sysctl.clone())? {
+        return Ok(());
     }
     let hints = collect_hints(&args)?;
     if hints.is_empty() {
         bail!("no Nydus prefetch hints found in input");
     }
-    let response = SysctlClient::new(args.sysctl_socket).put_prefetch_hints(&hints)?;
+    let response = sysctl.put_prefetch_hints(&hints)?;
     println!("injected prefetch hints for {} image(s)", response.images);
     Ok(())
 }
