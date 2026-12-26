@@ -671,15 +671,28 @@ impl NydusSnapshotter {
     }
 
     /// Release the references `key` held, once its row is gone from the store.
-    async fn release_daemon_holds(&self, key: &str, holds: &[String]) {
-        for image_ref in holds {
-            if let Err(e) = self.supervisor.release(image_ref, key).await {
-                warn!(image_ref, error = %e, "failed to release nydus daemon refcount");
+    ///
+    /// Runs as a task of its own: a client that gives up drops the call at an
+    /// await, and a daemon dropped halfway through its stop would be gone while
+    /// its record still says it is live and held.
+    async fn release_daemon_holds(&self, key: String, holds: Vec<String>) {
+        let supervisor = Arc::clone(&self.supervisor);
+        let access_tracer = Arc::clone(&self.access_tracer);
+        let (done, released) = futures::channel::oneshot::channel::<()>();
+        compio::runtime::spawn(async move {
+            for image_ref in &holds {
+                if let Err(e) = supervisor.release(image_ref, &key).await {
+                    warn!(image_ref, error = %e, "failed to release nydus daemon refcount");
+                }
             }
-        }
-        // Shrink tracer state with the snapshot that attached it (no-op for
-        // keys that never attached).
-        self.access_tracer.detach_holder(key);
+            // Shrink tracer state with the snapshot that attached it (no-op for
+            // keys that never attached).
+            access_tracer.detach_holder(&key);
+            drop(done);
+        })
+        .detach();
+        // Ends when the task drops its sender.
+        let _ = released.await;
     }
 
     /// Stamp `image_ref` into the [`labels::NYDUS_DAEMON_IMAGE_REF`] label of
@@ -1410,7 +1423,7 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                     grpc_error(&e)
                 })?;
             debug!(name, key, "committed snapshot");
-            self.release_daemon_holds(&key, &holds).await;
+            self.release_daemon_holds(key, holds).await;
             Ok(())
         }
         .await;
@@ -1437,7 +1450,7 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                         grpc_error(&e)
                     })?;
             }
-            self.release_daemon_holds(&key, &holds).await;
+            self.release_daemon_holds(key, holds).await;
             Ok(())
         }
         .await;
@@ -2967,6 +2980,52 @@ pub(crate) mod tests {
             0,
             "the cancelled remove still pins the daemon"
         );
+    }
+
+    /// A `Remove` dropped while it stops the last daemon still ends with the
+    /// daemon recorded as stopped and unheld.
+    #[compio::test]
+    async fn a_remove_cancelled_while_it_stops_the_daemon_still_stops_it() {
+        let dir = tempdir().unwrap();
+        let lookup = Arc::new(crate::containerd_lookup::ContainerdLookup::new_cli_only());
+        let snapshotter = claims_snapshotter(dir.path(), &lookup);
+        let (meta, bootstrap) = commit_nydus_chain(&snapshotter);
+        let chain = parent_chain_digest(&meta).unwrap();
+        lookup.seed("k8s.io", "sha256:t1", &["reg/app:v1"], 1, &[chain]);
+        let supervisor = snapshotter.supervisor.clone();
+        supervisor
+            .insert_test_instance_serving(
+                "reg/app:v1",
+                dir.path().join("daemons/app/mnt"),
+                &bootstrap,
+            )
+            .await;
+        let key = "k8s.io/4/c1";
+        snapshotter
+            .prepare(key.into(), meta, HashMap::new())
+            .await
+            .unwrap();
+
+        let mut remove = snapshotter.remove(key.into());
+        while futures::poll!(&mut remove).is_pending()
+            && !supervisor.active_slugs().await.is_empty()
+        {
+            compio::time::sleep(std::time::Duration::from_micros(50)).await;
+        }
+        drop(remove);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let record = supervisor.daemon_record("reg/app:v1").await.unwrap();
+            if !record.live && record.holders == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the cancelled remove left {record:?}"
+            );
+            compio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     /// An unpack prepare (containerd applying a layer) gets the plain overlay
