@@ -35,12 +35,14 @@ pub mod erofs_folio;
 pub mod erofs_ishare;
 mod fs_service;
 mod fusedev;
+mod idle;
 mod singleton;
 pub mod upgrade;
 
 pub use blob_cache::{BlobCacheMgr, BlobCacheObjectInfo, BlobCacheObjectList};
 pub use fs_service::{FsBackendCollection, FsBackendMountCmd, FsBackendUmountCmd, FsService};
 pub use fusedev::{FusedevDaemon, create_fuse_daemon, create_vfs_backend};
+pub use idle::set_idle_hook;
 pub use singleton::ServiceController;
 pub use singleton::create_daemon;
 

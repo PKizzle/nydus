@@ -148,6 +148,15 @@ allocator otherwise keeps what an idle thread last freed until that thread alloc
 huge pages where the kernel gives them. Setting only one of the two keeps most of that memory.
 The cost is more page faults while data is fetched.
 
+A worker that got no event for `idle_reclaim_secs` also returns what its own heap still holds, once
+per idle period; an idle node has no periodic wakeups from it. While one worker of an image does
+so, the others keep answering reads.
+
+```toml
+[snapshotter.daemon]
+idle_reclaim_secs = 1   # default; 0 keeps the memory
+```
+
 ## Prometheus metrics
 
 `GET /metrics` (Prometheus text) is always served on the sysctl Unix socket. An **optional** TCP
