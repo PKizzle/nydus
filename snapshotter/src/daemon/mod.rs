@@ -540,6 +540,10 @@ pub struct DaemonSupervisor {
     /// number of distinct images the node has served.
     start_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     startup_timeout: Duration,
+    /// Per slug the daemon record this process last wrote and synced, `None`
+    /// after a failed write. Locked while the record is written, so records of
+    /// one image are written one after the other. Bounded like `start_locks`.
+    synced_records: StdMutex<HashMap<String, Arc<StdMutex<Option<DaemonStatusRecord>>>>>,
     /// Slugs with a fd currently parked in systemd's store (parked at start or
     /// kept across an adoption). Purely accounting: systemd cannot tell us how
     /// full the store is, so we track our own contribution and warn as it
@@ -665,6 +669,7 @@ impl DaemonSupervisor {
             },
             instances: RwLock::new(HashMap::new()),
             start_locks: Mutex::new(HashMap::new()),
+            synced_records: StdMutex::default(),
             startup_timeout,
             parked_slugs: StdMutex::new(HashSet::new()),
             last_mount_health: StdMutex::new(None),
@@ -3933,6 +3938,10 @@ impl DaemonSupervisor {
         }
     }
 
+    /// Write the record of `inst` and wait until it is on the disk. The record
+    /// of a live daemon is left as it is if this process wrote and synced the
+    /// same one, apart from `updated_at`, and the file still holds it:
+    /// containerd asks for the mounts of a running container again and again.
     async fn persist_instance_record(&self, inst: &DaemonInstance, live: bool) -> Result<()> {
         // Snapshot the record on the caller's thread (so it reflects state at
         // the call point), but run the fsync-heavy atomic write on the
@@ -3943,14 +3952,36 @@ impl DaemonSupervisor {
         let record = self.record_for_instance(inst, live);
         let dir = self.record_dir();
         let path = self.record_path(&record.slug);
+        let synced = {
+            let mut synced = self.synced_records.lock().unwrap();
+            Arc::clone(synced.entry(record.slug.clone()).or_default())
+        };
         blocking::unblock(move || {
+            let mut synced = synced.lock().unwrap();
+            if let Some(last) = synced.as_ref()
+                && record.live
+                && *last
+                    == (DaemonStatusRecord {
+                        updated_at: last.updated_at,
+                        ..record.clone()
+                    })
+                && fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<DaemonStatusRecord>(&bytes).ok())
+                    .is_some_and(|on_disk| on_disk == *last)
+            {
+                return Ok(());
+            }
+            *synced = None;
             fs::create_dir_all(&dir).with_context(|| {
                 format!("failed to create daemon record directory {}", dir.display())
             })?;
             let encoded =
                 serde_json::to_vec_pretty(&record).context("failed to encode daemon record")?;
             atomic_write(&path, &encoded)
-                .with_context(|| format!("failed to persist daemon record {}", path.display()))
+                .with_context(|| format!("failed to persist daemon record {}", path.display()))?;
+            *synced = Some(record);
+            Ok(())
         })
         .await
     }
@@ -8623,6 +8654,63 @@ mod tests {
             .await
             .unwrap();
         (supervisor, inst, dir)
+    }
+
+    /// A live daemon's record is written again only if it changed, if the file does not hold
+    /// it, or if the last write failed, after which the file may hold an unsynced record.
+    #[compio::test]
+    async fn an_unchanged_live_record_is_written_once() {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let (supervisor, inst, _) = retained(tmp.path(), "app").await;
+        let path = supervisor.record_path(&slug_for("app"));
+        let persist = |live| supervisor.persist_instance_record(&inst, live);
+        // Every write renames a new file into place; a link keeps the old inode number taken.
+        let keep = tmp.path().join("keep");
+        let written = || {
+            let new = !keep.exists()
+                || fs::metadata(&keep).unwrap().ino() != fs::metadata(&path).unwrap().ino();
+            let _ = fs::remove_file(&keep);
+            fs::hard_link(&path, &keep).unwrap();
+            new
+        };
+        let on_disk = || supervisor.read_persisted_records().pop().unwrap();
+
+        inst.acquire_holder("a");
+        persist(true).await.unwrap();
+        assert!(written());
+        inst.acquire_holder("a");
+        persist(true).await.unwrap();
+        assert!(!written());
+
+        inst.acquire_holder("b");
+        persist(true).await.unwrap();
+        assert!(written());
+        assert_eq!(on_disk().holder_keys, ["a", "b"]);
+
+        fs::remove_file(&path).unwrap();
+        persist(true).await.unwrap();
+        assert!(written());
+
+        // A directory in the way fails the write.
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(persist(true).await.is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, bytes).unwrap();
+        written();
+        persist(true).await.unwrap();
+        assert!(written());
+
+        // The time of a stop counts.
+        persist(false).await.unwrap();
+        assert!(written());
+        persist(false).await.unwrap();
+        assert!(written());
+        persist(true).await.unwrap();
+        assert!(written());
+        assert!(on_disk().live);
     }
 
     /// An eviction waits for a start that holds the image's start lock, and then keeps the

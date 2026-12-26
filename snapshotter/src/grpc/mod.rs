@@ -20,7 +20,7 @@ use crate::sysctl::serve_unix as serve_sysctl_unix;
 use anyhow::{Context as _, Result};
 use containerd_snapshots::{self as snapshots, Info, Kind, Usage};
 use futures::Stream;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -561,10 +561,14 @@ impl NydusSnapshotter {
                         "list containerd images for nydus meta layer {meta_key}: {e:#}"
                     )));
                 }
-                let Some(meta) = self
-                    .overlay
-                    .nydus_meta_info(store, parent, MetaUse::Serve)
-                    .map_err(|e| grpc_error(&e))?
+                // May store the image, which waits for the disk.
+                let (overlay, store) = (self.overlay.clone(), Arc::clone(&self.store));
+                let parent = parent.to_string();
+                let Some(meta) = blocking::unblock(move || {
+                    overlay.nydus_meta_info(&store, &parent, MetaUse::Serve)
+                })
+                .await
+                .map_err(|e| grpc_error(&e))?
                 else {
                     return Ok(None);
                 };
@@ -580,7 +584,8 @@ impl NydusSnapshotter {
                 grpc_error(&e)
             })?;
         if !stamp.is_some_and(|s| s.checked) {
-            self.stamp_daemon_ref_label(holder, &meta.image_ref, &meta.bootstrap);
+            self.stamp_daemon_ref_label(holder, &meta.image_ref, &meta.bootstrap)
+                .await;
         }
         let mountpoint = handle.mountpoint().to_path_buf();
         Ok(Some((meta, mountpoint)))
@@ -670,6 +675,16 @@ impl NydusSnapshotter {
         }
     }
 
+    /// Delete the files of removed snapshots, off the reactor.
+    fn sweep_removed(&self) -> blocking::Task<()> {
+        let (overlay, store) = (self.overlay.clone(), Arc::clone(&self.store));
+        blocking::unblock(move || {
+            if let Err(e) = overlay.sweep_dirs(&store, &HashSet::new()) {
+                warn!(error = %format!("{e:#}"), "failed to delete the files of removed snapshots");
+            }
+        })
+    }
+
     /// Release the references `key` held, once its row is gone from the store.
     async fn release_daemon_holds(&self, key: &str, holds: &[String]) {
         for image_ref in holds {
@@ -689,27 +704,25 @@ impl NydusSnapshotter {
     /// [`labels::NYDUS_DAEMON_CHECKED`]: callers stamp only an image checked
     /// to claim the snapshot's chain. Best-effort: on failure the daemon stays
     /// referenced and a warning is logged.
-    fn stamp_daemon_ref_label(&self, key: &str, image_ref: &str, bootstrap: &Path) {
+    async fn stamp_daemon_ref_label(&self, key: &str, image_ref: &str, bootstrap: &Path) {
         use crate::source::labels::{
             NYDUS_DAEMON_BOOTSTRAP, NYDUS_DAEMON_CHECKED, NYDUS_DAEMON_IMAGE_REF,
-            NYDUS_DAEMON_LABEL_PREFIX,
+            strip_daemon_labels,
         };
-        let store = self.store.as_ref();
-        let merged = store.stat(key).map(|info| {
-            let mut labels: Vec<(String, String)> = info
-                .labels
-                .into_iter()
-                .filter(|(k, _)| !k.starts_with(NYDUS_DAEMON_LABEL_PREFIX))
-                .collect();
-            labels.push((NYDUS_DAEMON_IMAGE_REF.to_string(), image_ref.to_string()));
-            labels.push((
-                NYDUS_DAEMON_BOOTSTRAP.to_string(),
-                bootstrap.display().to_string(),
-            ));
-            labels.push((NYDUS_DAEMON_CHECKED.to_string(), "true".to_string()));
-            labels
-        });
-        let result = merged.and_then(|labels| store.update(key, &labels));
+        let stamps = [
+            (NYDUS_DAEMON_IMAGE_REF, image_ref.to_string()),
+            (NYDUS_DAEMON_BOOTSTRAP, bootstrap.display().to_string()),
+            (NYDUS_DAEMON_CHECKED, "true".to_string()),
+        ];
+        let (store, stamped) = (Arc::clone(&self.store), key.to_string());
+        let result = blocking::unblock(move || {
+            store.update(&stamped, |mut labels| {
+                strip_daemon_labels(&mut labels);
+                labels.extend(stamps.map(|(k, v)| (k.to_string(), v)));
+                labels
+            })
+        })
+        .await;
         if let Err(e) = result {
             warn!(
                 key,
@@ -879,7 +892,7 @@ impl NydusSnapshotter {
                 );
                 return Ok(None);
             }
-            self.stamp_daemon_ref_label(key, image_ref, bootstrap);
+            self.stamp_daemon_ref_label(key, image_ref, bootstrap).await;
         }
         if let Some(handle) = self
             .supervisor
@@ -1055,7 +1068,6 @@ impl snapshots::Snapshotter for NydusSnapshotter {
         let timer = self.metrics.start_snapshot_operation("update");
         let result = async {
             info!(name = %info.name, fieldpaths = ?fieldpaths, labels = ?info.labels, "update snapshot");
-            let store = self.store.as_ref();
 
             // Honor containerd's field-mask. An absent or empty mask replaces
             // all labels (containerd's proxy always sends a mask, empty for
@@ -1073,19 +1085,6 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                 })?,
             };
 
-            // Stat up front on BOTH mask paths so a missing snapshot always
-            // answers NotFound (containerd's expectation), not Internal — the
-            // merge path needs the existing labels anyway, and the replace-all
-            // path needs the existence check for a consistent status code.
-            //
-            // This stat + the store.update below is a read-then-write TOCTOU. It
-            // is safe only because containerd serializes RPCs per snapshot key,
-            // so no concurrent update can race between the two calls.
-            let existing = store.stat(&info.name).map_err(|e| {
-                warn!(name = %info.name, error = %e, "update snapshot: stat failed");
-                grpc_error(&e)
-            })?;
-
             // Only this snapshotter writes its stamp labels: an update drops
             // them from the call, as containerd drops labels a backend does not
             // own, and keeps the snapshot's own. containerd's metadata store
@@ -1094,31 +1093,28 @@ impl snapshots::Snapshotter for NydusSnapshotter {
             use crate::source::labels::{NYDUS_DAEMON_LABEL_PREFIX, strip_daemon_labels};
             let mut incoming = info.labels.clone();
             strip_daemon_labels(&mut incoming);
-            let new_labels = match mask {
+            let change = move |existing: HashMap<String, String>| match mask {
                 LabelMask::ReplaceAll => {
                     let stamps = existing
-                        .labels
-                        .iter()
+                        .into_iter()
                         .filter(|(k, _)| k.starts_with(NYDUS_DAEMON_LABEL_PREFIX));
-                    incoming.extend(stamps.map(|(k, v)| (k.clone(), v.clone())));
+                    incoming.extend(stamps);
                     incoming
                 }
                 LabelMask::Merge(mut keys) => {
                     keys.retain(|k| !k.starts_with(NYDUS_DAEMON_LABEL_PREFIX));
-                    merge_labels(&existing.labels, &incoming, &keys)
+                    merge_labels(&existing, &incoming, &keys)
                 }
             };
 
-            let labels: Vec<(String, String)> = new_labels.into_iter().collect();
-            store.update(&info.name, &labels).map_err(|e| {
-                warn!(name = %info.name, error = %e, "update snapshot failed");
-                grpc_error(&e)
-            })?;
-            // Re-fetch the updated info (with the bumped updated_at the store sets).
-            store.stat(&info.name).map(info_to_snapshots).map_err(|e| {
-                warn!(name = %info.name, error = %e, "stat updated snapshot failed");
-                grpc_error(&e)
-            })
+            let (store, name) = (Arc::clone(&self.store), info.name.clone());
+            blocking::unblock(move || store.update(&name, change))
+                .await
+                .map(info_to_snapshots)
+                .map_err(|e| {
+                    warn!(name = %info.name, error = %e, "update snapshot failed");
+                    grpc_error(&e)
+                })
         }
         .await;
         timer.finish(snapshot_status_label(&result));
@@ -1201,10 +1197,14 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                 ?labels,
                 "prepare snapshot"
             );
-            let store = self.store.as_ref();
-            let outcome = self
-                .overlay
-                .prepare(store, &key, &parent, &labels)
+            let prepared = {
+                // Waits for the disk: never inline on the shared gRPC reactor
+                // thread.
+                let (overlay, store) = (self.overlay.clone(), Arc::clone(&self.store));
+                let (key, parent, labels) = (key.clone(), parent.clone(), labels.clone());
+                blocking::unblock(move || overlay.prepare(&store, &key, &parent, &labels)).await
+            };
+            let outcome = prepared
                 .map_err(|e| {
                     warn!(key, parent, error = %e, "prepare snapshot failed");
                     self.note_refused_chain(&e);
@@ -1254,7 +1254,7 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                         info!(key, parent, image_ref, mountpoint = %daemon_mnt.display(), "prepared auto-accel rootfs");
                         // No nydus meta layer exists in this chain for remove()
                         // to find the daemon by — record it on the snapshot.
-                        self.stamp_daemon_ref_label(&key, image_ref, &bootstrap);
+                        self.stamp_daemon_ref_label(&key, image_ref, &bootstrap).await;
                         return Ok(self.rewrite_mounts_with_daemon(&key, &daemon_mnt, false));
                     }
 
@@ -1277,7 +1277,7 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                             {
                                 // Like the auto-accel branch: no meta layer for
                                 // remove() to find the daemon by.
-                                self.stamp_daemon_ref_label(&key, &image_ref, &bootstrap);
+                                self.stamp_daemon_ref_label(&key, &image_ref, &bootstrap).await;
                                 return Ok(self.rewrite_mounts_with_daemon(&key, &mountpoint, false));
                             }
                         }
@@ -1327,18 +1327,26 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                         %target,
                         "nydus blob layer; committing target and returning AlreadyExists"
                     );
-                    if let Err(e) = self.overlay.commit(store, &target, &key, &commit_labels) {
-                        if matches!(e.downcast_ref(), Some(StoreError::AlreadyExists(_))) {
+                    let (overlay, store) = (self.overlay.clone(), Arc::clone(&self.store));
+                    let (name, active) = (target.clone(), key.clone());
+                    blocking::unblock(move || {
+                        match overlay.commit(&store, &name, &active, &commit_labels) {
                             // Re-prepare of an already-committed target. Drop the
                             // active row we just created so it doesn't leak.
-                            if let Err(cleanup) = self.overlay.remove(store, &key) {
-                                warn!(%key, error = %cleanup, "failed to clean up active snapshot after idempotent re-prepare");
+                            Err(e) if matches!(e.downcast_ref(), Some(StoreError::AlreadyExists(_))) => {
+                                if let Err(cleanup) = overlay.remove(&store, &active) {
+                                    warn!(key = %active, error = %cleanup, "failed to clean up active snapshot after idempotent re-prepare");
+                                }
+                                Ok(())
                             }
-                        } else {
-                            warn!(%key, %target, error = %e, "commit of nydus blob target failed");
-                            return Err(grpc_error(&e));
+                            result => result,
                         }
-                    }
+                    })
+                    .await
+                    .map_err(|e| {
+                        warn!(%key, %target, error = %e, "commit of nydus blob target failed");
+                        grpc_error(&e)
+                    })?;
                     Err(SnapshotterError::already_exists(format!(
                         "target snapshot {target}"
                     )))
@@ -1361,10 +1369,12 @@ impl snapshots::Snapshotter for NydusSnapshotter {
         let timer = self.metrics.start_snapshot_operation("view");
         let result = async {
             debug!(key, parent, "view snapshot");
-            let store = self.store.as_ref();
-            let mounts = self
-                .overlay
-                .view(store, &key, &parent, &labels)
+            let viewed = {
+                let (overlay, store) = (self.overlay.clone(), Arc::clone(&self.store));
+                let (key, parent, labels) = (key.clone(), parent.clone(), labels.clone());
+                blocking::unblock(move || overlay.view(&store, &key, &parent, &labels)).await
+            };
+            let mounts = viewed
                 .inspect(|mounts| {
                     debug!(key, parent, mounts = mounts.len(), "created view snapshot")
                 })
@@ -1424,8 +1434,8 @@ impl snapshots::Snapshotter for NydusSnapshotter {
             debug!(key, "remove snapshot");
             let holds = self.daemon_holds(&key);
             {
-                // remove_dir_all over an arbitrarily large snapshot tree —
-                // never inline on the shared gRPC reactor thread.
+                // Waits for the disk: never inline on the shared gRPC reactor
+                // thread.
                 let overlay = self.overlay.clone();
                 let store = Arc::clone(&self.store);
                 let remove_key = key.clone();
@@ -1434,6 +1444,9 @@ impl snapshots::Snapshotter for NydusSnapshotter {
                     .inspect(|_| debug!(key, "removed snapshot"))
                     .map_err(|e| {
                         warn!(key, error = %e, "remove snapshot failed");
+                        // containerd's garbage collection ends here, without the
+                        // Cleanup for the snapshots it removed before.
+                        self.sweep_removed().detach();
                         grpc_error(&e)
                     })?;
             }
@@ -1490,13 +1503,16 @@ impl snapshots::Snapshotter for NydusSnapshotter {
         result
     }
 
-    /// Cleanup RPC. containerd calls this for orphan reclamation; run a single
-    /// synchronous reconciler pass (recover daemons, sweep stale daemon dirs,
-    /// cache GC, auto-zran debris) rather than the default no-op.
+    /// Cleanup RPC. containerd calls this after a garbage collection: delete
+    /// the files of the snapshots it removed, then run a single synchronous
+    /// reconciler pass (recover daemons, sweep stale daemon dirs, cache GC,
+    /// auto-zran debris). The files come first, so that a slow daemon recovery
+    /// does not hold back their space.
     async fn clear(&self) -> Result<(), Self::Error> {
         let timer = self.metrics.start_snapshot_operation("clear");
         let result = async {
             info!("cleanup RPC: running one-shot reconciler pass");
+            self.sweep_removed().await;
             self.reconciler.run_once().await.map_err(|e| {
                 warn!(error = %e, "cleanup reconciler pass failed");
                 grpc_error(&e)
@@ -1966,6 +1982,7 @@ pub(crate) mod tests {
     use crate::source::{NYDUS_DATA_LAYER, SNAPSHOT_DIFF_ID, TARGET_SNAPSHOT_REF};
     use containerd_snapshots::Snapshotter as _;
     use std::path::Path;
+    use std::time::{Duration, Instant};
     use tempfile::tempdir;
 
     fn test_snapshotter(root: &Path) -> NydusSnapshotter {
@@ -2071,7 +2088,9 @@ pub(crate) mod tests {
             .prepare(key.to_string(), String::new(), HashMap::new())
             .await
             .unwrap();
-        snapshotter.stamp_daemon_ref_label(key, image_ref, Path::new("/tmp/bootstrap"));
+        snapshotter
+            .stamp_daemon_ref_label(key, image_ref, Path::new("/tmp/bootstrap"))
+            .await;
         let daemon_mnt = dir.path().join("daemons/app/mnt");
         snapshotter
             .supervisor
@@ -2112,7 +2131,7 @@ pub(crate) mod tests {
             .prepare(key.to_string(), String::new(), HashMap::new())
             .await
             .unwrap();
-        stamp(&snapshotter, key, image_ref, "/tmp/bootstrap");
+        stamp(&snapshotter, key, image_ref, "/tmp/bootstrap").await;
         snapshotter
             .supervisor
             .insert_test_instance(image_ref, dir.path().join("daemons/app/mnt"))
@@ -2158,18 +2177,22 @@ pub(crate) mod tests {
             .prepare(key.to_string(), String::new(), HashMap::new())
             .await
             .unwrap();
-        snapshotter.stamp_daemon_ref_label(
-            key,
-            "registry.invalid.test/team/app:1",
-            Path::new("/tmp/bootstrap"),
-        );
+        snapshotter
+            .stamp_daemon_ref_label(
+                key,
+                "registry.invalid.test/team/app:1",
+                Path::new("/tmp/bootstrap"),
+            )
+            .await;
         let mounts = snapshotter.mounts(key.to_string()).await.unwrap();
         assert_eq!(mounts, plain);
     }
 
     /// Stamp `key` the way `prepare()` does for a daemon-routed snapshot.
-    fn stamp(snapshotter: &NydusSnapshotter, key: &str, image_ref: &str, bootstrap: &str) {
-        snapshotter.stamp_daemon_ref_label(key, image_ref, Path::new(bootstrap));
+    async fn stamp(snapshotter: &NydusSnapshotter, key: &str, image_ref: &str, bootstrap: &str) {
+        snapshotter
+            .stamp_daemon_ref_label(key, image_ref, Path::new(bootstrap))
+            .await;
     }
 
     /// The image-ref label is usually a tag. If it was repointed after
@@ -2191,7 +2214,8 @@ pub(crate) mod tests {
             key,
             image_ref,
             "/tmp/older-manifest/bootstrap",
-        );
+        )
+        .await;
         snapshotter
             .supervisor
             .insert_test_instance(image_ref, dir.path().join("daemons/app/mnt"))
@@ -2221,7 +2245,7 @@ pub(crate) mod tests {
             .prepare("active".to_string(), String::new(), HashMap::new())
             .await
             .unwrap();
-        stamp(&snapshotter, "active", image_ref, "/tmp/bootstrap");
+        stamp(&snapshotter, "active", image_ref, "/tmp/bootstrap").await;
         let labels = snapshotter.store.stat("active").unwrap().labels;
         snapshotter
             .commit("committed".to_string(), "active".to_string(), labels)
@@ -2341,12 +2365,12 @@ pub(crate) mod tests {
         pull("active-4").await;
     }
 
-    /// Cleanup finishes a Remove that was cut off while deleting the tree.
+    /// Cleanup deletes the files of removed snapshots, also those a release
+    /// that names them differently left behind.
     #[compio::test]
-    async fn cleanup_finishes_an_interrupted_remove() {
+    async fn cleanup_deletes_removed_snapshots() {
         let dir = tempfile::tempdir().unwrap();
-        let mut snapshotter = test_snapshotter(dir.path());
-        snapshotter.reconciler = Arc::new(refcount_reconciler(&snapshotter));
+        let snapshotter = test_snapshotter(dir.path());
         let removed = dir.path().join("snapshots").join(format!(
             "rm-{}",
             crate::overlay::snapshot_dir_name("sha256:gone")
@@ -2354,8 +2378,47 @@ pub(crate) mod tests {
         std::fs::create_dir_all(removed.join("fs/etc")).unwrap();
         std::fs::write(removed.join("fs/etc/passwd"), b"x").unwrap();
 
+        for key in ["a", "b"] {
+            let no_parent = String::new();
+            snapshotter
+                .prepare(key.to_string(), no_parent, HashMap::new())
+                .await
+                .unwrap();
+            snapshotter.remove(key.to_string()).await.unwrap();
+        }
+        let left = || {
+            std::fs::read_dir(dir.path().join("snapshots"))
+                .unwrap()
+                .count()
+        };
+        assert_eq!(left(), 3);
+
         snapshotter.clear().await.unwrap();
         assert!(!removed.exists());
+        assert_eq!(left(), 0);
+    }
+
+    /// containerd calls no Cleanup after a garbage collection in which a Remove failed.
+    #[compio::test]
+    async fn a_failed_remove_deletes_removed_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshotter = test_snapshotter(dir.path());
+        snapshotter
+            .prepare("a".to_string(), String::new(), HashMap::new())
+            .await
+            .unwrap();
+        snapshotter.remove("a".to_string()).await.unwrap();
+        assert!(snapshotter.remove("a".to_string()).await.is_err());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_dir(dir.path().join("snapshots"))
+            .unwrap()
+            .count()
+            > 0
+        {
+            assert!(Instant::now() < deadline, "the files were not deleted");
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[compio::test]
@@ -2424,6 +2487,52 @@ pub(crate) mod tests {
         let updated = snapshotter.update(info, None).await.unwrap();
         assert!(!updated.labels.contains_key("old"));
         assert_eq!(updated.labels.get("only").map(String::as_str), Some("kept"));
+    }
+
+    /// Calls that wait for the disk leave the reactor to the other calls.
+    #[compio::test]
+    async fn writes_do_not_block_the_reactor() {
+        let dir = tempdir().unwrap();
+        let snapshotter = test_snapshotter(dir.path());
+        let none = String::new;
+        for key in ["base-active", "b"] {
+            snapshotter
+                .prepare(key.into(), none(), HashMap::new())
+                .await
+                .unwrap();
+        }
+        snapshotter
+            .commit("base".into(), "base-active".into(), HashMap::new())
+            .await
+            .unwrap();
+
+        // A blocked reactor would end the wait and find the call answered.
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let store = snapshotter.store.clone();
+        let writer = std::thread::spawn(move || {
+            let _blocked = store.block_writes();
+            held.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(2));
+        });
+        is_held.recv().unwrap();
+        let mut prepare = snapshotter.prepare("a".into(), none(), HashMap::new());
+        let mut view = snapshotter.view("v".into(), "base".into(), HashMap::new());
+        let info = Info {
+            name: "b".into(),
+            labels: labels(&[("k", "v")]),
+            ..Default::default()
+        };
+        let mut update = snapshotter.update(info, None);
+        assert!(futures::poll!(&mut prepare).is_pending());
+        assert!(futures::poll!(&mut view).is_pending());
+        assert!(futures::poll!(&mut update).is_pending());
+        snapshotter.stat("base".into()).await.unwrap();
+        release.send(()).unwrap();
+        prepare.await.unwrap();
+        view.await.unwrap();
+        assert_eq!(update.await.unwrap().labels["k"], "v");
+        writer.join().unwrap();
     }
 
     #[compio::test]
@@ -2797,121 +2906,26 @@ pub(crate) mod tests {
     /// and drops it, stopping the daemon, once the snapshot is gone.
     #[compio::test]
     async fn a_prepare_cancelled_before_its_stamp_does_not_pin_the_daemon() {
-        use crate::auto_zran::{
-            AUTO_ACCEL_MANIFEST_VERSION, AutoAccelDescriptor, AutoAccelManifest, OciConfigRootfs,
-            auto_accel_image_name,
-        };
-        use crate::test_containerd::{FakeContainerd, config, image, serve};
-        const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
-
-        let digest = |n: u32| format!("sha256:{n:064x}");
-        let (manifest, image_config, layer, chain) = (digest(1), digest(2), digest(3), digest(4));
-        let (sidecar, sidecar_config, bootstrap) = (digest(5), digest(6), digest(7));
-        let image_ref = "reg/app:1";
-        let accel = AutoAccelManifest {
-            version: AUTO_ACCEL_MANIFEST_VERSION,
-            subject_manifest_digest: manifest.clone(),
-            image_ref: image_ref.to_string(),
-            bootstrap: AutoAccelDescriptor {
-                digest: bootstrap.clone(),
-                size: 1,
-            },
-            zran_indexes: Vec::new(),
-            prefetch_blob: None,
-            architecture: "amd64".to_string(),
-            os: "linux".to_string(),
-            rootfs: OciConfigRootfs {
-                kind: "layers".to_string(),
-                diff_ids: Vec::new(),
-            },
-        };
-        let json = |value: serde_json::Value| Ok(value.to_string().into_bytes());
-        let fake = FakeContainerd {
-            images: vec![
-                image(image_ref, MANIFEST, &manifest),
-                image(&auto_accel_image_name(&manifest), MANIFEST, &sidecar),
-            ],
-            blobs: HashMap::from([
-                (
-                    manifest.clone(),
-                    json(serde_json::json!({
-                        "config": { "digest": image_config },
-                        "layers": [{
-                            "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-                            "digest": layer,
-                        }],
-                    })),
-                ),
-                (
-                    image_config.clone(),
-                    json(
-                        serde_json::json!({ "rootfs": { "type": "layers", "diff_ids": [chain] } }),
-                    ),
-                ),
-                (
-                    sidecar.clone(),
-                    json(serde_json::json!({ "config": { "digest": sidecar_config } })),
-                ),
-                (
-                    sidecar_config.clone(),
-                    Ok(serde_json::to_vec(&accel).unwrap()),
-                ),
-            ]),
-            ..Default::default()
-        };
-
         let dir = tempdir().unwrap();
-        let socket = dir.path().join("containerd.sock");
-        serve(&socket, fake);
-        let client =
-            crate::content_store::ContentStoreClient::new(&config(&socket, dir.path())).unwrap();
-        std::fs::create_dir_all(dir.path().join("blobs/sha256")).unwrap();
-        for blob in [&layer, &bootstrap] {
-            std::fs::write(client.blob_path(blob).unwrap(), b"blob").unwrap();
-        }
-        let lookup = Arc::new(crate::containerd_lookup::ContainerdLookup::new(
-            client.clone(),
-        ));
-        let mut snapshotter = claims_snapshotter(dir.path(), &lookup);
-        snapshotter.containerd_content_root = Some(dir.path().to_path_buf());
-        snapshotter.auto_accel_discovery =
-            Some(crate::auto_accel_sidecar::AutoAccelDiscovery::new(
-                client,
-                dir.path(),
-                &Default::default(),
-            ));
-        let store = snapshotter.store.as_ref();
-        let parent = format!("k8s.io/2/{chain}");
-        snapshotter
-            .overlay
-            .prepare(store, "k8s.io/1/x", "", &HashMap::new())
-            .unwrap();
-        snapshotter
-            .overlay
-            .commit(store, &parent, "k8s.io/1/x", &HashMap::new())
-            .unwrap();
-        let slug = crate::auto_accel_sidecar::slug_for_digest(&manifest).unwrap();
+        let snapshotter = test_snapshotter(dir.path());
+        let (image_ref, key) = ("reg/app:1", "k8s.io/3/c");
+        let bootstrap = dir.path().join("bootstrap");
         snapshotter
             .supervisor
-            .insert_test_instance_serving(
-                image_ref,
-                dir.path().join("daemons/app/mnt"),
-                &dir.path()
-                    .join("auto-accel")
-                    .join(slug)
-                    .join("stage/bootstrap"),
-            )
+            .insert_test_instance_serving(image_ref, dir.path().join("daemons/app/mnt"), &bootstrap)
             .await;
-
-        let key = "k8s.io/3/c";
-        let mut prepare = snapshotter.prepare(key.into(), parent, HashMap::new());
-        while holders_of(&snapshotter, image_ref).await == 0 {
-            let polled = futures::poll!(&mut prepare);
-            assert!(polled.is_pending(), "not cancelled: {polled:?}");
-            compio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        drop(prepare);
-        assert!(stamp_of(&store.stat(key).unwrap().labels).is_none());
+        // What the dropped call leaves: the row and the reference, no stamp.
+        snapshotter
+            .overlay
+            .prepare(snapshotter.store.as_ref(), key, "", &HashMap::new())
+            .unwrap();
+        assert!(
+            snapshotter
+                .supervisor
+                .acquire_live_instance(image_ref, None, key)
+                .await
+                .is_some()
+        );
 
         let reconciler = refcount_reconciler(&snapshotter);
         reconciler.run_once().await.unwrap();
@@ -2953,12 +2967,11 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        let mut remove = snapshotter.remove(key.into());
-        assert!(futures::poll!(&mut remove).is_pending());
-        while snapshotter.store.stat(key).is_ok() {
-            compio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        drop(remove);
+        // What the dropped call leaves: no row, the reference still held.
+        snapshotter
+            .overlay
+            .remove(snapshotter.store.as_ref(), key)
+            .unwrap();
         assert_eq!(holders_of(&snapshotter, "reg/app:v1").await, 1);
 
         refcount_reconciler(&snapshotter).run_once().await.unwrap();
@@ -3089,7 +3102,9 @@ pub(crate) mod tests {
         );
 
         // `committed` carries a stamp the snapshotter wrote; `view` has none.
-        snapshotter.stamp_daemon_ref_label("committed", "reg/app:v1", Path::new("/b/app"));
+        snapshotter
+            .stamp_daemon_ref_label("committed", "reg/app:v1", Path::new("/b/app"))
+            .await;
         let mut incoming = planted.clone();
         incoming.insert(NYDUS_DAEMON_BOOTSTRAP.to_string(), "/b/other".to_string());
         incoming.insert("app".to_string(), "new".to_string());
@@ -3168,19 +3183,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
         store
-            .update(
-                key,
-                &[
-                    (
-                        NYDUS_DAEMON_IMAGE_REF.to_string(),
-                        "reg/other:1".to_string(),
-                    ),
-                    (
-                        NYDUS_DAEMON_BOOTSTRAP.to_string(),
-                        "/tmp/bootstrap".to_string(),
-                    ),
-                ],
-            )
+            .update(key, |_| {
+                labels(&[
+                    (NYDUS_DAEMON_IMAGE_REF, "reg/other:1"),
+                    (NYDUS_DAEMON_BOOTSTRAP, "/tmp/bootstrap"),
+                ])
+            })
             .unwrap();
         let daemon_mnt = dir.path().join("daemons/other/mnt");
         snapshotter

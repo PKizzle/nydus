@@ -146,7 +146,7 @@ pub struct OverlayEngine {
     /// Held while a snapshot's directory and record are out of step, so that
     /// one without the other means an interrupted operation, not a running
     /// one. gRPC calls wait for it, so a tree is renamed under it and deleted
-    /// after, unless the rename fails.
+    /// by [`Self::sweep_dirs`], unless the rename fails.
     dir_lock: Arc<Mutex<()>>,
 }
 
@@ -330,38 +330,38 @@ impl OverlayEngine {
             })
     }
 
-    /// Remove a snapshot.
+    /// Remove a snapshot, leaving the deletion of its files to
+    /// [`Self::sweep_dirs`].
+    ///
+    /// containerd holds its lock on all snapshots of this snapshotter while its
+    /// garbage collection calls Remove for each one, and calls Cleanup after
+    /// releasing it. It waits for Cleanup before a synchronous image deletion
+    /// returns, so the space is free by then.
     ///
     /// Ordering is load-bearing. `store.remove` commits first and is the point
     /// of no return: once the row is gone, a retry of this Remove fails with
     /// "snapshot does not exist" and can never reach the cleanup below. So
     /// everything after it must either succeed or be survivable. The directory
-    /// first gets a name that marks it as removed and that no snapshot can
-    /// have: from then on a crash leaves nothing in the way of a snapshot of
-    /// the same name, and [`Self::sweep_dirs`] deletes what is left.
+    /// gets a name that marks it as removed and that no snapshot can have: from
+    /// then on a crash leaves nothing in the way of a snapshot of the same
+    /// name, and the next sweep deletes the files.
     ///
     /// The `l/<hash>` symlink is derived, cheap to recreate, and swept by the
     /// reconciler, so a failure to unlink it is logged rather than propagated.
     pub fn remove(&self, store: &SnapshotStore, key: &str) -> Result<()> {
         debug!(key, "remove snapshot");
         let dir = self.snapshot_dir(key);
-        let guard = self.dir_lock.lock().unwrap();
+        let _guard = self.dir_lock.lock().unwrap();
         store.remove(key)?;
-        let removed = match self.mark_removed(&snapshot_dir_name(key)) {
-            Ok(marked) => {
-                drop(guard);
-                remove_tree(&marked)
-            }
+        if let Err(e) = self.mark_removed(&snapshot_dir_name(key))
+            && e.kind() != io::ErrorKind::NotFound
+        {
             // A full disk can refuse the rename; deleting needs no space.
-            Err(e) => {
-                if e.kind() != io::ErrorKind::NotFound {
-                    warn!(key, error = %e, "failed to rename a removed snapshot directory; deleting it in place");
-                }
-                remove_tree(&dir)
-            }
-        };
-        removed
-            .with_context(|| format!("failed to remove snapshot directory {}", dir.display()))?;
+            warn!(key, error = %e, "failed to rename a removed snapshot directory; deleting it in place");
+            remove_tree(&dir).with_context(|| {
+                format!("failed to remove snapshot directory {}", dir.display())
+            })?;
+        }
         if let Err(e) = remove_short_link(&self.config.snapshotter.root, key) {
             warn!(
                 key,
@@ -804,30 +804,32 @@ impl OverlayEngine {
 
     /// Rename the directory of `key` to a free name no snapshot can have.
     fn set_aside(&self, key: &str) -> io::Result<()> {
-        let name = snapshot_dir_name(key);
+        let aside = self.rename_dir(&snapshot_dir_name(key), ASIDE_PREFIX)?;
+        info!(key, dir = %aside.display(), "set a snapshot directory without a record aside");
+        Ok(())
+    }
+
+    /// Rename directory `name` of `snapshots/` to mark it as removed. Call with
+    /// `dir_lock` held.
+    fn mark_removed(&self, name: &str) -> io::Result<PathBuf> {
+        self.rename_dir(name, REMOVED_PREFIX)
+    }
+
+    /// Rename directory `name` of `snapshots/` to a free name starting with
+    /// `prefix`, and return its new path: earlier snapshots of the same key may
+    /// have left theirs. Call with `dir_lock` held.
+    fn rename_dir(&self, name: &str, prefix: &str) -> io::Result<PathBuf> {
+        let root = self.snapshots_root();
         let mut n = 0u64;
-        let aside = loop {
-            let path = self
-                .snapshots_root()
-                .join(format!("{ASIDE_PREFIX}{n}-{name}"));
+        let path = loop {
+            let path = root.join(format!("{prefix}{n}-{name}"));
             if !path.try_exists()? {
                 break path;
             }
             n += 1;
         };
-        fs::rename(self.snapshot_dir(key), &aside)?;
-        info!(key, dir = %aside.display(), "set a snapshot directory without a record aside");
-        Ok(())
-    }
-
-    /// Rename directory `name` of `snapshots/` to mark it as removed, and
-    /// return its new path. Call with `dir_lock` held.
-    fn mark_removed(&self, name: &str) -> io::Result<PathBuf> {
-        let marked = self
-            .snapshots_root()
-            .join(format!("{REMOVED_PREFIX}{name}"));
-        fs::rename(self.snapshots_root().join(name), &marked)?;
-        Ok(marked)
+        fs::rename(root.join(name), &path)?;
+        Ok(path)
     }
 
     /// Names of the directories in `snapshots/`.
@@ -924,6 +926,7 @@ pub struct NydusMetaInfo {
 mod tests {
     use super::*;
     use crate::config::SnapshotterConfig;
+    use crate::store::wait_until_locked;
     use tempfile::tempdir;
 
     fn test_engine(root: &Path) -> (OverlayEngine, SnapshotStore) {
@@ -1247,6 +1250,94 @@ mod tests {
         commit_content(&engine, &store, "layer");
         assert_eq!(engine.sweep_dirs(&store, &names(&["layer"])).unwrap(), 0);
         assert!(engine.fs_dir("layer").join("file").exists());
+    }
+
+    /// The files of a removed snapshot stay until a sweep, also one after a
+    /// crash, and are never in the way of the key's next snapshots.
+    #[test]
+    fn removed_files_are_deleted_by_the_sweep() {
+        let dir = tempdir().unwrap();
+        {
+            let (engine, store) = test_engine(dir.path());
+            for _ in 0..3 {
+                commit_content(&engine, &store, "layer");
+                engine.remove(&store, "layer").unwrap();
+                assert!(!engine.snapshot_dir("layer").exists());
+                assert!(!store.exists("layer").unwrap());
+            }
+            engine
+                .prepare(&store, "layer", "", &HashMap::new())
+                .unwrap();
+            assert_eq!(fs::read_dir(engine.fs_dir("layer")).unwrap().count(), 0);
+            fs::write(engine.fs_dir("layer").join("file"), b"new").unwrap();
+            for n in 0..3 {
+                let name = format!("{REMOVED_PREFIX}{n}-{}", snapshot_dir_name("layer"));
+                assert!(engine.snapshots_root().join(name).join("fs/file").exists());
+            }
+        }
+        let (engine, store) = test_engine(dir.path());
+        assert_eq!(engine.sweep_dirs(&store, &HashSet::new()).unwrap(), 3);
+        assert_eq!(dirs_of(&engine), names(&["layer"]));
+        assert_eq!(
+            fs::read(engine.fs_dir("layer").join("file")).unwrap(),
+            b"new"
+        );
+    }
+
+    /// Whoever holds `dir_lock` sees the record and the directory of a snapshot
+    /// together, or neither.
+    #[test]
+    fn remove_locks_the_directories_before_the_record_goes() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        commit_content(&engine, &store, "layer");
+        let locked = std::thread::scope(|scope| {
+            let blocked = store.block_writes();
+            scope.spawn(|| engine.remove(&store, "layer").unwrap());
+            let locked = wait_until_locked(&engine.dir_lock);
+            drop(blocked);
+            locked
+        });
+        assert!(locked);
+    }
+
+    /// No sweep would find the files under their old name.
+    #[test]
+    fn files_that_cannot_be_renamed_are_deleted_by_remove() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        commit_content(&engine, &store, "layer");
+        // A dangling link looks like a free name, but no directory can replace it.
+        let name = format!("{REMOVED_PREFIX}0-{}", snapshot_dir_name("layer"));
+        std::os::unix::fs::symlink("nowhere", engine.snapshots_root().join(name)).unwrap();
+        engine.remove(&store, "layer").unwrap();
+        assert!(!store.exists("layer").unwrap());
+        assert!(dirs_of(&engine).is_empty());
+    }
+
+    /// Cleanup and the reconciler loop may sweep at the same time; the files
+    /// are gone once either returns.
+    #[test]
+    fn concurrent_sweeps_delete_everything() {
+        let dir = tempdir().unwrap();
+        let (engine, store) = test_engine(dir.path());
+        for round in 0..20 {
+            commit_content(&engine, &store, "layer");
+            for i in 0..200 {
+                let sub = engine.fs_dir("layer").join((i % 20).to_string());
+                fs::create_dir_all(&sub).unwrap();
+                fs::write(sub.join(i.to_string()), b"x").unwrap();
+            }
+            engine.remove(&store, "layer").unwrap();
+            std::thread::scope(|scope| {
+                for _ in 0..3 {
+                    scope.spawn(|| {
+                        engine.sweep_dirs(&store, &HashSet::new()).unwrap();
+                        assert!(dirs_of(&engine).is_empty(), "round {round}");
+                    });
+                }
+            });
+        }
     }
 
     /// Its name can be used again at once, and nothing is deleted before the
