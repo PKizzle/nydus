@@ -6,8 +6,6 @@ use crate::Bootstrap;
 use crate::BootstrapManager;
 use crate::BuildContext;
 use crate::BuildOutput;
-use crate::ChunkSource;
-use crate::ConversionType;
 use crate::NodeChunk;
 use crate::Path;
 use crate::PathBuf;
@@ -15,7 +13,7 @@ use crate::Tree;
 use crate::anyhow;
 use crate::core::blob::Blob;
 use crate::finalize_blob;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use nydus_api::ConfigV2;
 use nydus_rafs::metadata::RafsSuper;
 use nydus_rafs::metadata::RafsVersion;
@@ -23,20 +21,18 @@ use nydus_rafs::metadata::layout::RafsBlobTable;
 use nydus_rafs::metadata::layout::v6::block_size_from_bits;
 use nydus_storage::backend::BlobBackend;
 use nydus_storage::device::{BlobFeatures, BlobInfo};
-use nydus_storage::meta::BatchContextGenerator;
-use nydus_storage::meta::BlobChunkInfoV2Ondisk;
-use nydus_utils::compress;
+use nydus_storage::meta::format_blob_features;
+use nydus_utils::crypt;
 use nydus_utils::digest::RafsDigest;
 use serde::Deserialize;
 use sha2::Digest;
 use std::cmp::{max, min};
 use std::collections::HashMap;
-use std::mem::size_of;
 use std::sync::Arc;
 pub struct OptimizePrefetch {}
 
 struct PrefetchBlobState {
-    blob_info: BlobInfo,
+    blob_index: u32,
     blob_ctx: BlobContext,
     blob_writer: Box<dyn Artifact>,
     /// Start-offset alignment of chunks copied into the prefetch blob.
@@ -83,32 +79,31 @@ struct PrefetchFileJson {
 }
 
 impl PrefetchBlobState {
-    fn new(ctx: &BuildContext, blob_layer_num: u32, output_blob_dir_path: &Path) -> Result<Self> {
-        let mut blob_info = BlobInfo::new(
-            blob_layer_num,
-            String::from("prefetch-blob"),
+    fn new(ctx: &BuildContext, blob_index: u32, output_blob_dir_path: &Path) -> Result<Self> {
+        // Declare exactly what is written below: v1 chunk info, and a tar header behind the chunk
+        // data because `optimize` builds with `blob_inline_meta`. The source blobs' features do
+        // not apply; `HAS_TOC` would name a ToC this blob lacks. v2 chunk info would need each
+        // chunk's xxh3 checksum, which the bootstrap flags but does not hold.
+        let mut blob_ctx = BlobContext::new(
+            String::new(),
             0,
-            0,
-            ctx.chunk_size,
-            u32::MAX,
-            // The prefetch blob's chunk info is written as `BlobChunkInfoV2Ondisk` below
-            // (`batch.generate_chunk_info`), and its `meta_ci_*` sizes are accumulated in units
-            // of that type. Without this bit the blob would declare the v1 layout while
-            // carrying v2 records, and `RafsV6Blob::validate` rejects the bootstrap: it sizes
-            // the chunk-info table as `chunk_count * 16` and finds `chunk_count * 24`.
-            ctx.blob_features | BlobFeatures::CHUNK_INFO_V2,
+            BlobFeatures::CAP_TAR_TOC | BlobFeatures::HAS_TAR_HEADER,
+            ctx.compressor,
+            ctx.digester,
+            crypt::Algorithm::None,
+            Default::default(),
+            None,
+            false,
         );
-        blob_info.set_compressor(ctx.compressor);
-        blob_info.set_separated_with_prefetch_files_feature(true);
-        let mut blob_ctx = BlobContext::from(ctx, &blob_info, ChunkSource::Build)?;
-        blob_ctx.blob_meta_info_enabled = true;
+        blob_ctx.set_chunk_size(ctx.chunk_size);
+        blob_ctx.blob_meta_info_enabled = ctx.fs_version.is_v6();
         let blob_writer = ArtifactWriter::new(crate::ArtifactStorage::FileDir((
             output_blob_dir_path.to_path_buf(),
             String::new(),
         )))
         .map(|writer| Box::new(writer) as Box<dyn Artifact>)?;
         Ok(Self {
-            blob_info,
+            blob_index,
             blob_ctx,
             blob_writer,
             written_chunks: HashMap::new(),
@@ -128,6 +123,7 @@ impl OptimizePrefetch {
         prefetch_files: Vec<PrefetchFileInfo>,
         backend: Arc<dyn BlobBackend + Send + Sync>,
     ) -> Result<BuildOutput> {
+        let prefetch_files = expand_directories(tree, prefetch_files)?;
         // create a new blob for prefetch layer
 
         let blob_layer_num = match blob_table {
@@ -136,16 +132,13 @@ impl OptimizePrefetch {
         };
         let mut blob_state =
             PrefetchBlobState::new(ctx, blob_layer_num as u32, &output_blob_dir_path)?;
-        let mut batch = BatchContextGenerator::new(0)?;
         for node in prefetch_files.clone() {
-            Self::process_prefetch_node(
-                tree,
-                node,
-                &mut blob_state,
-                &mut batch,
-                blob_table,
-                backend.clone(),
-            )?;
+            Self::process_prefetch_node(tree, node, &mut blob_state, blob_table, backend.clone())?;
+        }
+
+        // A blob without chunks has no valid entry in the blob table.
+        if blob_state.written_chunks.is_empty() {
+            bail!("the prefetch list names no file with data in the image");
         }
 
         Self::dump_blob(ctx, blob_table, &mut blob_state)?;
@@ -225,15 +218,6 @@ impl OptimizePrefetch {
         blob_table: &mut RafsBlobTable,
         blob_state: &mut PrefetchBlobState,
     ) -> Result<()> {
-        match blob_table {
-            RafsBlobTable::V5(table) => {
-                table.entries.push(blob_state.blob_info.clone().into());
-            }
-            RafsBlobTable::V6(table) => {
-                table.entries.push(blob_state.blob_info.clone().into());
-            }
-        }
-
         let mut blob_mgr = BlobManager::new(ctx.digester, false);
         blob_mgr.add_blob(blob_state.blob_ctx.clone());
         blob_mgr.set_current_blob_index(0);
@@ -246,35 +230,16 @@ impl OptimizePrefetch {
         ctx.blob_id = String::from("");
         blob_mgr.get_current_blob().unwrap().1.blob_id = String::from("");
         finalize_blob(ctx, &mut blob_mgr, blob_state.blob_writer.as_mut())?;
-        ctx.blob_id = blob_mgr
+        let blob_ctx = &blob_mgr
             .get_current_blob()
             .ok_or(anyhow!("failed to get current blob"))?
-            .1
-            .blob_id
-            .clone();
+            .1;
+        ctx.blob_id = blob_ctx.blob_id.clone();
 
-        let entries = match blob_table {
-            RafsBlobTable::V5(table) => table.get_all(),
-            RafsBlobTable::V6(table) => table.get_all(),
-        };
-
-        // Verify and update prefetch blob
-        assert!(
-            entries
-                .iter()
-                .filter(|blob| blob.blob_id() == "prefetch-blob")
-                .count()
-                == 1,
-            "Expected exactly one prefetch-blob"
-        );
-        // Rewrite prefetch blob id
+        let blob_info = Arc::new(prefetch_blob_info(blob_state.blob_index, blob_ctx)?);
         match blob_table {
-            RafsBlobTable::V5(table) => {
-                rewrite_blob_id(&mut table.entries, "prefetch-blob", ctx.blob_id.clone())
-            }
-            RafsBlobTable::V6(table) => {
-                rewrite_blob_id(&mut table.entries, "prefetch-blob", ctx.blob_id.clone())
-            }
+            RafsBlobTable::V5(table) => table.entries.push(blob_info),
+            RafsBlobTable::V6(table) => table.entries.push(blob_info),
         }
         Ok(())
     }
@@ -283,7 +248,6 @@ impl OptimizePrefetch {
         tree: &mut Tree,
         prefetch_file_info: PrefetchFileInfo,
         prefetch_state: &mut PrefetchBlobState,
-        batch: &mut BatchContextGenerator,
         blob_table: &RafsBlobTable,
         backend: Arc<dyn BlobBackend + Send + Sync>,
     ) -> Result<()> {
@@ -306,8 +270,7 @@ impl OptimizePrefetch {
         let mut child = tree_node.borrow_mut();
         let chunks: &mut Vec<NodeChunk> = child.chunks.as_mut();
         let blob_ctx = &mut prefetch_state.blob_ctx;
-        let blob_info = &mut prefetch_state.blob_info;
-        let encrypted = blob_ctx.blob_compressor != compress::Algorithm::None;
+        let blob_index = prefetch_state.blob_index;
 
         for chunk in chunks {
             // check the file range
@@ -324,39 +287,41 @@ impl OptimizePrefetch {
                 }
             }
 
-            let blob_id = entries
-                .get(chunk.inner.blob_index() as usize)
-                .map(|entry| entry.blob_id())
-                .ok_or(anyhow!("failed to get blob id"))?;
-
             let inner = Arc::make_mut(&mut chunk.inner);
 
             // An identical chunk already copied in is reused rather than written a
             // second time: the chunk info table holds one entry per (digest, blob),
             // so a second copy would carry an index nothing describes and every
             // inode pointing at it would fail to resolve. Files sharing content -
-            // the s6-rc `type` files of an s6-overlay image, say - hit this.
+            // the s6-rc `type` files of an s6-overlay image, say - hit this, and so
+            // does a file named twice, whose chunks already point at the prefetch blob.
             if let Some(written) = prefetch_state.written_chunks.get(inner.id()).copied() {
-                inner.set_blob_index(blob_info.blob_index());
+                inner.set_blob_index(blob_index);
                 inner.set_index(written.index);
                 inner.set_compressed_offset(written.compressed_offset);
                 inner.set_uncompressed_offset(written.uncompressed_offset);
                 continue;
             }
 
+            let source = entries
+                .get(inner.blob_index() as usize)
+                .ok_or(anyhow!("failed to get blob"))?;
+            ensure!(
+                !inner.is_compressed() || source.compressor() == blob_ctx.blob_compressor,
+                "blob {} is compressed with {}, the prefetch blob with {}",
+                source.blob_id(),
+                source.compressor(),
+                blob_ctx.blob_compressor
+            );
             let reader = backend
-                .clone()
-                .get_reader(&blob_id.clone())
-                .expect("get blob err");
+                .get_reader(&source.blob_id())
+                .map_err(|e| anyhow!("failed to open blob {}: {e}", source.blob_id()))?;
             let mut buf = vec![0u8; inner.compressed_size() as usize];
             reader
-                .read(&mut buf, inner.compressed_offset())
-                .expect("read blob err");
+                .read_all(&mut buf, inner.compressed_offset())
+                .map_err(|e| anyhow!("failed to read blob {}: {e}", source.blob_id()))?;
             prefetch_state.blob_writer.write_all(&buf)?;
-            inner.set_blob_index(blob_info.blob_index());
-            if blob_ctx.chunk_count == u32::MAX {
-                blob_ctx.chunk_count = 0;
-            }
+            inner.set_blob_index(blob_index);
             inner.set_index(blob_ctx.chunk_count);
             blob_ctx.chunk_count += 1;
             inner.set_compressed_offset(blob_ctx.current_compressed_offset);
@@ -373,47 +338,64 @@ impl OptimizePrefetch {
             if let RafsBlobTable::V6(_) = blob_table {
                 aligned_d_size =
                     nydus_utils::round_up(aligned_d_size, prefetch_state.chunk_alignment);
-                let info = batch.generate_chunk_info(
-                    blob_ctx.current_compressed_offset,
-                    blob_ctx.current_uncompressed_offset,
-                    inner.uncompressed_size(),
-                    encrypted,
-                )?;
-                blob_info.set_meta_ci_compressed_size(
-                    (blob_info.meta_ci_compressed_size()
-                        + size_of::<BlobChunkInfoV2Ondisk>() as u64) as usize,
-                );
-
-                blob_info.set_meta_ci_uncompressed_size(
-                    (blob_info.meta_ci_uncompressed_size()
-                        + size_of::<BlobChunkInfoV2Ondisk>() as u64) as usize,
-                );
-                blob_ctx.add_chunk_meta_info(inner, Some(info))?;
+                blob_ctx.add_chunk_meta_info(inner, None)?;
             }
             blob_ctx.compressed_blob_size += inner.compressed_size() as u64;
             blob_ctx.uncompressed_blob_size += aligned_d_size;
             blob_ctx.current_compressed_offset += inner.compressed_size() as u64;
             blob_ctx.current_uncompressed_offset += aligned_d_size;
             blob_ctx.blob_hash.update(&buf);
-
-            blob_info.set_compressed_size(blob_ctx.compressed_blob_size as usize);
-            blob_info.set_uncompressed_size(blob_ctx.uncompressed_blob_size as usize);
-            blob_info.set_chunk_count(blob_ctx.chunk_count as usize);
         }
 
         Ok(())
     }
 }
 
-fn rewrite_blob_id(entries: &mut [Arc<BlobInfo>], blob_id: &str, new_blob_id: String) {
-    entries
-        .iter_mut()
-        .filter(|blob| blob.blob_id() == blob_id)
-        .for_each(|blob| {
-            let mut info = (**blob).clone();
-            info.set_blob_id(new_blob_id.clone());
-            *blob = Arc::new(info);
-        });
+/// Replaces every directory in `files` with the regular files below it, as the patterns of
+/// `nydus-image create --prefetch-policy` cover them.
+fn expand_directories(tree: &Tree, files: Vec<PrefetchFileInfo>) -> Result<Vec<PrefetchFileInfo>> {
+    let mut expanded = Vec::with_capacity(files.len());
+    for file in files {
+        match tree.get_node(&file.path) {
+            Some(dir) if dir.borrow_mut_node().is_dir() => dir.walk_dfs_pre(&mut |t| {
+                let node = t.borrow_mut_node();
+                if node.is_reg() {
+                    expanded.push(PrefetchFileInfo {
+                        path: node.target().clone(),
+                        ranges: file.ranges.clone(),
+                    });
+                }
+                Ok(())
+            })?,
+            _ => expanded.push(file),
+        }
+    }
+    Ok(expanded)
+}
+
+/// The blob table entry of a finished prefetch blob. Readers compare it with the header stored in
+/// the blob, so it is taken from that header.
+fn prefetch_blob_info(blob_index: u32, blob_ctx: &BlobContext) -> Result<BlobInfo> {
+    let header = &blob_ctx.blob_meta_header;
+    let mut blob_info = BlobInfo::new(
+        blob_index,
+        blob_ctx.blob_id.clone(),
+        blob_ctx.uncompressed_blob_size,
+        blob_ctx.compressed_blob_size,
+        blob_ctx.chunk_size,
+        blob_ctx.chunk_count,
+        BlobFeatures::try_from(header.features())?,
+    );
+    blob_info.set_compressor(blob_ctx.blob_compressor);
+    blob_info.set_digester(blob_ctx.blob_digester);
+    blob_info.set_separated_with_prefetch_files_feature(true);
+    blob_info.set_blob_meta_info(
+        header.ci_compressed_offset(),
+        header.ci_compressed_size(),
+        header.ci_uncompressed_size(),
+        header.ci_compressor() as u32,
+    );
+    Ok(blob_info)
 }
 
 pub fn update_ctx_from_bootstrap(
@@ -425,39 +407,37 @@ pub fn update_ctx_from_bootstrap(
     let blobs = sb.superblock.get_blob_infos();
     ensure_blobs_can_be_repacked(&blobs)?;
 
-    ctx.blob_features = blobs
-        .first()
-        .ok_or_else(|| anyhow!("No blob info found in superblock"))?
-        .features();
-
     let config = sb.meta.get_config();
-    if config.is_tarfs_mode {
-        ctx.conversion_type = ConversionType::TarToRafs;
-    }
-
     ctx.fs_version =
         RafsVersion::try_from(sb.meta.version).context("Failed to get RAFS version")?;
     // The rebuilt bootstrap keeps the source image's EROFS block size.
-    if ctx.fs_version.is_v6() && !config.is_tarfs_mode {
+    if ctx.fs_version.is_v6() {
         let block_size = block_size_from_bits(sb.meta.blkszbits)
             .ok_or_else(|| anyhow!("invalid block size bits {} in bootstrap", sb.meta.blkszbits))?;
         ctx.set_blob_block_size(block_size);
     }
     ctx.compressor = config.compressor;
+    ctx.digester = config.digester;
+    ctx.chunk_size = config.chunk_size;
     Ok(sb)
 }
 
-/// The prefetch blob is packed by copying each chunk's compressed bytes and takes its features
-/// from the source blobs. A `SEPARATE` blob (zran, tar-ref) keeps its data in the original
-/// layer: a zran chunk's compressed range decodes only with the zran context held in a separate
-/// meta blob, and a prefetch blob that inherits `SEPARATE` names an all-zero meta blob id, so
-/// the result could not be read. Refuse instead of writing that image.
+/// The prefetch blob is packed by copying each chunk's compressed bytes. That does not work where
+/// a chunk needs more than those bytes: the zran context or original layer of a `SEPARATE` blob
+/// (zran, tar-ref), the other chunks of its `BATCH`, or the key of an `ENCRYPTED` blob. A `TARFS`
+/// blob is a plain tar file without the alignment the rewritten bootstrap requires. Refuse instead
+/// of writing an image that cannot be read.
 fn ensure_blobs_can_be_repacked(blobs: &[Arc<BlobInfo>]) -> Result<()> {
-    if let Some(blob) = blobs.iter().find(|b| b.has_feature(BlobFeatures::SEPARATE)) {
+    let unsupported = BlobFeatures::SEPARATE
+        | BlobFeatures::BATCH
+        | BlobFeatures::ENCRYPTED
+        | BlobFeatures::TARFS;
+    if let Some(blob) = blobs.iter().find(|b| b.features().intersects(unsupported)) {
         bail!(
-            "blob {} references the data of an original layer (zran or tar-ref); \
-             optimize cannot repack its chunks into a prefetch blob",
-            blob.blob_id()
+            "optimize cannot repack the chunks of blob {} ({}): only blobs with self-contained \
+             chunks work, not zran, tar-ref, tarfs, batch or encrypted ones",
+            blob.blob_id(),
+            format_blob_features(blob.features())
         );
     }
     Ok(())
@@ -524,6 +504,7 @@ fn range_overlap(chunk: &mut NodeChunk, range: &PrefetchFileRange) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ChunkSource;
     use nydus_rafs::metadata::chunk::ChunkWrapper;
     use std::io::Write;
     use vmm_sys_util::tempfile::TempFile;
@@ -630,29 +611,6 @@ mod tests {
         assert_eq!(cloned.path, infos[0].path);
     }
 
-    #[test]
-    fn the_prefetch_blob_declares_the_chunk_info_layout_it_actually_writes() {
-        // `process_prefetch_node` grows `meta_ci_*` by `size_of::<BlobChunkInfoV2Ondisk>()` per
-        // chunk and stores v2 records. If the blob does not also declare CHUNK_INFO_V2,
-        // `RafsV6Blob::validate` sizes the table as `chunk_count * 16`, finds `chunk_count * 24`
-        // and rejects the whole bootstrap -- so every prefetch-optimized image fails
-        // `nydus-image check` while the conversion itself reports success.
-        let ctx = BuildContext::default();
-        // Non-vacuous only while the bit is absent from the context it is OR'd into: if a
-        // default build ever gains CHUNK_INFO_V2, this test would pass without the fix.
-        assert!(
-            !ctx.blob_features.contains(BlobFeatures::CHUNK_INFO_V2),
-            "context already declares CHUNK_INFO_V2; this test no longer proves anything"
-        );
-
-        let tmp = TempFile::new().unwrap();
-        let state = PrefetchBlobState::new(&ctx, 0, tmp.as_path().parent().unwrap()).unwrap();
-        assert!(
-            state.blob_info.has_feature(BlobFeatures::CHUNK_INFO_V2),
-            "prefetch blob must declare the v2 chunk-info layout it writes"
-        );
-    }
-
     fn make_chunk(file_offset: u64, uncompressed_size: u32) -> NodeChunk {
         let mut cw = ChunkWrapper::new(RafsVersion::V6);
         cw.set_file_offset(file_offset);
@@ -731,84 +689,18 @@ mod tests {
     }
 
     #[test]
-    fn blobs_referencing_an_original_layer_are_not_repacked() {
-        let plain = Arc::new(BlobInfo::new(
-            0,
-            "plain".into(),
-            0,
-            0,
-            0,
-            0,
-            BlobFeatures::ALIGNED,
-        ));
-        let zran = Arc::new(BlobInfo::new(
-            1,
-            "zran".into(),
-            0,
-            0,
-            0,
-            0,
-            BlobFeatures::SEPARATE | BlobFeatures::ZRAN,
-        ));
+    fn blobs_without_self_contained_chunks_are_not_repacked() {
+        let blob = |features| Arc::new(BlobInfo::new(0, "blob".into(), 0, 0, 0, 0, features));
+        let plain = blob(BlobFeatures::ALIGNED);
         ensure_blobs_can_be_repacked(std::slice::from_ref(&plain)).unwrap();
-        let err = ensure_blobs_can_be_repacked(&[plain, zran]).unwrap_err();
-        assert!(err.to_string().contains("zran"), "{err}");
-    }
-
-    #[test]
-    fn test_rewrite_blob_id_matching_entry() {
-        let mut blob = BlobInfo::new(0, "old-id".to_string(), 0, 0, 0, 0, Default::default());
-        blob.set_blob_id("old-id".to_string());
-        let mut entries: Vec<Arc<BlobInfo>> = vec![Arc::new(blob)];
-        rewrite_blob_id(&mut entries, "old-id", "new-id".to_string());
-        assert_eq!(entries[0].blob_id(), "new-id");
-    }
-
-    #[test]
-    fn test_rewrite_blob_id_no_match() {
-        let mut blob = BlobInfo::new(0, "other-id".to_string(), 0, 0, 0, 0, Default::default());
-        blob.set_blob_id("other-id".to_string());
-        let mut entries: Vec<Arc<BlobInfo>> = vec![Arc::new(blob)];
-        rewrite_blob_id(&mut entries, "old-id", "new-id".to_string());
-        // Should not modify entries that don't match.
-        assert_eq!(entries[0].blob_id(), "other-id");
-    }
-
-    #[test]
-    fn test_rewrite_blob_id_multiple_entries() {
-        let blobs: Vec<Arc<BlobInfo>> = vec![
-            Arc::new(BlobInfo::new(
-                0,
-                "target".to_string(),
-                0,
-                0,
-                0,
-                0,
-                Default::default(),
-            )),
-            Arc::new(BlobInfo::new(
-                1,
-                "other".to_string(),
-                0,
-                0,
-                0,
-                0,
-                Default::default(),
-            )),
-            Arc::new(BlobInfo::new(
-                2,
-                "target".to_string(),
-                0,
-                0,
-                0,
-                0,
-                Default::default(),
-            )),
-        ];
-        let mut entries = blobs;
-        rewrite_blob_id(&mut entries, "target", "replaced".to_string());
-        assert_eq!(entries[0].blob_id(), "replaced");
-        assert_eq!(entries[1].blob_id(), "other");
-        assert_eq!(entries[2].blob_id(), "replaced");
+        for features in [
+            BlobFeatures::SEPARATE | BlobFeatures::ZRAN,
+            BlobFeatures::BATCH,
+            BlobFeatures::ENCRYPTED,
+            BlobFeatures::TARFS,
+        ] {
+            let err = ensure_blobs_can_be_repacked(&[plain.clone(), blob(features)]).unwrap_err();
+            assert!(err.to_string().contains("cannot repack"), "{err}");
+        }
     }
 }

@@ -154,4 +154,4 @@ Then, you can make the most of nydus services in your project.
 
 ## License
 
-This code is licensed under [Apache-2.0](LICENSE-APACHE) or [BSD-3-Clause](LICENSE-BSD-3-Clause).
+This code is licensed under [Apache-2.0](../LICENSE-APACHE) or [BSD-3-Clause](../LICENSE-BSD-3-Clause).

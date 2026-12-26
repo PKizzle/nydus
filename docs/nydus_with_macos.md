@@ -1,6 +1,6 @@
-# Nydus on macOS
+# Eutykos on macOS
 
-Nydus supports macOS as a **build host** (producing RAFS images) and as a **runtime host**
+Eutykos supports macOS as a **build host** (producing RAFS images) and as a **runtime host**
 (mounting RAFS images via FUSE). The fanotify/EROFS direct-mount path is Linux-only.
 
 ## Prerequisites
@@ -19,8 +19,10 @@ Nydus supports macOS as a **build host** (producing RAFS images) and as a **runt
 | `nydusd` (fusedev) | ✅ since v2.x | Mounts RAFS images as a regular directory via macFUSE. The passthrough filesystem mode is **not** supported (uses Linux-specific syscalls). |
 | `nydusd` (fanotify) | ❌ | Linux kernel ≥ 6.14 required. |
 | `nydusd` (EROFS direct) | ❌ | EROFS is a Linux kernel filesystem. |
-| `nydusctl` | ❌ (planned) | Go binary; PRs welcome. |
-| `nydusify` | ❌ (planned) | Go binary; PRs welcome. |
+| `nydusctl` | ✅ | Queries and configures `nydusd` over its API socket. |
+| `nydusify` | ✅ | Converts and copies images between registries and OCI-layout archives. `mount` and `commit` need a Linux host. |
+
+The macOS `.tgz` on the [release](https://github.com/PKizzle/eutykos/releases/latest) page contains these four binaries.
 
 ## Quick start
 

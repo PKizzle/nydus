@@ -7,7 +7,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thank you for helping us improve nydus! Please provide a clear and detailed description of your suggestion.
+        Thank you for helping us improve Eutykos! Please provide a clear and detailed description of your suggestion.
 
   - type: textarea
     id: problem-summary

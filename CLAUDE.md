@@ -1,6 +1,12 @@
-# CLAUDE.md — AI Agent Guide for Nydus
+# CLAUDE.md — AI Agent Guide for Eutykos
 
-> This file provides context for AI coding agents (Claude, Copilot, etc.) working on the Nydus project.
+> This file provides context for AI coding agents (Claude, Copilot, etc.) working on Eutykos, a fork of
+> [Nydus](https://github.com/dragonflyoss/nydus).
+
+> **Naming:** Eutykos is the project. "Nydus" stays for upstream, the image format and every
+> interface: programs, crates, systemd unit, paths, sockets, settings, metrics, snapshot labels,
+> media types, chart, package and download file names, and the containerd snapshotter `nydus`.
+> Never rename those: existing nodes, images and scripts depend on them.
 
 ## Quick Start
 
@@ -41,6 +47,9 @@ sudo BLOCK_SIZE=16384 NYDUS_IMAGE=... misc/fanotify/export-block-test.sh   # exp
 # needs NO kernel >= 6.14, so this one runs anywhere FUSE does)
 sudo NYDUS_IMAGE=./target/release/nydus-image NYDUSD=./target/release/nydusd \
   misc/fusedev/disk-pressure.sh
+# Prefetch stops at unmount, against a registry that holds reads back (root + FUSE)
+sudo NYDUS_IMAGE=./target/release/nydus-image NYDUSD=./target/release/nydusd \
+  misc/fusedev/prefetch-umount.sh
 ```
 
 > **The fanotify suite runs in a privileged container**, so a dedicated Linux VM is not required as

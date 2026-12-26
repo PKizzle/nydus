@@ -40,6 +40,19 @@ render pod-nohostpid.yaml --set daemonset.hostPID=false
 expect "hostPID=false: no init container" pod-nohostpid.yaml "$POD | .initContainers | length" 0
 expect "hostPID=false: no host-systemd ConfigMap" pod-nohostpid.yaml "[$CM] | length" 0
 
+echo "### global-default needs hostSystemd"
+if helm template t "$CHART" --set snapshotterMode=global-default > /dev/null 2> "$WORK/refused"; then
+  fail "pod mode with global-default renders"
+elif grep -q deploymentMode=hostSystemd "$WORK/refused" && grep -q snapshotterMode=runtime-handler "$WORK/refused"; then
+  pass "pod mode with global-default is refused, naming both ways out"
+else
+  fail "refused with another message: $(cat "$WORK/refused")"
+fi
+render host-global.yaml --set snapshotterMode=global-default --set deploymentMode=hostSystemd \
+  --set containerd.install.enable=true
+expect "hostSystemd with global-default renders" host-global.yaml \
+  "$POD | .initContainers[0].env[] | select(.name == \"SNAPSHOTTER_MODE\") | .value" global-default
+
 echo "### hostSystemd mode"
 render host.yaml --set deploymentMode=hostSystemd --set daemonset.hostPID=false \
   --set 'daemonset.env[0].name=RUST_LOG' --set 'daemonset.env[0].value=debug' \
@@ -101,8 +114,19 @@ if jq -e '.spec.template.spec | has("initContainers")' \
 else
   pass "patch leaves initContainers alone without containerd.install.enable"
 fi
-expect "containerd installer skips the uninstall rollout" host.yaml \
-  'select(.metadata.name == "t-nydus-snapshotter-installer") | .data["install.sh"] | test("HOST_SYSTEMD_ACTION:-}\" = uninstall \\] && exit 0")' true
+render pod-install.yaml --set containerd.install.enable=true
+expect "pod mode with the containerd installer: pre-delete hook" pod-install.yaml \
+  "$JOB | .metadata.annotations[\"helm.sh/hook\"]" pre-delete
+expect "pod mode: the snapshotter runs until the installer is done" pod-install.yaml \
+  "$JOB | .spec.template.spec.initContainers[0].args[-1] | from_json | .spec.updateStrategy.rollingUpdate.maxSurge" 100%
+expect "pod mode: the removal pod starts no second snapshotter" pod-install.yaml \
+  "$JOB | .spec.template.spec.initContainers[0].args[-1] | from_json | .spec.template.spec.containers[0].command | join(\" \")" "sleep infinity"
+if [ "$(yq ea 'select(.metadata.name == "t-nydus-snapshotter-installer") | .data["install.sh"]' "$WORK/host.yaml")" = \
+  "$(cat "$CHART/files/containerd-config.sh")" ]; then
+  pass "containerd installer shipped verbatim"
+else
+  fail "containerd installer differs"
+fi
 
 echo
 if [ "$FAILURES" -gt 0 ]; then echo "FAILED: $FAILURES check(s)"; exit 1; fi

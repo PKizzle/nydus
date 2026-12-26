@@ -323,9 +323,9 @@ impl ServiceController {
     /// zeros. So a busy mount is retried rather than warned about once, and the queue is
     /// drained between attempts so whoever is holding the mount can make progress and let go.
     ///
-    /// A failed unmount is reported to the caller instead of being swallowed, but the handler is
-    /// still removed: its workers have already been stopped and cannot be restarted, so keeping a
-    /// dead entry in the map would be worse than reporting the leaked mount.
+    /// If the unmount fails, the handler stays registered and serves the mount again, so the
+    /// caller can retry later: without a handler, reads through the mount would return unfilled
+    /// holes, and the page cache would keep their zeros for the image's next user.
     pub fn unregister_fanotify_handler(&self, image_id: &str) -> std::io::Result<()> {
         info!("Unregister fanotify handler for image {}", image_id);
         let mut handlers = self.fanotify.lock().unwrap();
@@ -338,12 +338,16 @@ impl ServiceController {
             // Unmount the EROFS filesystem
             let mountpoint = fanotify.mountpoint().to_path_buf();
             result = Self::umount_fanotify_erofs(&fanotify, &mountpoint);
-            // After the unmount, so no reader waits for the flush; if the mount is still up,
-            // whatever it queued meanwhile is denied before the handler drops.
-            fanotify.seal();
             if result.is_err() {
-                fanotify.drain_deny_pending();
+                self.resume_fanotify_handlers(vec![(image_id.to_string(), fanotify)]);
+                return result;
             }
+            // A copy of the group fd may outlive the handler (systemd's fd store), and a marked
+            // group nobody reads blocks every reader of the cache files, the next daemon's
+            // included.
+            fanotify.release_marks();
+            // After the unmount, so no reader waits for the flush.
+            fanotify.seal();
             // Only now may the handler — and the group fd it owns — drop; `stop()` joined its
             // workers. Then release its cache managers: the blob factory keys them by
             // config, so an idle one would otherwise keep its cache files open after the
@@ -409,9 +413,9 @@ impl ServiceController {
                 return Ok(());
             }
             let err = std::io::Error::last_os_error();
-            // EINVAL means it is not a mountpoint any more — someone else already
-            // unmounted it, which is the outcome we wanted.
-            if err.raw_os_error() == Some(libc::EINVAL) {
+            // EINVAL means it is not a mountpoint any more, ENOENT that the directory is gone
+            // too — someone else already unmounted it, which is the outcome we wanted.
+            if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) {
                 return Ok(());
             }
             if err.raw_os_error() != Some(libc::EBUSY) || attempt == UMOUNT_MAX_ATTEMPTS {
@@ -804,6 +808,65 @@ mod tests {
         let service_controller = create_service_controller();
         assert!(service_controller.unregister_fanotify_handlers().is_ok());
         assert!(!service_controller.fanotify_enabled.load(Ordering::Acquire));
+    }
+
+    /// A copy of a group that outlives its unregistered handler, as in systemd's fd store until
+    /// the removal is handled, must not block the reads of the next handler on the same cache
+    /// files. While the unmount fails, the marks stay: they keep the live mount from reading
+    /// unfilled holes.
+    #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
+    fn a_parked_group_of_an_unregistered_handler_blocks_no_reader() {
+        use crate::fanotify::tests::{fanotify_fixture, marked_files, umount, walkdir};
+
+        let (work, mgr) = fanotify_fixture("parked-group");
+        let mnt = work.path().join("mnt");
+        let mut controller = create_service_controller();
+        controller.blob_cache_mgr = mgr;
+        let register = || {
+            let stage = work.path().join("stage");
+            let (stage, mnt) = (stage.to_str().unwrap(), mnt.to_str().unwrap());
+            controller
+                .register_fanotify_handler("img", stage, mnt, 2)
+                .unwrap();
+            let parked = controller.fanotify.lock().unwrap()["img"].get_file();
+            let parked = parked.unwrap();
+            assert_ne!(marked_files(&parked), 0);
+            parked
+        };
+        // The fixture's first file with data; opening it raises no event.
+        let open = || {
+            let file = walkdir(&mnt).into_iter().find_map(|path| {
+                let file = std::fs::File::open(path).unwrap();
+                (file.metadata().unwrap().len() > 0).then_some(file)
+            });
+            file.expect("the fixture has a file with data")
+        };
+
+        let parked = register();
+        let busy = open();
+        assert!(controller.unregister_fanotify_handler("img").is_err());
+        assert_ne!(marked_files(&parked), 0, "a live mount lost its marks");
+        umount(&mnt);
+        drop((busy, parked));
+        // An unmounted mount whose directory is gone as well counts as unmounted.
+        std::fs::remove_dir(&mnt).unwrap();
+        controller.unregister_fanotify_handler("img").unwrap();
+
+        let parked = register();
+        controller.unregister_fanotify_handler("img").unwrap();
+        let next = register();
+        let mut file = open();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || tx.send(std::io::copy(&mut file, &mut std::io::sink())));
+        let read = rx.recv_timeout(std::time::Duration::from_secs(10));
+        // Closed before the check, so a failing test leaves no reader blocked.
+        drop((parked, next));
+        assert!(
+            matches!(read, Ok(Ok(1..))),
+            "the next handler's reader: {read:?}"
+        );
+        controller.unregister_fanotify_handler("img").unwrap();
     }
 
     /// A failed handler makes the daemon unhealthy for the supervisor, while state-machine

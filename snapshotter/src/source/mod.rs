@@ -14,8 +14,8 @@ pub mod trust;
 
 pub use labels::{
     CRI_IMAGE_REF, CRI_LAYER_DIGEST, LayerKind, NYDUS_BLOB_DIGEST, NYDUS_BLOB_SIZE,
-    NYDUS_DATA_LAYER, NYDUS_META_LAYER, NYDUS_REF_LAYER, SNAPSHOT_DIFF_ID, TARGET_SNAPSHOT_REF,
-    classify_layer, target_snapshot_ref,
+    NYDUS_DATA_LAYER, NYDUS_FS_VERSION, NYDUS_META_LAYER, NYDUS_REF_LAYER, SNAPSHOT_DIFF_ID,
+    TARGET_SNAPSHOT_REF, classify_layer, target_snapshot_ref, unsupported_fs_version,
 };
 
 /// Run `parse`, which reads an untrusted bootstrap, with its panics contained: a parser bug

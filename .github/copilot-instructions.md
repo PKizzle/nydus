@@ -1,8 +1,8 @@
-# GitHub Copilot Instructions for Nydus
+# GitHub Copilot Instructions for Eutykos
 
 ## Project Overview
 
-Nydus is a high-performance container image service that implements a content-addressable file system on the RAFS format. It enhances the OCI image specification by enabling on-demand loading, chunk-level deduplication, and improved container startup performance.
+Eutykos is a fork of [Nydus](https://github.com/dragonflyoss/nydus). It is a high-performance container image service that implements a content-addressable file system on the RAFS format. It enhances the OCI image specification by enabling on-demand loading, chunk-level deduplication, and improved container startup performance.
 
 ### Key Components
 
@@ -247,4 +247,4 @@ blob_device.read(&mut bio)?;
 - Update documentation with release notes
 - Validate release artifacts before publishing
 
-Remember to follow these guidelines when contributing to or working with the Nydus codebase. The project emphasizes performance, security, and compatibility with the broader container ecosystem.
+Remember to follow these guidelines when contributing to or working with the Eutykos codebase. The project emphasizes performance, security, and compatibility with the broader container ecosystem.

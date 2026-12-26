@@ -1385,11 +1385,6 @@ impl BlobDevice {
         Ok(())
     }
 
-    /// Close the blob device.
-    pub fn close(&self) -> StorageResult<()> {
-        Ok(())
-    }
-
     /// Check whether the `BlobDevice` has any blobs.
     pub fn has_device(&self) -> bool {
         self.blob_count > 0

@@ -1,6 +1,6 @@
-# Nydus on-demand mounts with fanotify pre-content hooks
+# On-demand mounts with fanotify pre-content hooks
 
-Nydus serves RAFS v6 images on demand by mounting them as in-kernel **EROFS** filesystems and
+Eutykos serves RAFS v6 images on demand by mounting them as in-kernel **EROFS** filesystems and
 filling blob data lazily through **`fanotify` pre-content** events. This replaces the deprecated
 EROFS + `fscache` (`cachefiles`) on-demand path, which has been removed.
 

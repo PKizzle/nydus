@@ -17,6 +17,7 @@ use nydus_utils::metrics::{BlobcacheMetrics, Metric};
 use nydus_utils::mpmc::Channel;
 
 use crate::cache::{BlobCache, BlobIoRange};
+use crate::factory::BLOB_FACTORY;
 
 /// Prefetch bandwidth limiter: a governor token bucket (byte-cells) plus its
 /// burst capacity. governor rejects `until_n_ready(n)` when `n` exceeds the
@@ -182,16 +183,19 @@ impl AsyncWorkerMgr {
 
     /// Flush pending prefetch requests associated with `blob_id`.
     pub fn flush_pending_prefetch_requests(&self, blob_id: &str) {
-        self.prefetch_channel
-            .flush_pending_prefetch_requests(|t| match t {
-                AsyncPrefetchMessage::BlobPrefetch(blob, _, _, _) => {
-                    blob_id == blob.blob_id() && !blob.is_prefetch_active()
-                }
-                AsyncPrefetchMessage::FsPrefetch(blob, _, _) => {
+        self.prefetch_channel.flush_pending_prefetch_requests(|t| {
+            let stopped = match t {
+                AsyncPrefetchMessage::BlobPrefetch(blob, _, _, _)
+                | AsyncPrefetchMessage::FsPrefetch(blob, _, _) => {
                     blob_id == blob.blob_id() && !blob.is_prefetch_active()
                 }
                 _ => false,
-            });
+            };
+            if stopped {
+                self.prefetch_inflight.fetch_sub(1, Ordering::Relaxed);
+            }
+            stopped
+        });
     }
 
     /// Consume network bandwidth budget for prefetching.
@@ -275,35 +279,25 @@ impl AsyncWorkerMgr {
             match msg {
                 AsyncPrefetchMessage::BlobPrefetch(blob_cache, offset, size, begin_time) => {
                     let token = mgr2.prefetch_sema.acquire_arc().await;
-                    if blob_cache.is_prefetch_active() {
-                        blocking::unblock(move || {
+                    blocking::unblock(move || {
+                        Self::run_unless_stopped(blob_cache, |cache| {
                             let _ = Self::handle_blob_prefetch_request(
-                                mgr2.clone(),
-                                blob_cache,
-                                offset,
-                                size,
-                                begin_time,
+                                mgr2, cache, offset, size, begin_time,
                             );
                             drop(token);
                         })
-                        .detach();
-                    }
+                    })
+                    .detach();
                 }
                 AsyncPrefetchMessage::FsPrefetch(blob_cache, req, begin_time) => {
                     let token = mgr2.prefetch_sema.acquire_arc().await;
-
-                    if blob_cache.is_prefetch_active() {
-                        blocking::unblock(move || {
-                            let _ = Self::handle_fs_prefetch_request(
-                                mgr2.clone(),
-                                blob_cache,
-                                req,
-                                begin_time,
-                            );
-                            drop(token)
+                    blocking::unblock(move || {
+                        Self::run_unless_stopped(blob_cache, |cache| {
+                            let _ = Self::handle_fs_prefetch_request(mgr2, cache, req, begin_time);
+                            drop(token);
                         })
-                        .detach();
-                    }
+                    })
+                    .detach();
                 }
                 AsyncPrefetchMessage::Ping => {
                     let _ = mgr.ping_requests.fetch_add(1, Ordering::Relaxed);
@@ -312,6 +306,23 @@ impl AsyncWorkerMgr {
             }
 
             mgr.prefetch_inflight.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Run `prefetch` unless prefetch of the blob was stopped, then close the blob cache if this
+    /// request was its last user: the gc at an unmount cannot reclaim a cache a request holds.
+    ///
+    /// Reclaiming the manager waits for the worker threads, so never call this on one of them.
+    fn run_unless_stopped(cache: Arc<dyn BlobCache>, prefetch: impl FnOnce(Arc<dyn BlobCache>)) {
+        let entry = Arc::downgrade(&cache);
+        if cache.is_prefetch_active() {
+            prefetch(cache);
+        } else {
+            drop((cache, prefetch));
+        }
+        // The one reference left is the cache manager's own.
+        if entry.strong_count() == 1 {
+            BLOB_FACTORY.gc(None);
         }
     }
 
@@ -390,7 +401,7 @@ impl AsyncWorkerMgr {
                 mgr.retry_times.fetch_sub(1, Ordering::Relaxed);
                 thread::spawn(move || {
                     thread::sleep(Duration::from_secs(1));
-                    let msg = AsyncPrefetchMessage::new_blob_prefetch(cache.clone(), offset, size);
+                    let msg = AsyncPrefetchMessage::new_blob_prefetch(cache, offset, size);
                     let _ = mgr.send_prefetch_message(msg);
                 });
             }

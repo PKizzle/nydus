@@ -112,6 +112,12 @@ fn apply_memory_control_at(
     Ok(target)
 }
 
+/// The directory of the snapshotter's current cgroup v2, under `/sys/fs/cgroup`.
+#[cfg(target_os = "linux")]
+pub fn own_cgroup_dir() -> Result<PathBuf> {
+    Ok(Path::new(CGROUP_V2_ROOT).join(current_unified_cgroup(Path::new(PROC_SELF_CGROUP))?))
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn current_unified_cgroup(proc_cgroup: &Path) -> Result<PathBuf> {
     let contents = fs::read_to_string(proc_cgroup)

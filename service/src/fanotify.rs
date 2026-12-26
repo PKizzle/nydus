@@ -1740,8 +1740,50 @@ impl FanotifyHandler {
     /// Public because teardown needs to keep the queue drained between unmount
     /// attempts — see `ServiceController::unregister_fanotify_handler`.
     pub fn drain_deny_pending(&self) {
+        let denied = self.drain_pending(fan_deny_errno(libc::EIO));
+        if denied > 0 {
+            warn!(
+                "fanotify: denied {} pending pre-content event(s) during shutdown",
+                denied
+            );
+        }
+    }
+
+    /// Drop every mark of the group and allow what it still queued, as closing the group does,
+    /// but without waiting for the last copy of its descriptor: the kernel asks every group that
+    /// marks a file about each read of it, so a stopped group that another process still holds
+    /// (systemd's fd store, until it handles the removal) would block the next daemon's reads of
+    /// the same cache files for good.
+    ///
+    /// Only for a handler whose workers stopped and whose mount is gone: a read through a live
+    /// mount without the mark returns an unfilled hole's zeros. The marks and queues of other
+    /// groups on the same files are untouched, and their answers still decide a read.
+    pub(crate) fn release_marks(&self) {
+        // SAFETY: a flush takes no path; the group fd is owned by `self`.
+        let ret = unsafe {
+            libc::fanotify_mark(
+                self.fan_fd.as_raw_fd(),
+                libc::FAN_MARK_FLUSH,
+                0,
+                libc::AT_FDCWD,
+                std::ptr::null(),
+            )
+        };
+        if ret != 0 {
+            let e = std::io::Error::last_os_error();
+            warn!(
+                "fanotify: cannot drop the marks of {:?}: {e}; they last until its group closes",
+                self.mountpoint
+            );
+        }
+        self.drain_pending(libc::FAN_ALLOW);
+    }
+
+    /// Answer every event still readable on the (non-blocking) group fd with `response`,
+    /// returning how many there were.
+    fn drain_pending(&self, response: u32) -> usize {
         let mut buf = vec![0u8; EVENT_BUF_SIZE];
-        let mut denied = 0usize;
+        let mut answered = 0usize;
         loop {
             // SAFETY: `buf` is writable for `buf.len()` bytes and the group fd is owned by `self`.
             let n = unsafe {
@@ -1752,24 +1794,23 @@ impl FanotifyHandler {
                 )
             };
             if n <= 0 {
-                break;
+                return answered;
             }
-            denied += self.deny_events_in_buffer(&buf[..n as usize]);
-        }
-        if denied > 0 {
-            warn!(
-                "fanotify: denied {} pending pre-content event(s) during shutdown",
-                denied
-            );
+            answered += self.answer_events_in_buffer(&buf[..n as usize], response);
         }
     }
 
     /// Answer `event_fd` with `FAN_DENY_ERRNO(EIO)` and close it; no-op for `FAN_NOFD`.
     fn deny_event_fd(&self, event_fd: RawFd) {
+        self.answer_event_fd(event_fd, fan_deny_errno(libc::EIO));
+    }
+
+    /// Answer `event_fd` with `response` and close it; no-op for `FAN_NOFD`.
+    fn answer_event_fd(&self, event_fd: RawFd, response: u32) {
         if event_fd < 0 {
             return;
         }
-        self.write_response(event_fd, fan_deny_errno(libc::EIO));
+        self.write_response(event_fd, response);
         // SAFETY: `event_fd` is an event descriptor (checked non-negative above) owned by the
         // caller, who hands it over to be answered and closed exactly once here.
         unsafe {
@@ -1779,18 +1820,23 @@ impl FanotifyHandler {
 
     /// Deny and close every parsable event in `buf`, returning how many were answered.
     ///
-    /// Shared by the shutdown drain and by [`process_event_buffer`](Self::process_event_buffer)'s
-    /// structural-failure path.
+    /// For [`process_event_buffer`](Self::process_event_buffer)'s structural-failure path.
     fn deny_events_in_buffer(&self, buf: &[u8]) -> usize {
-        let mut denied = 0usize;
+        self.answer_events_in_buffer(buf, fan_deny_errno(libc::EIO))
+    }
+
+    /// Answer every parsable event in `buf` with `response` and close it, returning how many
+    /// were answered.
+    fn answer_events_in_buffer(&self, buf: &[u8], response: u32) -> usize {
+        let mut answered = 0usize;
         for_each_parsable_event(buf, |meta, _| {
             let event_fd = meta.fd as RawFd;
             if event_fd >= 0 {
-                self.deny_event_fd(event_fd);
-                denied += 1;
+                self.answer_event_fd(event_fd, response);
+                answered += 1;
             }
         });
-        denied
+        answered
     }
 
     /// Get a clone of the underlying fanotify fd for upgrade/restore paths.
@@ -3013,7 +3059,7 @@ pub(crate) mod testing {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::testing::*;
 
     #[test]
@@ -3063,7 +3109,7 @@ mod tests {
 
     /// A work dir under `NYDUS_FANOTIFY_TEST_DIR` with the fixture blob as the backend, the
     /// fixture bootstrap staged in `stage/`, and a blob cache manager over a fanotify cache there.
-    fn fanotify_fixture(id: &str) -> (tempfile::TempDir, Arc<super::BlobCacheMgr>) {
+    pub(crate) fn fanotify_fixture(id: &str) -> (tempfile::TempDir, Arc<super::BlobCacheMgr>) {
         fanotify_fixture_borrowing(fanotify_test_dir().as_ref(), id, &[])
     }
 
@@ -3139,7 +3185,7 @@ mod tests {
     }
 
     /// Every regular file under `dir`, unread.
-    fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    pub(crate) fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         let mut out = Vec::new();
         let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
@@ -3171,10 +3217,72 @@ mod tests {
     }
 
     /// Unmount `mnt`, lazily.
-    fn umount(mnt: &std::path::Path) {
+    pub(crate) fn umount(mnt: &std::path::Path) {
         let mnt = std::ffi::CString::new(mnt.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: `umount2` takes a NUL-terminated path that outlives the call.
         unsafe { libc::umount2(mnt.as_ptr(), libc::MNT_DETACH) };
+    }
+
+    /// The files the fanotify group `group` marks.
+    pub(crate) fn marked_files(group: &std::fs::File) -> usize {
+        use std::os::fd::AsRawFd;
+        std::fs::read_to_string(format!("/proc/self/fdinfo/{}", group.as_raw_fd()))
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("fanotify ino:"))
+            .count()
+    }
+
+    /// Releasing a stopped handler's marks lets a read already queued on its group go on while
+    /// a copy of the group stays open, and leaves the mark of another group on the same cache
+    /// file, whose answer still decides a read.
+    #[test]
+    #[ignore = "needs root, Linux >= 6.14 and NYDUS_FANOTIFY_TEST_DIR on ext4; misc/fanotify runs it"]
+    fn releasing_marks_answers_the_queue_and_spares_other_groups() {
+        use super::*;
+
+        let (work, mgr) = fanotify_fixture("release-marks");
+        let (stage, mnt) = (work.path().join("stage"), work.path().join("mnt"));
+        let (stage, mnt) = (stage.to_str().unwrap(), mnt.to_str().unwrap());
+        let handler = FanotifyHandler::new(stage, mnt, mgr, 1).unwrap();
+        handler.arm().unwrap();
+        let parked = handler.get_file().unwrap();
+        let backing = &handler.blob_backings[0];
+        let read_cache = || {
+            let file = File::open(&backing.cache_path).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(file.read_at(&mut [0u8; 1], 0)));
+            rx
+        };
+
+        let queued = read_cache();
+        let mut ready = libc::pollfd {
+            fd: parked.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `ready` is one writable `pollfd`.
+        assert_eq!(unsafe { libc::poll(&mut ready, 1, 5000) }, 1, "no event");
+        handler.release_marks();
+        assert_eq!(marked_files(&parked), 0);
+        let read = queued.recv_timeout(Duration::from_secs(5));
+        assert!(matches!(read, Ok(Ok(1))), "the queued read: {read:?}");
+
+        // SAFETY: `fanotify_init` only takes integer flags; the result is checked below.
+        let other = unsafe { libc::fanotify_init(FAN_CLASS_PRE_CONTENT | libc::FAN_NONBLOCK, 0) };
+        assert!(other >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `other` is the descriptor just created and owned by nothing else.
+        let other = unsafe { File::from_raw_fd(other) };
+        backing
+            .set_mark(other.as_raw_fd(), libc::FAN_MARK_ADD)
+            .unwrap();
+        handler.rearm(backing).unwrap();
+        handler.release_marks();
+        assert_eq!((marked_files(&parked), marked_files(&other)), (0, 1));
+        let denied = read_cache();
+        assert_eq!(deny_ready_events(other.as_raw_fd(), 5000).unwrap(), 1);
+        let read = denied.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(read.unwrap_err().raw_os_error(), Some(libc::EIO));
     }
 
     /// A verified cache stays verified when its handler is rebuilt over the same work dir with
@@ -4540,7 +4648,7 @@ mod tests {
         assert_eq!(counts.denied_failed.load(Ordering::Relaxed), 1);
     }
 
-    /// Collect the fds that [`FanotifyHandler::deny_events_in_buffer`] would answer.
+    /// Collect the fds that [`FanotifyHandler::answer_events_in_buffer`] would answer.
     ///
     /// Drives the production walk ([`for_each_parsable_event`]) — the part whose
     /// termination rules strand readers in `D` state when they are wrong — without
