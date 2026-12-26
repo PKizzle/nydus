@@ -14,6 +14,7 @@ use std::time::Duration;
 #[derive(Clone, Copy)]
 pub(crate) struct IdleHook {
     /// How long a worker waits for its next event before it calls `run`.
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
     pub after: Duration,
     pub run: fn(),
 }
@@ -44,6 +45,7 @@ pub(crate) mod testing {
     /// A call returns only while nobody holds this for writing.
     pub(crate) static GATE: RwLock<()> = RwLock::new(());
     /// Held by a test that closes `GATE`, and by one that needs calls to return at once.
+    #[cfg(target_os = "linux")]
     pub(crate) static GATE_USER: Mutex<()> = Mutex::new(());
 
     pub(crate) fn install() {
