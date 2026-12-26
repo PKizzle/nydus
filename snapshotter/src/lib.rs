@@ -68,6 +68,7 @@ pub mod store;
 pub mod sysctl;
 #[cfg(test)]
 mod test_containerd;
+pub mod unpack_shadow;
 
 /// Crate-local result type; all public APIs return `anyhow::Result`.
 pub type Result<T> = anyhow::Result<T>;
