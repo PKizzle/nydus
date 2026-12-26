@@ -22,6 +22,7 @@ use std::ops::Deref;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use fuse_backend_rs::abi::fuse_abi::Attr;
@@ -32,6 +33,7 @@ use nix::unistd::{getegid, geteuid};
 
 use nydus_api::ConfigV2;
 use nydus_storage::device::{BlobDevice, BlobIoVec, BlobPrefetchRequest};
+use nydus_storage::factory::BLOB_FACTORY;
 use nydus_storage::{RAFS_DEFAULT_CHUNK_SIZE, RAFS_MAX_CHUNK_SIZE};
 use nydus_utils::{
     div_round_up,
@@ -99,6 +101,8 @@ pub struct Rafs {
     // Streaming blob prefetcher for Dragonfly proxy optimization
     blob_prefetcher: Option<Arc<BlobPrefetcher>>,
     stream_prefetch: bool,
+    /// Whether `import()` started prefetch that `stop_prefetch()` has not stopped yet.
+    prefetching: AtomicBool,
     prefetch_threads: usize,
     prefetch_bandwidth_limit: u32,
 
@@ -123,6 +127,19 @@ fn image_generation(bootstrap: &[u8]) -> u64 {
     );
     let low = u32::from_le_bytes(digest.data[..4].try_into().unwrap());
     u64::from(low.max(1))
+}
+
+impl Drop for Rafs {
+    /// Stop the prefetch `import()` started and close the blob caches nobody else uses. Requests
+    /// in flight are not waited for: each closes the caches it holds once it is done.
+    fn drop(&mut self) {
+        self.stop_prefetch();
+        // These hold the blob caches, which the gc reclaims only without users.
+        self.blob_prefetcher = None;
+        self.sb = Arc::new(RafsSuper::default());
+        self.device = BlobDevice::default();
+        BLOB_FACTORY.gc(None);
+    }
 }
 
 impl Rafs {
@@ -172,6 +189,7 @@ impl Rafs {
 
             blob_prefetcher: None,
             stream_prefetch: rafs_cfg.prefetch.stream_prefetch,
+            prefetching: AtomicBool::new(false),
             prefetch_threads: rafs_cfg.prefetch.threads_count,
             prefetch_bandwidth_limit: rafs_cfg.prefetch.bandwidth_limit,
 
@@ -285,6 +303,7 @@ impl Rafs {
                 self.device.start_prefetch();
                 self.prefetch(r, prefetch_files);
             }
+            self.prefetching.store(true, Ordering::Release);
         }
 
         self.initialized = true;
@@ -292,28 +311,19 @@ impl Rafs {
         Ok(())
     }
 
-    /// Umount a mounted Rafs Fuse filesystem.
-    pub fn destroy(&mut self) -> Result<()> {
-        info!("Destroy rafs");
-
-        if self.initialized {
-            // Stop streaming blob prefetcher first
-            if let Some(ref prefetcher) = self.blob_prefetcher {
-                prefetcher.stop();
-            }
-            self.blob_prefetcher = None;
-
-            Arc::get_mut(&mut self.sb)
-                .expect("Superblock is no longer used")
-                .destroy();
-            if self.fs_prefetch && !self.stream_prefetch {
-                self.device.stop_prefetch();
-            }
-            self.device.close().map_err(Error::from)?;
-            self.initialized = false;
+    /// Stop the prefetch `import()` started, without waiting for the requests in flight.
+    ///
+    /// Dropping the instance stops it too, but a file read in flight delays the drop.
+    pub fn stop_prefetch(&self) {
+        // Once only: mounts sharing a blob count its prefetch users together.
+        if !self.prefetching.swap(false, Ordering::AcqRel) {
+            return;
         }
-
-        Ok(())
+        match &self.blob_prefetcher {
+            Some(prefetcher) => prefetcher.stop(),
+            None if !self.stream_prefetch => self.device.stop_prefetch(),
+            None => {}
+        }
     }
 
     /// The FUSE generation every inode of this image is answered with.
@@ -486,6 +496,8 @@ impl Rafs {
                 sb,
                 device,
             );
+            // The image may have been unmounted meanwhile, with this thread the last cache user.
+            BLOB_FACTORY.gc(None);
         });
     }
 
@@ -1263,6 +1275,7 @@ mod tests {
             prefetch_batch_size: 0,
             blob_prefetcher: None,
             stream_prefetch: false,
+            prefetching: AtomicBool::new(false),
             prefetch_threads: 0,
             prefetch_bandwidth_limit: 0,
             owner_override: None,
@@ -1309,6 +1322,7 @@ mod tests {
             prefetch_batch_size: 128,
             blob_prefetcher: None,
             stream_prefetch: false,
+            prefetching: AtomicBool::new(false),
             prefetch_threads: 0,
             prefetch_bandwidth_limit: 0,
             owner_override: Some((1000, 1000)),
@@ -1333,10 +1347,9 @@ mod tests {
             let path = PathBuf::from(&root_dir).join("../tests/texture").join(boot);
             let (sb, _) =
                 RafsSuper::load_from_file(path, crate::test_util::test_config(), false).unwrap();
-            let rafs = Rafs {
-                sb: Arc::new(sb),
-                ..make_test_rafs()
-            };
+            let mut rafs = make_test_rafs();
+            rafs.sb = Arc::new(sb);
+
             let root = rafs.sb.superblock.root_ino();
             let lookup = |parent: u64, name: &str| {
                 let name = std::ffi::CString::new(name).unwrap();
@@ -1405,11 +1418,10 @@ mod tests {
             false,
         )
         .unwrap();
-        let rafs = Rafs {
-            sb: Arc::new(sb),
-            generation: g6,
-            ..make_test_rafs()
-        };
+        let mut rafs = make_test_rafs();
+        rafs.sb = Arc::new(sb);
+        rafs.generation = g6;
+
         let root = rafs.sb.superblock.root_ino();
         let ctx = Context::default();
         let lookup = |parent, name: &str| {
@@ -1447,10 +1459,8 @@ mod tests {
         let (sb, _) =
             RafsSuper::load_from_file(path, crate::test_util::test_config(), false).unwrap();
         let root = sb.superblock.root_ino();
-        let rafs = Rafs {
-            sb: Arc::new(sb),
-            ..make_test_rafs()
-        };
+        let mut rafs = make_test_rafs();
+        rafs.sb = Arc::new(sb);
 
         let name = CString::new("a".repeat(255)).unwrap();
         let entry = rafs.lookup(&Context::default(), root, &name).unwrap();
@@ -1519,6 +1529,7 @@ mod tests {
             prefetch_batch_size: 0,
             blob_prefetcher: None,
             stream_prefetch: false,
+            prefetching: AtomicBool::new(false),
             prefetch_threads: 0,
             prefetch_bandwidth_limit: 0,
             owner_override: None,

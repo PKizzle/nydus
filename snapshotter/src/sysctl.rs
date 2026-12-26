@@ -443,7 +443,8 @@ pub async fn serve_unix(path: PathBuf, controller: SystemController) -> Result<(
     // panic that aborts the whole snapshotter process.
     let app = axum::Router::new()
         .fallback(handle_request)
-        .with_state(controller);
+        .with_state(controller)
+        .layer(axum::middleware::from_fn(crate::grpc::run_to_completion));
     cyper_axum::serve(listener, app.into_make_service()).await?;
     Ok(())
 }

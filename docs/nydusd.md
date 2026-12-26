@@ -11,7 +11,7 @@
 
 ### Get binary from release page
 
-Get `nydusd` binary from [release](https://github.com/dragonflyoss/nydus/releases/latest) page.
+Get `nydusd` binary from [release](https://github.com/PKizzle/eutykos/releases/latest) page.
 
 ## Run Nydusd Daemon
 
@@ -43,7 +43,7 @@ EOF
 ```
 
 ### Run With FUSE
-If no `/path/to/bootstrap` is available, please refer to [nydus-image.md](https://github.com/dragonflyoss/nydus/blob/master/docs/nydus-image.md) for more details.
+If no `/path/to/bootstrap` is available, please refer to [nydus-image.md](./nydus-image.md) for more details.
 
 ``` shell
 sudo mkdir -p /var/lib/nydus/blobs/
@@ -75,7 +75,7 @@ mount either through the API; a virtio-fs daemon started without a bootstrap or 
 which serves passthrough mounts, does not offer `EXPORT_SUPPORT`. `misc/fusedev/file-handles.sh` checks the handle behaviour end to end.
 
 ### Run With Virtio-FS
-If no `/path/to/bootstrap` is available, please refer to [nydus-image.md](https://github.com/dragonflyoss/nydus/blob/master/docs/nydus-image.md) for more details.
+If no `/path/to/bootstrap` is available, please refer to [nydus-image.md](./nydus-image.md) for more details.
 
 Virtio-fs is supported by both [QEMU](https://www.qemu.org/) and [Cloud-hypervisor](https://github.com/cloud-hypervisor/cloud-hypervisor). To run `nydusd` with virtio-fs support, first start it with `--sock` option to expose a virtio-fs socket endpoint.
 
@@ -246,7 +246,7 @@ Using different storage backend means that the nydus image metadata (bootstrap) 
 ```
 
 ##### Localdisk Backend (Experimental)
-Using this backend enables Nydus to support reading blobs from block devices. This feature will be useful in Confidential Computing or Hybrid Image scenarios.
+Using this backend enables Eutykos to support reading blobs from block devices. This feature will be useful in Confidential Computing or Hybrid Image scenarios.
 
 The localdisk backend adds support for storing images in disks. In this scenario, each layer of the blob is stored in partitions, and multiple partitions are addressed in the local raw disk via the GUID partition table (GPT), which means that this disk stores the entire image.
 

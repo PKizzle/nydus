@@ -114,7 +114,7 @@ their own; they block only on the local disk. On a node whose disk can stall lon
 ## cgroup v2 memory controls
 
 The snapshotter and its in-process Nydus daemons share the snapshotter
-systemd service cgroup. Nydus never moves itself into a child cgroup: doing so
+systemd service cgroup. The snapshotter never moves itself into a child cgroup: doing so
 would make systemd's service accounting incomplete. An operator can configure
 the existing cgroup at snapshotter startup instead:
 
@@ -227,6 +227,47 @@ New containers of such an image get overlay until the sidecar is pulled from a p
 again. A daemon that never loaded a layer's blob meta, or whose gzip layer is gone too, is
 detached at restart, and its containers fail until kubelet restarts them.
 
+## Resource usage by component
+
+These series split the snapshotter's memory, CPU time and disk usage by what uses them, on both
+`/metrics` endpoints:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `snapshotter_resident_memory_bytes{type="anon\|file"}` | gauge | resident memory of the snapshotter process: heap and stacks, or mapped files such as blob metadata and chunk maps |
+| `snapshotter_cgroup_memory_bytes{type="anon\|file\|kernel"}` | gauge | memory charged to the snapshotter's cgroup, the memory `memory_high` limits: `file` is the page cache, that of cache fills and conversions included |
+| `snapshotter_cgroup_memory_events_total{event="high\|max\|oom_kill"}` | counter | times the cgroup was throttled over `memory.high`, was about to exceed `memory.max`, or had a process OOM-killed |
+| `snapshotter_reactor_cpu_seconds_total` | counter | CPU time of the main thread, which runs the gRPC, sysctl and reconciler tasks |
+| `snapshotter_task_cpu_seconds_total{task}` | counter | CPU time of background work: the `nydus-image` subprocesses `create` (one layer), `merge` and `node_view`, failed runs included, and the `reconcile` passes |
+| `snapshotter_disk_bytes{category}` | gauge | bytes on disk by category, see below |
+
+The memory series come from the kernel's accounting at scrape time, and need cgroup v2 and, for
+`type="kernel"`, Linux 5.18. Cgroup `anon` minus resident `anon` is about the memory of running
+subprocesses. A rising `high` count means that everything in the cgroup, the threads answering
+container reads included, is being slowed down to reclaim memory.
+
+`snapshotter_cpu_user_time_seconds` plus `snapshotter_cpu_system_time_seconds` is the CPU time of
+the snapshotter process, the reactor's included and its subprocesses' not. A subprocess is counted
+when it exits. `reconcile` covers a pass's own work on the reactor and its blocking work, not the
+work the daemon supervisor hands to other threads for it, so it overlaps the reactor's time. What
+remains of the process after the reactor is mostly daemons filling caches and answering reads, and
+blocking work of gRPC calls.
+
+| `category` | Contents |
+|---|---|
+| `cache` | `[snapshotter.cache] work_dir` |
+| `stages` | `daemons/*/stage`: the caches and node views of fanotify daemons, live and retained. `nydus_snapshotter_retained_bytes` is the retained part |
+| `accel_stages` | `auto-accel/`: bootstrap copies and backend links of sidecars |
+| `conversions` | `[snapshotter.auto_zran] work_dir`: work dirs of running, failed and recent conversions |
+| `sidecars` | sidecar blobs in containerd's content store, without the original layers they keep |
+| `snapshots` | unpacked layers: the sizes reported to containerd (file lengths, not allocated blocks) of the committed snapshots it has asked about. Writable layers are not included |
+
+The reconciler measures the disk categories on its slow pass, so once at startup and then every
+`[snapshotter.cache] gc_period`; a scrape reads no directory for them. A category that a pass cannot
+measure keeps its last value, and one that does not apply (`sidecars` and `conversions` without
+auto-accel) is absent. After a node boot `sidecars` can be missing until the second slow pass,
+because the first one runs before containerd answers.
+
 ## Stage retention
 
 With `[snapshotter.cache] retention = true`, the node view and caches of a released fanotify image
@@ -251,6 +292,24 @@ The sysctl `/metrics` endpoint reports:
 The gauges appear once a retention pass has run. `GET /api/v1/daemons` lists the stopped records
 of retained (and evicted) stages with `live: false`; `updated_at` is the stop time, and
 `released_at` the time of the release, and `start_gap` the image's learned start gap in seconds.
+
+## Snapshot directories without a record
+
+A crash in the middle of a commit or removal can leave a directory in `<root>/snapshots/` that no
+snapshot record names. What happens to it depends on what is known about it:
+
+- An `rm-*` directory belongs to a removed snapshot. The reconciler deletes it on its next pass.
+- An empty one, as every nydus data layer has, is replaced when its layer is pulled again.
+- One with content is deleted after the next reboot of the node. Until then a mount may still use
+  it, and no mount table lists lazily detached mounts. The snapshotter stores the kernel's boot ID
+  in `<root>/boot-id` to recognise its first start after a reboot. If a snapshot of the same name
+  is created before that, the leftover is renamed to `old-*`.
+- If the snapshot store is empty at that start, nothing is deleted: the store may have been lost.
+- While some snapshot record has no directory, all of those with content are kept: an interrupted
+  commit leaves a snapshot's only copy under another name. containerd removes such a snapshot in
+  its garbage collection.
+
+Deleting a directory by hand is safe only if no container started since the last boot uses it.
 
 ## Fanotify responses
 

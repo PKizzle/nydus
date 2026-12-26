@@ -1,9 +1,9 @@
 name: Release Helm Chart
 
-# Packages the nydus-snapshotter Helm chart, pushes it to the GHCR OCI registry, attaches the
-# archive to the GitHub Release, and publishes a classic Helm repository via GitHub Pages.
-# docker.yml dispatches it on the tag once the image is pushed; it can also be run manually
-# against an existing tag.
+# Packages the nydus-snapshotter Helm chart, pushes it to the GHCR OCI registry under eutykos/helm
+# and nydus/helm, attaches the archive to the GitHub Release, and publishes a classic Helm
+# repository via GitHub Pages. docker.yml dispatches it on the tag once the image is pushed; it can
+# also be run manually against an existing tag.
 
 on:
   workflow_dispatch:
@@ -18,7 +18,6 @@ env:
   REGISTRY: ghcr.io
   CHART_NAME: nydus-snapshotter
   CHART_DIR: deploy/helm/nydus-snapshotter
-  HELM_REPO_URL: https://pkizzle.github.io/nydus
 
 jobs:
   release:
@@ -88,7 +87,10 @@ jobs:
           OWNER: ${{ steps.repository_owner.outputs.lowercase }}
         run: |
           set -euo pipefail
-          helm push "${CHART_NAME}-${VERSION}.tgz" "oci://${REGISTRY}/${OWNER}/nydus/helm"
+          # Fixed names: the location must not follow the repository name.
+          for project in nydus eutykos; do
+            helm push "${CHART_NAME}-${VERSION}.tgz" "oci://${REGISTRY}/${OWNER}/${project}/helm"
+          done
 
       - name: Attach chart to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
@@ -99,8 +101,13 @@ jobs:
           set -euo pipefail
           gh release upload "$VERSION" "${CHART_NAME}-${VERSION}.tgz" --clobber
 
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v6
+
       - name: Build Helm repository for GitHub Pages
         env:
+          HELM_REPO_URL: ${{ steps.pages.outputs.base_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ github.ref_name }}
         run: |
@@ -187,9 +194,6 @@ jobs:
 
               helm install nydus-snapshotter nydus-snapshotter/${CHART_NAME}
           EOF
-
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v6
 
       - name: Upload Helm repository Pages artifact
         uses: actions/upload-pages-artifact@v5
