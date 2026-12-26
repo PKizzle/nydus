@@ -85,6 +85,23 @@ corrupt file is discarded and re-derived). A recorded digest binds only chunks t
 those were validated against it: a bootstrap, in this daemon or a later one, that names another
 digest for a ready chunk fails construction, while one for a chunk not yet cached replaces it.
 
+A bootstrap built with another chunk digest algorithm names another digest for every chunk of a blob
+whose id, being the layer's digest, stays the same. If the cached bytes of the first ready chunk it
+names differently do not match the recorded digest under the bootstrap's algorithm, the recorded
+digests say nothing about the new ones, and the cache is kept but no longer trusted: before anything
+is mounted, every ready chunk is forgotten and `recheck` turned on (see
+[below](#seal-and-crash-recovery)), so each chunk is served only once its cached bytes, or else a
+new fetch, match the new digest. Nothing is read up front but that one chunk. The digest file does
+not name its algorithm, so this works for files of older releases, and they read files written this
+way.
+
+Replacing a recorded digest, for a ready chunk or not, needs a cache nobody else uses: all openers
+share one set of ready bits, which can vouch for one digest per chunk only. Every opener holds a
+shared `flock` on the data file; one that finds another refuses to start, and the live mount goes on.
+Releases without the lock are not seen by it. The snapshotter does not depend on any of this: each
+image has a cache dir of its own, emptied when the image's bootstrap changes (see
+[Which images the snapshotter mounts with fanotify](#which-images-the-snapshotter-mounts-with-fanotify)).
+
 Chunks already marked ready when a cache file is opened were not necessarily validated (a cache
 filled by an older release or by a non-validating opener). A low-priority thread per handler checks
 each of them once while serving goes on. A chunk that fails is revoked: under the blob's exclusive
@@ -153,7 +170,8 @@ ready bit of that boot, and a fanotify daemon seals the cache when it stops clea
   file already holds for it (an extent that is all hole is skipped with `SEEK_DATA`) and marks it
   ready without a backend request when they match the digest the bootstrap gives it; otherwise it
   fetches as usual. A chunk without a digest is never marked ready this way. `recheck` turns off
-  once every chunk is ready.
+  once every chunk is ready. A change of the chunk digest algorithm turns it on as well (see
+  [Fill validation](#fill-validation)).
 
 Not detected: storage rolled back, or remounted with older contents, within one boot (the boot is
 the same, so the cache is trusted); devices that acknowledge a flush without making the data
@@ -259,7 +277,8 @@ old.
 The slug is derived from the image ref, so after its tag moved to another image a start finds the
 daemon dir of the image the ref named before. A fanotify stage dir whose `bootstrap` was staged
 from another source (its `bootstrap.view-of` records another source, or it is no copy of the new
-one) is emptied before the new source is staged, caches included. A blockdev or tarfs
+one; a sidecar rebuilt with another chunk digest algorithm is another source too) is emptied before
+the new source is staged, caches included. A blockdev or tarfs
 `image.erofs` is served again only when `image.erofs.source` records the SHA-256 of the bootstrap
 being served; otherwise the bootstrap is exported into a new file that is then moved into place,
 and its source recorded. A mounted image is never replaced: a start that finds one exported from
@@ -664,7 +683,7 @@ origin, through a **node view** of its bootstrap (`nydus-image node-view`, see
 Residual risks: a kernel bug that corrupts a shared page corrupts it for every image of the
 domain; a page mapped before a chunk is revoked (a cache file corrupted on disk after it was
 verified) stays mapped in every process sharing it until unmapped; and the argument rests on the
-chunk digest (SHA-256 or BLAKE3) and SHA-256 being collision resistant.
+chunk digest (SHA-256, BLAKE3 or KangarooTwelve) and SHA-256 being collision resistant.
 
 ### Which images share, and when
 

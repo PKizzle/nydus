@@ -156,6 +156,7 @@ impl ConvertRequest {
                 prefetch_patterns,
                 prefetch_pattern_file: args.prefetch_pattern_file.clone(),
                 compressor: args.compressor.clone(),
+                digester: args.digester.clone(),
                 fs_version: plan.fs_version.clone(),
                 fs_align_chunk: args.fs_align_chunk || args.backend_aligned_chunk,
                 fs_chunk_size: args.fs_chunk_size.clone(),
@@ -208,6 +209,8 @@ pub struct NydusDriverConfig {
     /// `prefetch_patterns`, which cannot express per-file byte ranges.
     pub prefetch_pattern_file: Option<PathBuf>,
     pub compressor: String,
+    /// `None` leaves the chunk digest algorithm to `nydus-image`.
+    pub digester: Option<String>,
     pub fs_version: String,
     pub fs_align_chunk: bool,
     pub fs_chunk_size: String,
@@ -248,6 +251,10 @@ impl NydusDriverConfig {
                     .unwrap_or_default(),
             ),
             ("compressor".to_string(), self.compressor.clone()),
+            (
+                "digester".to_string(),
+                self.digester.clone().unwrap_or_default(),
+            ),
             ("fs_version".to_string(), self.fs_version.clone()),
             (
                 "fs_align_chunk".to_string(),

@@ -2407,7 +2407,18 @@ fn install_bootstrap_digests(
                     format!("fanotify: bootstrap has no blob {blob_id}"),
                 )
             })?;
-        match backing.blob.blob().add_chunk_digests(&tables[index]) {
+        // A cache shared with an earlier bootstrap validates by that one's algorithm.
+        let (digester, cache) = (blobs[index].digester(), backing.blob.blob());
+        if digester != cache.blob_digester() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "fanotify: blob {blob_id} has {digester} digests, its cache in use {} ones",
+                    cache.blob_digester()
+                ),
+            ));
+        }
+        match cache.add_chunk_digests(&tables[index]) {
             Ok(()) => {}
             // Only a `fanotify` cache validates its fills; any other keeps serving as it always
             // has, and never reports its data verified.

@@ -196,12 +196,14 @@ struct RunFailed {
 }
 
 /// Build the args for a per-layer `nydus-image create --type targz-ref` conversion, which
-/// fails unless `layer` decompresses to the tar `diff_id` names.
+/// fails unless `layer` decompresses to the tar `diff_id` names. `digester` is the chunk digest
+/// algorithm by its `--digester` name.
 ///
 /// `bootstrap_out` receives the per-layer bootstrap; `blob_out_dir` receives the zran index blob.
 pub fn targz_ref_args(
     layer: &Path,
     diff_id: &str,
+    digester: &str,
     bootstrap_out: &Path,
     blob_out_dir: &Path,
 ) -> Vec<OsString> {
@@ -213,6 +215,8 @@ pub fn targz_ref_args(
         format!("--diff-id={diff_id}").into(),
         "--fs-version".into(),
         "6".into(),
+        "--digester".into(),
+        digester.into(),
         "-B".into(),
         bootstrap_out.into(),
         "-D".into(),
@@ -395,12 +399,16 @@ fn expect_at_most_one_output(dir: &Path, exclude: Option<&Path>) -> Result<Optio
 
 /// Convert the gzip layers (lower→upper) of a standard OCI image into a
 /// node-local RAFS v6 + zran artifact. No registry interaction; the gzip
-/// layers are referenced in place.
+/// layers are referenced in place. `digester` as for [`targz_ref_args`].
 ///
 /// The artifact carries no prefetch blob: `nydus-image optimize` packs a prefetch blob by
 /// copying chunk bytes, and the chunks of a layer referenced in place decode only with that
 /// layer's zran index, so it refuses these artifacts.
-pub fn convert(config: &LocalAccelConfig, layers: &[SourceLayer]) -> Result<NodeLocalArtifact> {
+pub fn convert(
+    config: &LocalAccelConfig,
+    layers: &[SourceLayer],
+    digester: &str,
+) -> Result<NodeLocalArtifact> {
     if layers.is_empty() {
         bail!("node-local conversion requires at least one layer");
     }
@@ -426,7 +434,7 @@ pub fn convert(config: &LocalAccelConfig, layers: &[SourceLayer]) -> Result<Node
         let out_dir = convert_root.join(layer_invocation_dir(i, layer.blob_id()));
         fresh_dir(&out_dir)?;
         let bootstrap = out_dir.join("bootstrap");
-        let args = targz_ref_args(&layer.path, &layer.diff_id, &bootstrap, &out_dir);
+        let args = targz_ref_args(&layer.path, &layer.diff_id, digester, &bootstrap, &out_dir);
         let started = std::time::Instant::now();
         let created = run(
             config,
@@ -893,12 +901,14 @@ mod tests {
         let args = targz_ref_args(
             Path::new("/cs/layer.tar.gz"),
             "sha256:d",
+            "blake3",
             Path::new("/w/l0/bootstrap"),
             Path::new("/w/l0"),
         );
         let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into()).collect();
         assert_eq!(s[0], "create");
         assert!(s.iter().any(|a| a == "--diff-id=sha256:d"));
+        assert!(s.windows(2).any(|w| w == ["--digester", "blake3"]));
         assert!(s.windows(2).any(|w| w == ["--type", "targz-ref"]));
         assert!(s.windows(2).any(|w| w == ["--fs-version", "6"]));
         assert!(s.windows(2).any(|w| w == ["-B", "/w/l0/bootstrap"]));
@@ -1258,6 +1268,7 @@ mod tests {
                 diff_id: diff_id.clone(),
                 path: layer.clone(),
             }],
+            "sha256",
         )
         .unwrap();
         let err = convert(
@@ -1267,6 +1278,7 @@ mod tests {
                 diff_id: format!("sha256:{}", "0".repeat(64)),
                 path: layer,
             }],
+            "sha256",
         )
         .unwrap_err();
         assert!(err.downcast_ref::<DiffIdMismatch>().is_some(), "{err:#}");

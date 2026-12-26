@@ -332,6 +332,10 @@ pub struct ConvertArgs {
     pub prefetch_pattern_file: Option<PathBuf>,
     #[arg(long, env = "COMPRESSOR", default_value = "zstd")]
     pub compressor: String,
+    /// Chunk digest algorithm. Unset leaves the choice to `nydus-image`: sha256 with
+    /// `--oci-ref`, else blake3. Releases before 3.8.0 cannot run images with kangarootwelve.
+    #[arg(long, env = "DIGESTER", value_parser = ["blake3", "sha256", "kangarootwelve"])]
+    pub digester: Option<String>,
     #[arg(
         long = "fs-chunk-size",
         alias = "chunk-size",

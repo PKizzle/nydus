@@ -17,6 +17,9 @@ arc-swap = "1.9.2"
 thiserror = "2.0.18"
 blake3 = "1.8.5"
 httpdate = "1.0.3"
+# Its `keccak` finds SHA3, AVX2 and AVX-512 instructions at run time from 0.2.3 on; keep
+# Cargo.lock there.
+k12 = { version = "0.5.1", default-features = false }
 libc = "0.2.186"
 log = "0.4.33"
 # NB: plain "1.11.1", not "1.11.1+lz4-1.10.0" — cargo ignores semver build

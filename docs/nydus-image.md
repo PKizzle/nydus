@@ -104,6 +104,11 @@ decompresses to exactly that tar, the bytes after its end-of-archive marker incl
 `--diff-id` is accepted by `targz-ref` and `estargz-ref` only. `targz-ref` keeps every member,
 including paths eStargz reserves (`stargz.index.json`, `.prefetch.landmark`,
 `.no.prefetch.landmark`), which only the `estargz-*` types leave out of the tree.
+
+`targz-ref` and `estargz-ref` digest chunks with SHA-256 unless `--digester` names another algorithm
+(`blake3`, `sha256`, `kangarootwelve`); the `*-rafs` types default to BLAKE3, and `estargztoc-ref`
+and `tar-tarfs` always use SHA-256. Releases before 3.8.0 refuse images with `kangarootwelve`. See
+[Chunk digest algorithm](operations.md#chunk-digest-algorithm).
 ```shell
 nydus-image create -t targz-ref \
   -D /path/to/output/directory \
@@ -176,7 +181,8 @@ nydus-image create \
 ## Merge Multiple RAFS Filesystems into One
 
 `nydus-image` tool supports to build Nydus image from multiple layers of image:
-The `nydus-image merge` subcommand supports merging multiple RAFS filesystems into one.
+The `nydus-image merge` subcommand supports merging multiple RAFS filesystems into one. All of
+them must use the same chunk digest algorithm (`create --digester`), or the merge is refused.
 It applies the overlay rules defined the OCI Image Spec or the overlayfs, to avoid using `overlayfs` at runtime.
 
 ```shell

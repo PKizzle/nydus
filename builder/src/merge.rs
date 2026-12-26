@@ -164,6 +164,7 @@ impl Merger {
         let mut fs_version = RafsVersion::V6;
         let mut chunk_size = None;
         let mut block_size = None;
+        let mut digester = None;
 
         for (layer_idx, bootstrap_path) in sources.iter().enumerate() {
             let (rs, _) = RafsSuper::load_from_file(bootstrap_path, config_v2.clone(), false)
@@ -174,7 +175,18 @@ impl Merger {
             fs_version = RafsVersion::try_from(rs.meta.version)
                 .context("failed to get RAFS version number")?;
             ctx.compressor = rs.meta.get_compressor();
+            // The superblock names one algorithm for the image, and files share page cache only
+            // if it is the one of every layer. A parent bootstrap keeps its own: `nydusify
+            // commit` stacks new layers on images it did not build.
             ctx.digester = rs.meta.get_digester();
+            let expected = *digester.get_or_insert(ctx.digester);
+            ensure!(
+                ctx.digester == expected,
+                "can not merge bootstraps with inconsistent digest algorithm, current bootstrap {:?} with {}, expected {}",
+                bootstrap_path,
+                ctx.digester,
+                expected,
+            );
             // If any RAFS filesystems are encrypted, the merged boostrap will be marked as encrypted.
             match rs.meta.get_cipher() {
                 crypt::Algorithm::None => (),
@@ -693,6 +705,14 @@ mod tests {
 
     /// Build one RAFS v6 layer bootstrap from `files` (path, content) and return its path.
     fn build_v6_layer(files: &[(&str, &[u8])], out: &std::path::Path) -> PathBuf {
+        build_v6_layer_with(files, out, digest::Algorithm::default())
+    }
+
+    fn build_v6_layer_with(
+        files: &[(&str, &[u8])],
+        out: &std::path::Path,
+        digester: digest::Algorithm,
+    ) -> PathBuf {
         use crate::{BlobManager, BootstrapManager, Builder, ConversionType, DirectoryBuilder};
         use tempfile::TempDir;
 
@@ -706,6 +726,7 @@ mod tests {
         let mut ctx = BuildContext {
             fs_version: RafsVersion::V6,
             conversion_type: ConversionType::DirectoryToRafs,
+            digester,
             source_path: source.path().to_path_buf(),
             aligned_chunk: true,
             blob_storage: Some(ArtifactStorage::FileDir((out.to_path_buf(), String::new()))),
@@ -718,6 +739,56 @@ mod tests {
             .build(&mut ctx, &mut bootstrap_mgr, &mut blob_mgr)
             .unwrap();
         layer
+    }
+
+    /// Layers agree on the digest algorithm, and the merged image names it.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support xattrs")]
+    fn test_merger_merge_digesters() {
+        use digest::Algorithm::{Blake3, KangarooTwelve, Sha256};
+        use tempfile::TempDir;
+
+        let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+        for (lower, upper) in [
+            (Sha256, Sha256),
+            (Blake3, Blake3),
+            (KangarooTwelve, KangarooTwelve),
+            (KangarooTwelve, Sha256),
+            (Sha256, Blake3),
+        ] {
+            let layer = |i: usize, digester| {
+                let out = dirs[i].path().join(format!("{lower}-{upper}"));
+                std::fs::create_dir(&out).unwrap();
+                build_v6_layer_with(&[("f", &[i as u8; 5000])], &out, digester)
+            };
+            let sources = vec![layer(0, lower), layer(1, upper)];
+            let (target, merged) = make_tmp_target();
+            let result = Merger::merge(
+                &mut BuildContext::default(),
+                None,
+                sources,
+                None,
+                Some(vec!["a0".repeat(32), "b1".repeat(32)]),
+                None,
+                None,
+                None,
+                target,
+                None,
+                crate::test_config(),
+            );
+            if lower != upper {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains("inconsistent digest algorithm"), "{err}");
+                continue;
+            }
+            result.unwrap();
+            let (rs, _) =
+                RafsSuper::load_from_file(merged.as_path(), crate::test_config(), false).unwrap();
+            assert_eq!(rs.meta.get_digester(), lower);
+            for blob in rs.superblock.get_blob_infos() {
+                assert_eq!(blob.digester(), lower);
+            }
+        }
     }
 
     /// The fingerprint `merge --inode-share-fingerprint` computes for `path` in a layer.

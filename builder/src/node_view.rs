@@ -300,7 +300,8 @@ mod tests {
         let chunks = [(4096u32, [7u8; 32]), (100, [8u8; 32])];
         let sha = ishare_fingerprint(digest::Algorithm::Sha256, 4196, chunks).unwrap();
         let blake = ishare_fingerprint(digest::Algorithm::Blake3, 4196, chunks).unwrap();
-        assert_ne!(sha, blake);
+        let kt = ishare_fingerprint(digest::Algorithm::KangarooTwelve, 4196, chunks).unwrap();
+        assert!(sha != blake && sha != kt && blake != kt);
         assert_eq!(
             ishare_fingerprint(digest::Algorithm::Sha256, 4196, chunks),
             Some(sha)

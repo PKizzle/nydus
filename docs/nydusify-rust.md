@@ -277,6 +277,9 @@ Useful flags (see `--help` for the full list; `nydusify/src/cli.rs` is the sourc
   specifying `--target` explicitly (mutually exclusive with `--target`).
 - `--fs-version {5,6}` (default `6`), `--compressor` (default `zstd`), `--fs-chunk-size` /
   `--chunk-size` (default `0x100000`).
+- `--digester {blake3,sha256,kangarootwelve}` — chunk digest algorithm; unset is `sha256` with
+  `--oci-ref` and `blake3` otherwise. Releases up to 3.6.6 cannot run images with
+  `kangarootwelve`. See [Chunk digest algorithm](operations.md#chunk-digest-algorithm).
 - `--prefetch-dir` / `--prefetch-patterns` (read patterns from stdin) / `--prefetch-pattern-file`
   — honored via `nydus-image optimize --prefetch-files`, which packs the listed files into a data
   blob of their own; not with `--oci-ref`. The three are mutually exclusive. See [Prefetch pattern files](#prefetch-pattern-files).
@@ -406,8 +409,8 @@ one platform: a `--platform` naming another is an error. Manifest and config med
 the source (Docker schema 2 stays Docker unless `--oci` is passed). Options that shape a nydus
 image are refused: `--oci-ref`, `--with-referrer`, `--attach-oci-manifest`, `--prefetch-*`,
 `--append-in-bootstrap`, `--merge-platform`, `--chunk-dict`, `--build-cache*`,
-`--fs-align-chunk`, and `--fs-version`, `--fs-chunk-size` or `--batch-size` set to anything but
-their defaults. So are more than one `--source`, `--output-json`, and a `--compressor` other than
+`--fs-align-chunk`, `--digester`, and `--fs-version`, `--fs-chunk-size` or `--batch-size` set to
+anything but their defaults. So are more than one `--source`, `--output-json`, and a `--compressor` other than
 the default or `gzip` (the default cannot be told apart from an explicit `zstd`; either way,
 rebuilt layers are gzip).
 

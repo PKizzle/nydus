@@ -947,6 +947,27 @@ impl AutoAccelDiscovery {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::peer_mirror::test_support;
+
+    /// Fetch and verify `subject`'s sidecar from the peer at `url`, as a peer pull does, and
+    /// store its blobs in `content`, a `blobs/sha256` directory. Returns its config.
+    pub(crate) async fn pull_into(url: &str, subject: &str, content: &Path) -> AutoAccelManifest {
+        let mirror = test_support::mirror(url, std::time::Duration::from_secs(30));
+        let name = crate::auto_zran::auto_accel_image_name(subject);
+        let sidecar = match fetch_peer_sidecar(&mirror, subject, &name).await {
+            Ok(sidecar) => sidecar,
+            Err(outcome) => panic!("peer pull: {outcome:?}"),
+        };
+        for blob in &sidecar.blobs {
+            std::fs::write(content.join(strip_sha256(&blob.digest)), &blob.bytes).unwrap();
+        }
+        serde_json::from_slice(&sidecar.blobs[0].bytes).unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

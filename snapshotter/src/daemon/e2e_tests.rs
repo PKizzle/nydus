@@ -6,6 +6,7 @@
 //! the gRPC `Prepare`/`Mounts` handlers do and reads file data back through the
 //! kernel mount. The `misc/fanotify/*.sh` scripts build their inputs and run them.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -13,14 +14,17 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::auto_accel_oci::{OciManifestInputs, build_oci_manifest};
 use crate::auto_accel_sidecar::SidecarLocator;
+use crate::auto_accel_sidecar::test_support::pull_into;
 use crate::auto_zran::{
     AUTO_ACCEL_MANIFEST_VERSION, AutoAccelDescriptor, AutoAccelLayerDescriptor, AutoAccelManifest,
-    OciConfigRootfs,
+    OciConfigRootfs, auto_accel_image_name,
 };
 use crate::config::{ContainerdConfig, ErofsInodeShare, PeerMirrorConfig, RegistryBackendConfig};
 use crate::content_store::ContentStoreClient;
-use crate::local_accel::{self, LocalAccelConfig, SchedClass, SourceLayer};
+use crate::local_accel::{self, LocalAccelConfig, NodeLocalArtifact, SchedClass, SourceLayer};
+use crate::peer_mirror::test_support::{Reply, serve};
 
 fn e2e_root() -> PathBuf {
     PathBuf::from(std::env::var("NYDUS_E2E_ROOT").expect("NYDUS_E2E_ROOT unset"))
@@ -435,6 +439,66 @@ fn released_stage_starts_warm() {
     );
 }
 
+/// An image whose bootstrap was rebuilt with another chunk digest algorithm over the same blob
+/// starts although the released stage caches the blob under the old one: the stage is emptied and
+/// every file is fetched again. While the image is served, the rebuilt bootstrap does not replace
+/// its mount, and another image serves the rebuilt one beside it, from caches of its own.
+/// `NYDUS_E2E_ROOT` also holds `rehashed`, the bootstrap of the same `src/` and blob built with
+/// another `--digester`; otherwise as for [`referrer_daemon_serves_every_file`].
+#[test]
+#[ignore = "needs root, Linux >= 6.14 and an ext4 work dir; run misc/fanotify/b4b-referrer-serving-test.sh"]
+fn a_bootstrap_with_another_chunk_digest_starts_over_a_released_stage() {
+    let root = e2e_root();
+    let (old, new) = (root.join("bootstrap"), root.join("rehashed"));
+    let digester = |bootstrap: &Path| {
+        let (rs, _) =
+            nydus_rafs::metadata::RafsSuper::load_from_file(bootstrap, Default::default(), false)
+                .unwrap();
+        let blob = rs.superblock.get_blob_infos().remove(0);
+        (blob.blob_id(), blob.digester())
+    };
+    assert_eq!(digester(&old).0, digester(&new).0, "not the same blob");
+    assert_ne!(digester(&old).1, digester(&new).1, "not another algorithm");
+
+    let registry = serve_registry(root.join("blobs"), RegistryAuth::None);
+    let mut config = registry_config(&root.join("rehash"));
+    config.snapshotter.auto_zran.nydus_image = nydus_image();
+    let supervisor = DaemonSupervisor::new(config);
+    let runtime = compio::runtime::Runtime::new().unwrap();
+    let image = format!("{}/rehash/app:1", registry.addr);
+    let other = format!("{}/rehash/other:1", registry.addr);
+    let start = |image: &str, bootstrap: &Path| {
+        runtime
+            .block_on(supervisor.ensure_instance(
+                image,
+                bootstrap,
+                "k1",
+                Some(FsDriverType::Fanotify),
+            ))
+            .map(|handle| handle.mountpoint().to_path_buf())
+    };
+    let release = |image: &str| runtime.block_on(supervisor.release(image, "k1")).unwrap();
+
+    let mountpoint = start(&image, &old).unwrap();
+    assert_eq!(mount_fstype_at(&mountpoint).as_deref(), Some("erofs"));
+    assert_same_files(&root.join("src"), &mountpoint);
+    assert!(start(&image, &new).is_err(), "a healthy mount was replaced");
+    let beside = start(&other, &new).unwrap();
+    assert_same_files(&root.join("src"), &beside);
+    assert_same_files(&root.join("src"), &mountpoint);
+    release(&other);
+    release(&image);
+
+    // To the other algorithm and back, as an upgrade and a rollback do.
+    for bootstrap in [&new, &old] {
+        let fetched = registry.served();
+        let mountpoint = start(&image, bootstrap).unwrap_or_else(|e| panic!("{e:#}"));
+        assert_same_files(&root.join("src"), &mountpoint);
+        assert!(registry.served() > fetched, "served from the old caches");
+        release(&image);
+    }
+}
+
 /// Three images sharing a blob, with borrowing on: once the first has read every file, the
 /// second, another tag of the same repository, reads them all with at most one registry request
 /// of its own per blob, the one that lets it borrow, and fills everything else from the first
@@ -533,10 +597,11 @@ fn a_second_image_borrows_a_shared_blob() {
     assert!(borrowed > 0);
 }
 
-/// The auto-accel path from conversion to data: `local_accel::convert` builds the
-/// artifact, its blobs go into a content store the way the auto-zran worker uploads
-/// them, `SidecarLocator::stage` lays out the backend dir from there, and the daemon
-/// `ensure_instance_local` starts serves every file over fanotify/EROFS.
+/// The auto-accel path from conversion to data, across two nodes: `local_accel::convert`
+/// builds the artifact on one, the other pulls it as a sidecar from its peer into its
+/// content store, `SidecarLocator::stage` lays out the backend dir from there, and the
+/// daemon `ensure_instance_local` starts serves every file over fanotify/EROFS. One image
+/// per chunk digest algorithm, all over the same layers and served at the same time.
 /// `NYDUS_E2E_ROOT` holds `layers/` (layer blobs, applied in file-name order) and
 /// `expected/` (the merged tree); `NYDUS_IMAGE` is the `nydus-image` binary.
 #[test]
@@ -546,14 +611,9 @@ fn auto_accel_sidecar_serves_converted_layers() {
     let content_root = root.join("content");
     let blobs = content_root.join("blobs/sha256");
     fs::create_dir_all(&blobs).unwrap();
-    // Store a blob under its sha256, as containerd's content store does.
-    let store = |path: &Path| -> AutoAccelDescriptor {
-        let digest = file_sha256(path);
-        fs::copy(path, blobs.join(&digest)).unwrap();
-        AutoAccelDescriptor {
-            digest: format!("sha256:{digest}"),
-            size: fs::metadata(path).unwrap().len(),
-        }
+    let descriptor = |path: &Path| AutoAccelDescriptor {
+        digest: format!("sha256:{}", file_sha256(path)),
+        size: fs::metadata(path).unwrap().len(),
     };
 
     let mut layer_files: Vec<PathBuf> = fs::read_dir(root.join("layers"))
@@ -564,7 +624,8 @@ fn auto_accel_sidecar_serves_converted_layers() {
     let layers: Vec<SourceLayer> = layer_files
         .iter()
         .map(|path| {
-            let digest = store(path).digest;
+            let digest = descriptor(path).digest;
+            fs::copy(path, blobs.join(&digest[7..])).unwrap();
             let diff_id = fs::read_to_string(root.join("diff-ids").join(path.file_name().unwrap()))
                 .unwrap()
                 .trim()
@@ -577,59 +638,6 @@ fn auto_accel_sidecar_serves_converted_layers() {
         })
         .collect();
 
-    let artifact = local_accel::convert(
-        &LocalAccelConfig {
-            nydus_image: nydus_image(),
-            work_dir: root.join("convert"),
-            sched: SchedClass::Normal,
-            nice: 0,
-            sandbox: true,
-        },
-        &layers,
-    )
-    .unwrap_or_else(|e| panic!("convert: {e:#}"));
-    // The kernel follows only block addresses, so validate the merged layout before serving it.
-    let check = std::process::Command::new(nydus_image())
-        .args(["check", "-B"])
-        .arg(&artifact.bootstrap)
-        .arg("--blob-dir")
-        .arg(&artifact.backend_dir)
-        .output()
-        .unwrap();
-    assert!(
-        check.status.success(),
-        "nydus-image check failed for the merged bootstrap: {}",
-        String::from_utf8_lossy(&check.stderr)
-    );
-    let zran_indexes = artifact
-        .zran_index_blob_ids
-        .iter()
-        .zip(&layers)
-        .filter_map(|(id, layer)| {
-            let index = store(&artifact.backend_dir.join(id.as_ref()?));
-            Some(AutoAccelLayerDescriptor {
-                layer_digest: layer.digest.clone(),
-                digest: index.digest,
-                size: index.size,
-            })
-        })
-        .collect();
-    let subject = format!("sha256:{}", "e2e0".repeat(16));
-    let manifest = AutoAccelManifest {
-        version: AUTO_ACCEL_MANIFEST_VERSION,
-        subject_manifest_digest: subject.clone(),
-        image_ref: "e2e.invalid/formats/app:1".to_string(),
-        bootstrap: store(&artifact.bootstrap),
-        zran_indexes,
-        prefetch_blob: None,
-        architecture: "amd64".to_string(),
-        os: "linux".to_string(),
-        rootfs: OciConfigRootfs {
-            kind: "layers".to_string(),
-            diff_ids: Vec::new(),
-        },
-    };
-
     let snapshotter_root = root.join("snapshotter");
     let content_store = ContentStoreClient::new(&ContainerdConfig {
         content_root: Some(content_root.clone()),
@@ -641,37 +649,153 @@ fn auto_accel_sidecar_serves_converted_layers() {
         &snapshotter_root,
         &PeerMirrorConfig::default(),
     );
-    let runtime = compio::runtime::Runtime::new().unwrap();
-    let staged = runtime
-        .block_on(locator.stage(&subject, &manifest))
-        .unwrap_or_else(|e| panic!("stage: {e:#}"));
-
     let mut config = SnapshotterConfig::default();
     config.snapshotter.root = snapshotter_root;
     config.snapshotter.auto_zran.nydus_image = nydus_image();
     config.snapshotter.features.erofs_inode_share = ErofsInodeShare::On;
     let supervisor = DaemonSupervisor::new(config);
-    let handle = runtime
-        .block_on(supervisor.ensure_instance_local(
-            &manifest.image_ref,
-            &staged.bootstrap,
-            &staged.backend_dir,
-            "k1",
-        ))
-        .unwrap_or_else(|e| panic!("auto-accel daemon start: {e:#}"));
-    let mountpoint = handle.mountpoint().to_path_buf();
-    assert_eq!(mount_fstype_at(&mountpoint).as_deref(), Some("erofs"));
-    assert!(serves_node_view(&mountpoint));
-    assert_same_files(&root.join("expected"), &mountpoint);
+    let runtime = compio::runtime::Runtime::new().unwrap();
 
-    drop(handle);
-    runtime
-        .block_on(supervisor.release(&manifest.image_ref, "k1"))
+    let mut images = Vec::new();
+    for (i, digester) in ["sha256", "blake3", "kangarootwelve"].iter().enumerate() {
+        let artifact = local_accel::convert(
+            &LocalAccelConfig {
+                nydus_image: nydus_image(),
+                work_dir: root.join("convert").join(digester),
+                sched: SchedClass::Normal,
+                nice: 0,
+                sandbox: true,
+            },
+            &layers,
+            digester,
+        )
+        .unwrap_or_else(|e| panic!("convert with {digester}: {e:#}"));
+        // The kernel follows only block addresses, so validate the merged layout before serving it.
+        let check = std::process::Command::new(nydus_image())
+            .args(["check", "-B"])
+            .arg(&artifact.bootstrap)
+            .arg("--blob-dir")
+            .arg(&artifact.backend_dir)
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "nydus-image check failed for the merged bootstrap: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        let (rs, _) = nydus_rafs::metadata::RafsSuper::load_from_file(
+            &artifact.bootstrap,
+            Default::default(),
+            false,
+        )
         .unwrap();
-    assert!(
-        !is_mounted_at(&mountpoint),
-        "mount outlived its released daemon"
+        let algorithm: nydus_utils::digest::Algorithm = digester.parse().unwrap();
+        assert_eq!(rs.meta.get_digester(), algorithm);
+        for blob in rs.superblock.get_blob_infos() {
+            assert_eq!(blob.digester(), algorithm, "{}", blob.blob_id());
+        }
+
+        let zran_indexes = artifact
+            .zran_index_blob_ids
+            .iter()
+            .zip(&layers)
+            .filter_map(|(id, layer)| {
+                let index = descriptor(&artifact.backend_dir.join(id.as_ref()?));
+                Some(AutoAccelLayerDescriptor {
+                    layer_digest: layer.digest.clone(),
+                    digest: index.digest,
+                    size: index.size,
+                })
+            })
+            .collect();
+        let subject = format!("sha256:{}", format!("e2e{i}").repeat(16));
+        let built = AutoAccelManifest {
+            version: AUTO_ACCEL_MANIFEST_VERSION,
+            subject_manifest_digest: subject.clone(),
+            image_ref: format!("e2e.invalid/formats/app:{i}"),
+            bootstrap: descriptor(&artifact.bootstrap),
+            zran_indexes,
+            prefetch_blob: None,
+            architecture: "amd64".to_string(),
+            os: "linux".to_string(),
+            rootfs: OciConfigRootfs {
+                kind: "layers".to_string(),
+                diff_ids: Vec::new(),
+            },
+        };
+        let peer = serve_sidecar(&built, &artifact);
+
+        let manifest = runtime.block_on(pull_into(&peer, &subject, &blobs));
+        assert_eq!(
+            serde_json::to_value(&manifest).unwrap(),
+            serde_json::to_value(&built).unwrap()
+        );
+        let staged = runtime
+            .block_on(locator.stage(&subject, &manifest))
+            .unwrap_or_else(|e| panic!("stage: {e:#}"));
+        let handle = runtime
+            .block_on(supervisor.ensure_instance_local(
+                &manifest.image_ref,
+                &staged.bootstrap,
+                &staged.backend_dir,
+                "k1",
+            ))
+            .unwrap_or_else(|e| panic!("auto-accel daemon start with {digester}: {e:#}"));
+        let mountpoint = handle.mountpoint().to_path_buf();
+        assert_eq!(mount_fstype_at(&mountpoint).as_deref(), Some("erofs"));
+        assert!(serves_node_view(&mountpoint));
+        images.push((manifest.image_ref, handle, mountpoint));
+    }
+    for (_, _, mountpoint) in &images {
+        assert_same_files(&root.join("expected"), mountpoint);
+    }
+    for (image_ref, handle, mountpoint) in images {
+        drop(handle);
+        runtime
+            .block_on(supervisor.release(&image_ref, "k1"))
+            .unwrap();
+        assert!(
+            !is_mounted_at(&mountpoint),
+            "mount outlived its released daemon"
+        );
+    }
+}
+
+/// Serve `manifest`'s sidecar the way a peer does, its blobs read from `artifact`.
+/// Returns the peer's URL.
+fn serve_sidecar(manifest: &AutoAccelManifest, artifact: &NodeLocalArtifact) -> String {
+    let config = serde_json::to_vec(manifest).unwrap();
+    let config_digest = format!("sha256:{}", hex::encode(Sha256::digest(&config)));
+    let oci = build_oci_manifest(&OciManifestInputs {
+        subject_manifest_digest: &manifest.subject_manifest_digest,
+        config_digest: &config_digest,
+        config_size: config.len() as u64,
+        bootstrap: &manifest.bootstrap,
+        zran_indexes: &manifest.zran_indexes,
+        prefetch_blob: None,
+    });
+    let name = auto_accel_image_name(&manifest.subject_manifest_digest);
+    let (repo, tag) = name.split_once('/').unwrap().1.rsplit_once(':').unwrap();
+    let mut routes: HashMap<String, Reply> = artifact
+        .zran_index_blob_ids
+        .iter()
+        .flatten()
+        .map(|id| artifact.backend_dir.join(id))
+        .chain([artifact.bootstrap.clone()])
+        .map(|file| {
+            let path = format!("/v2/{repo}/blobs/sha256:{}", file_sha256(&file));
+            (path, Reply::Body(fs::read(file).unwrap()))
+        })
+        .collect();
+    routes.insert(
+        format!("/v2/{repo}/blobs/{config_digest}"),
+        Reply::Body(config),
     );
+    routes.insert(
+        format!("/v2/{repo}/manifests/{tag}"),
+        Reply::Body(serde_json::to_vec(&oci).unwrap()),
+    );
+    serve(routes)
 }
 
 /// Hand the runtime auth store credentials for `registry` through the handler behind

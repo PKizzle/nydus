@@ -16,6 +16,8 @@ ND="${NYDUSD:-$(command -v nydusd || echo ./target/release/nydusd)}"
 ROOT="${ROOT:-/var/tmp/fan-rt}"   # must NOT be tmpfs
 BLOCK_SIZE="${BLOCK_SIZE:-4096}"
 BATCH_SIZE="${BATCH_SIZE:-0}"      # pack small chunks into frames of up to this size; 0 packs none
+# Chunk digest algorithm (blake3, sha256, kangarootwelve).
+DIGESTER="${DIGESTER:-blake3}"
 LOG=$ROOT/nydusd.log
 # Match only this run's daemon, so a host running other nydusd instances is left alone. The
 # bracket keeps the pattern from matching the `sudo pkill` command line that carries it.
@@ -50,8 +52,8 @@ SRC_RAND=$(sha256sum  "$ROOT/src/random.bin" | awk '{print $1}')
 SRC_SMALL=$(sha256sum "$ROOT/src/sub/small.txt" | awk '{print $1}')
 echo "src hello=$SRC_HELLO rand=$SRC_RAND small=$SRC_SMALL"
 
-step "nydus-image create (RAFS v6, compressor none, block-size $BLOCK_SIZE, batch-size $BATCH_SIZE)"
-"$NI" create --fs-version 6 --compressor none --block-size "$BLOCK_SIZE" --batch-size "$BATCH_SIZE" \
+step "nydus-image create (RAFS v6, compressor none, block-size $BLOCK_SIZE, batch-size $BATCH_SIZE, digester $DIGESTER)"
+"$NI" create --fs-version 6 --compressor none --block-size "$BLOCK_SIZE" --batch-size "$BATCH_SIZE" --digester "$DIGESTER" \
   -B "$ROOT/out/bootstrap" -D "$ROOT/out" "$ROOT/src" || fail "nydus-image create"
 "$NI" check -B "$ROOT/out/bootstrap" --blob-dir "$ROOT/out" >/dev/null || fail "nydus-image check"
 ls -la "$ROOT/out"

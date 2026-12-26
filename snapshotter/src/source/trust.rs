@@ -533,7 +533,7 @@ mod tests {
         )
         .unwrap();
         let diff_id = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&tar)));
-        let args = crate::local_accel::targz_ref_args(&layer, &diff_id, &boot, &out);
+        let args = crate::local_accel::targz_ref_args(&layer, &diff_id, "sha256", &boot, &out);
         let status = std::process::Command::new(nydus_image)
             .args(args)
             .status()

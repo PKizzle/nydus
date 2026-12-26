@@ -50,7 +50,7 @@ pub(crate) struct Header {
     /// before such a fill's first ready bit, so a map found marked by another boot may claim
     /// data lost with that boot's page cache. Zero in maps written before the field existed.
     pub unsealed_boot: u64,
-    /// Non-zero while chunks the map forgot after a crash may still be in the data file: a fill
+    /// Non-zero while chunks the map forgot may still be in the data file: a fill
     /// first checks the bytes there against the chunk's digest. Cleared once every chunk is
     /// ready.
     pub recheck: u64,
@@ -644,15 +644,21 @@ impl PersistMap {
             forget = (unsealed != 0 && unsealed != boot)
                 || tracked.load(Ordering::Acquire) != MAGIC_TRACKED;
             if forget {
-                self.recheck_word()?.store(1, Ordering::Release);
-                self.reset()?;
-                self.set_verified(None)?;
+                self.forget_ready()?;
                 tracked.store(MAGIC_TRACKED, Ordering::Release);
                 self.flush()?;
             }
         }
         self.boot.store(boot, Ordering::Release);
         Ok(forget)
+    }
+
+    /// Clear every ready bit and the verified record and turn on [Self::is_rechecking], keeping
+    /// the data file for the fills to check. Flushed before returning.
+    pub fn forget_ready(&self) -> StorageResult<()> {
+        self.recheck_word()?.store(1, Ordering::Release);
+        self.reset()?;
+        self.set_verified(None)
     }
 
     fn flush(&self) -> StorageResult<()> {

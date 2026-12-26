@@ -8,12 +8,18 @@
 #   3. a successor that took over a mount revokes a corrupt cached chunk only when that mount
 #      opened the blob marked (the root-only nydus-service test, run from SERVICE_TEST_BIN, the
 #      `cargo test -p nydus-service --lib --no-run` binary, or through cargo when unset).
+#   4. the image rebuilt with another chunk digest algorithm over the same blob and cache: refused
+#      while a daemon serves the cache, and served after a restart, from the cached bytes that
+#      match the new digests, so a chunk corrupted meanwhile is fetched again.
 # Requirements as for runtime-test.sh: Linux >= 6.14, root, ROOT on ext4 (not tmpfs).
 set -u
 
 NI="${NYDUS_IMAGE:-$(command -v nydus-image || echo ./target/release/nydus-image)}"
 ND="${NYDUSD:-$(command -v nydusd || echo ./target/release/nydusd)}"
 ROOT="${ROOT:-/var/tmp/fan-corrupt}"
+# Chunk digest algorithm (blake3, sha256, kangarootwelve), and the other one case 4 changes to.
+DIGESTER="${DIGESTER:-blake3}"
+OTHER_DIGESTER=sha256; [ "$DIGESTER" != sha256 ] || OTHER_DIGESTER=blake3
 LOG=$ROOT/nydusd.log
 DAEMON="[s]ingleton --config $ROOT/config.json"
 MARK=FANOTIFY_VALIDATE_0123456789ABCDEF
@@ -45,12 +51,12 @@ flip() {
 step "build image (compressor none, so the marker is visible in the blob)"
 stop_daemon
 rm -rf "$ROOT"
-mkdir -p "$ROOT"/{src,out,backend,stage,mnt}
+mkdir -p "$ROOT"/{src,rehashed.d,mnt2,out,backend,stage,mnt}
 perl -e "print '$MARK' x 4096" > "$ROOT/src/hello.txt"
 head -c 262144 /dev/urandom > "$ROOT/src/random.bin"
 SRC_HELLO=$(sha256sum "$ROOT/src/hello.txt" | awk '{print $1}')
 SRC_RAND=$(sha256sum "$ROOT/src/random.bin" | awk '{print $1}')
-"$NI" create --fs-version 6 --compressor none -B "$ROOT/out/bootstrap" -D "$ROOT/out" \
+"$NI" create --fs-version 6 --compressor none --digester "$DIGESTER" -B "$ROOT/out/bootstrap" -D "$ROOT/out" \
   "$ROOT/src" >/dev/null || fail "nydus-image create"
 BLOB=$(ls "$ROOT/out" | grep -vE '^bootstrap' | head -1)
 [ -n "$BLOB" ] || fail "no data blob produced"
@@ -119,6 +125,41 @@ OUT=$(NYDUS_FANOTIFY_TEST_DIR="$ROOT/takeover" "${TEST[@]}" \
 echo "$OUT" | tail -5
 echo "$OUT" | grep -q "test result: ok. 1 passed" || fail "the takeover revoke test failed"
 echo "case 3: a successor revokes only over a mount that opened the blob marked"
+
+step "case 4: another chunk digest algorithm over the same cache"
+"$NI" create --fs-version 6 --compressor none --digester "$OTHER_DIGESTER" --blob-id "$BLOB" \
+  -B "$ROOT/rehashed" -D "$ROOT/rehashed.d" "$ROOT/src" >/dev/null || fail "nydus-image create --digester $OTHER_DIGESTER"
+cmp "$ROOT/rehashed.d/$BLOB" "$ROOT/backend/$BLOB" || fail "the digest algorithm changed the blob"
+start_daemon
+cat "$ROOT/mnt/hello.txt" "$ROOT/mnt/random.bin" > /dev/null
+sed "s#$ROOT/stage/bootstrap#$ROOT/rehashed#" "$ROOT/config.json" > "$ROOT/rehashed.json"
+cp "$ROOT/stage/bootstrap" "$ROOT/first"
+cp "$ROOT/rehashed" "$ROOT/stage/next" && mv "$ROOT/stage/next" "$ROOT/stage/bootstrap"
+timeout 60 "$ND" singleton --config "$ROOT/rehashed.json" --fanotify "$ROOT/stage" \
+  --fanotify-mountpoint "$ROOT/mnt2" > "$ROOT/second.log" 2>&1 &&
+  fail "a second daemon with other digests ran on a cache in use"
+grep -q "other chunk digests than the ones in use" "$ROOT/second.log" ||
+  { cat "$ROOT/second.log"; fail "the second daemon failed for another reason"; }
+echo 3 > /proc/sys/vm/drop_caches
+[ "$(sha256sum "$ROOT/mnt/hello.txt" | awk '{print $1}')" = "$SRC_HELLO" ] ||
+  fail "the refused daemon disturbed the live mount"
+stop_daemon
+flip "$CACHE" $((COFF + 4))
+start_daemon
+[ "$(sha256sum "$ROOT/mnt/hello.txt" | awk '{print $1}')" = "$SRC_HELLO" ] ||
+  fail "a corrupt cached chunk was served under the new digests"
+[ "$(sha256sum "$ROOT/mnt/random.bin" | awk '{print $1}')" = "$SRC_RAND" ] ||
+  fail "random.bin reads wrong under the new digests"
+grep -q "checked against digests of another algorithm" "$LOG" || fail "the cache was not rechecked"
+stop_daemon
+# Back to the first algorithm, with nothing in the backend: every chunk comes from the cache.
+cp "$ROOT/first" "$ROOT/stage/next" && mv "$ROOT/stage/next" "$ROOT/stage/bootstrap"
+truncate -s 0 "$ROOT/backend/$BLOB" && truncate -s "$(stat -c %s "$ROOT/rehashed.d/$BLOB")" "$ROOT/backend/$BLOB"
+start_daemon
+[ "$(sha256sum "$ROOT/mnt/hello.txt" | awk '{print $1}')" = "$SRC_HELLO" ] ||
+  fail "intact cached chunks were not kept"
+echo "case 4: refused while the cache is in use, then rechecked chunk by chunk"
+stop_daemon
 
 echo
 echo "==== FANOTIFY FILL VALIDATION: PASS ===="

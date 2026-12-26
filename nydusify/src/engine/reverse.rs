@@ -92,6 +92,7 @@ pub fn validate_args(args: &ConvertArgs) -> Result<()> {
         (args.build_cache.is_some(), "--build-cache"),
         (args.build_cache_tag.is_some(), "--build-cache-tag"),
         (args.fs_align_chunk, "--fs-align-chunk"),
+        (args.digester.is_some(), "--digester"),
         // Defaulted flags: only a value other than the default is seen.
         (args.fs_version != "6", "--fs-version"),
         (args.fs_chunk_size != "0x100000", "--fs-chunk-size"),
@@ -1358,6 +1359,7 @@ mod tests {
             &["--chunk-dict", "bootstrap:registry:localhost:5000/dict:v1"],
             &["--build-cache", "localhost:5000/cache:v1"],
             &["--fs-align-chunk"],
+            &["--digester", "sha256"],
             &["--fs-version", "5"],
             &["--fs-chunk-size", "0x200000"],
             &["--batch-size", "0x100000"],
