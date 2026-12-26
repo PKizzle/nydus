@@ -769,15 +769,17 @@ mod tests {
         create("base", None).unwrap();
         create("other", None).unwrap();
         create("kept", Some("base")).unwrap();
-        let limit = libc::rlimit {
-            rlim_cur: 1,
-            rlim_max: libc::RLIM_INFINITY,
+        let limit_file_size = |rlim_cur| {
+            let limit = libc::rlimit {
+                rlim_cur,
+                rlim_max: libc::RLIM_INFINITY,
+            };
+            // SAFETY: a plain libc call with valid arguments, in a process running only this test.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) }, 0);
         };
-        // SAFETY: plain libc calls with valid arguments, in a process running only this test.
-        unsafe {
-            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
-        }
+        // SAFETY: as above; an ignored signal runs no handler.
+        unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+        limit_file_size(1);
 
         assert!(create("unsynced", Some("base")).is_err());
         assert!(store.exists("unsynced").unwrap());
@@ -790,6 +792,8 @@ mod tests {
         assert_eq!(counts, HashMap::from([("base".to_string(), 2)]));
         assert_eq!(counts, store.scan_children().unwrap());
         assert!(store.remove("base").is_err());
+        // A coverage build writes its profile at exit.
+        limit_file_size(libc::RLIM_INFINITY);
     }
 
     #[test]
