@@ -946,7 +946,7 @@ fn prepare_cmd_args(bti_string: &'static str) -> App {
 
     app.subcommand(
         App::new("unpack")
-            .about("Unpack a RAFS filesystem to a tar file")
+            .about("Unpack a RAFS filesystem or an image in the v3 format to a tar file")
             .arg(
                 Arg::new("BOOTSTRAP")
                     .help("File path of RAFS metadata")
@@ -1061,9 +1061,7 @@ fn main() -> Result<()> {
     register_tracer!(TraceClass::Timing, TimingTracerClass);
     register_tracer!(TraceClass::Event, EventTracerClass);
 
-    if let Some((command @ ("inspect" | "stat" | "compact" | "unpack" | "export"), matches)) =
-        cmd.subcommand()
-    {
+    if let Some((command @ ("stat" | "compact" | "export"), matches)) = cmd.subcommand() {
         v3::refuse_image(command, matches)?;
     }
     if let Some(matches) = cmd.subcommand_matches("create") {
@@ -1879,6 +1877,10 @@ impl Command {
         if output.is_empty() {
             return Err(anyhow!("invalid empty --output option"));
         }
+        let max_output = matches.get_one::<u64>("max-output-size").copied();
+        if nydus_builder::v3::is_v3(bootstrap)? {
+            return v3::unpack(matches, bootstrap, Path::new(output), max_output);
+        }
 
         let (config, backend): (Arc<ConfigV2>, Arc<dyn BlobBackend + Send + Sync>) =
             // if --blob is specified, use localfs backend and default config
@@ -1905,7 +1907,6 @@ impl Command {
                 }
             };
 
-        let max_output = matches.get_one::<u64>("max-output-size").copied();
         OCIUnpacker::new(bootstrap, Some(backend), output, max_output)
             .with_context(|| "fail to create unpacker")?
             .unpack(config)
@@ -2020,6 +2021,9 @@ impl Command {
 
     fn inspect(matches: &ArgMatches) -> Result<()> {
         let bootstrap_path = Self::get_bootstrap(matches)?;
+        if nydus_builder::v3::is_v3(bootstrap_path)? {
+            return v3::inspect(matches, bootstrap_path);
+        }
         let mut config = Self::get_configuration(matches)?;
         // For backward compatibility with v2.1
         config

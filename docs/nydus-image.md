@@ -260,7 +260,8 @@ Per-layer `create` and `merge` must run on the same `nydus-image` build: a `merg
 replaces lower directories, and a `create` without it writes no marker.
 
 ## Unpack Nydus Image
-`nydus-image` tool supports to unpack Nydus image to a tar file.
+`nydus-image` tool supports to unpack Nydus image to a tar file. An image in the
+[v3 format](#images-in-the-v3-format) is unpacked, too; see there for the differences.
 ```shell
 # use --blob to specify RAFS data blob
 nydus-image unpack --blob image/blob1 image/bootstrap --output tmp.tar
@@ -414,7 +415,13 @@ nydus-image optimize -B image.boot --prefetch-files list.json -D blobs/ \
   to the original layers (zran and tarfs), and external blobs.
 - **Not supported**: blobs with native EROFS data (upstream's `erofs-*` compressors), GNU sparse
   files, and merging layers that already carry merge markers of upstream's `nydus` tool.
-- Other subcommands (`unpack`, `compact`, `export`, `inspect`, `stat`, `chunkdict`) read RAFS only.
+- **Unpack**: `unpack --output layer.tar BLOB` writes the tar of one layer, with its whiteouts and
+  without entries for directories the source tar did not list. `unpack --blob-dir DIR --output
+  image.tar BOOTSTRAP` writes the merged image. All data is checked against the digests of the image,
+  and a layer blob is verified before anything is written. Times keep their nanoseconds.
+- `inspect --request prefetch --blob-dir DIR BOOTSTRAP` prints the files and byte ranges a prefetch
+  blob holds data of.
+- Other subcommands (`compact`, `export`, `stat`, `chunkdict`) and requests read RAFS only.
 
 ## Check RAFS Filesystem
 

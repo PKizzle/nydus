@@ -71,6 +71,9 @@ pub struct ImportedImage {
     pub manifest: Manifest,
     /// Reference the archive recorded, when it carried one.
     pub ref_name: Option<String>,
+    /// Whether an index the image was picked from lists nydus images: an OCI image among them is
+    /// the original of one.
+    pub beside_nydus: bool,
     /// Directory holding the unpacked `blobs/sha256/<hex>` files.
     blobs_dir: PathBuf,
 }
@@ -108,8 +111,8 @@ pub fn import(archive: &Path, dest: &Path, platform: &str) -> Result<ImportedIma
 }
 
 /// How an index entry is picked for a platform: [`select_platform`], or
-/// [`crate::engine::oci::select_nydus_platform`] to read a dual-manifest
-/// image through its nydus half.
+/// [`crate::engine::oci::select_source_platform`] to prefer the OCI half of a
+/// dual-manifest image.
 pub type SelectPlatform = for<'a> fn(&'a Index, &str) -> Result<&'a Descriptor>;
 
 /// [`import`], picking index entries with `select`.
@@ -155,12 +158,14 @@ pub fn import_with(
         .cloned();
     let mut descriptor = top.clone();
     let mut manifest_bytes = read_manifest_blob(&blobs_dir, &descriptor)?;
+    let mut beside_nydus = index.manifests.iter().any(registry_client::is_nydus_entry);
     if is_index(Some(&descriptor.media_type), &manifest_bytes) {
         let nested: Index = serde_json::from_slice(&manifest_bytes)
             .with_context(|| format!("parse index {}", descriptor.digest))?;
         descriptor = select(&nested, platform)
             .with_context(|| format!("select {platform} from index {}", descriptor.digest))?
             .clone();
+        beside_nydus |= nested.manifests.iter().any(registry_client::is_nydus_entry);
         manifest_bytes = read_manifest_blob(&blobs_dir, &descriptor)?;
         if is_index(Some(&descriptor.media_type), &manifest_bytes) {
             bail!("archive nests indexes more than one level deep");
@@ -174,6 +179,7 @@ pub fn import_with(
         descriptor,
         manifest,
         ref_name,
+        beside_nydus,
         blobs_dir,
     })
 }

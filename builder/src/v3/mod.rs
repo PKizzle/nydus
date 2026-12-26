@@ -24,6 +24,7 @@ mod optimize;
 mod reader;
 #[cfg(test)]
 mod tests;
+mod unpack;
 
 use std::io::Write;
 use std::sync::Arc;
@@ -36,8 +37,9 @@ use sha2::Digest;
 pub use self::blob::{DEFAULT_CHUNK_SIZE, FileChunks};
 pub use self::check::{BlobReport, Report, VerifiedBlob, check};
 pub use self::merge::merge;
-pub use self::optimize::optimize;
+pub use self::optimize::{PrefetchedFile, optimize, prefetch_list};
 pub use self::reader::is_v3;
+pub use self::unpack::unpack;
 
 pub(crate) use self::blob::BlobWriter;
 use self::blob::HashingWriter;

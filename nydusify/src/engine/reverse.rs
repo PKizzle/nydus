@@ -19,12 +19,18 @@
 //!   they are, in their own encoding; nothing is unpacked.
 //! * **per layer** -- every layer's data blob ends in a RAFS blob TOC
 //!   (`--blob-inline-meta --features blob-toc`, what the Go nydusify and
-//!   nydus-snapshotter's `pkg/converter` write for RAFS v6 tar layers): each blob
-//!   holds its own layer bootstrap, which still records the layer's OCI
-//!   whiteouts, so each one unpacks into exactly one OCI layer.
+//!   nydus-snapshotter's `pkg/converter` write for RAFS v6 tar layers), or the
+//!   image is a v3 one: each blob holds its own layer bootstrap, which still
+//!   records the layer's OCI whiteouts, so each one unpacks into exactly one OCI
+//!   layer.
 //! * **flattened** -- otherwise the merged bootstrap is the only filesystem
 //!   description there is (this tool's standard-mode output), and whiteouts were
 //!   applied when it was merged, so the image becomes a single layer.
+//!
+//! The OCI half of a dual image (`--attach-oci-manifest`) is published as it is.
+//!
+//! A forward conversion of a nydus image runs the same rebuild ([`stage_source`])
+//! and goes on from the OCI layers.
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -33,6 +39,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use nydus_format::blob::BlobFooter;
 use registry_client::types::{
     History, ImageConfig, MEDIA_TYPE_DOCKER_LAYER_TAR, MEDIA_TYPE_DOCKER_LAYER_TAR_GZIP,
     MEDIA_TYPE_DOCKER_MANIFEST, MEDIA_TYPE_OCI_LAYER_TAR_GZIP, Manifest, Platform,
@@ -42,16 +49,18 @@ use sha2::{Digest, Sha256};
 use tracing::info;
 
 use crate::cli::ConvertArgs;
+use crate::commands::convert::ConversionMode;
 use crate::engine::bootstrap_layer;
 use crate::engine::containerd_converter::ConvertRequest;
-use crate::engine::converter::{format_platform, platform_from_config};
+use crate::engine::converter::{Annotations, format_platform, platform_from_config};
 use crate::engine::manifest::{
     ANNOTATION_UNCOMPRESSED, BOOTSTRAP_HISTORY_COMMENT, BOOTSTRAP_HISTORY_CREATED_BY,
-    assemble_index, config_media_type, is_nydus_data_layer, refuse_v3, validate_nydus_manifest,
+    OPTIMIZED_HISTORY, assemble_index, config_media_type, find_bootstrap_layer,
+    is_nydus_data_layer, is_v3, validate_nydus_manifest,
 };
 use crate::engine::oci::{
-    all_platform_selectors, blob_hex, client_options, is_index, parse_platform,
-    parse_platform_list, select_nydus_platform,
+    blob_hex, client_options, is_index, is_same_tag, parse_platform, parse_platform_list,
+    select_source_platform, source_platform_selectors,
 };
 use crate::engine::oci_archive::{self, ArchiveBlob, ImportedImage};
 use crate::engine::retry::RetryPolicy;
@@ -222,10 +231,13 @@ pub async fn run(request: &ConvertRequest, workspace: &Path) -> Result<()> {
             archive,
             &workspace.join("source-layout"),
             &request.platforms,
-            select_nydus_platform,
+            select_source_platform,
         )
         .with_context(|| format!("import --source-archive {}", archive.display()))?;
-        let manifest = imported.manifest.clone();
+        let manifest = SourceManifest {
+            bytes: imported.manifest_bytes.clone(),
+            beside_nydus: imported.beside_nydus,
+        };
         let source = Source::Archive(Box::new(imported));
         return publish_single(
             request,
@@ -240,6 +252,9 @@ pub async fn run(request: &ConvertRequest, workspace: &Path) -> Result<()> {
 
     let source_ref = ImageReference::parse(source_text)
         .with_context(|| format!("parse --source {source_text}"))?;
+    if request.target_archive.is_none() {
+        refuse_same_tag(&source_ref, &request.target)?;
+    }
     let client = RegistryClient::new(
         &source_ref.api_host,
         client_options(
@@ -262,8 +277,10 @@ pub async fn run(request: &ConvertRequest, workspace: &Path) -> Result<()> {
         if request.all_platforms || request.platforms.contains(',') {
             bail!("{source_ref} is a single manifest; it has exactly one platform to convert");
         }
-        let manifest: Manifest =
-            serde_json::from_slice(&fetched.bytes).context("parse source manifest")?;
+        let manifest = SourceManifest {
+            bytes: fetched.bytes,
+            beside_nydus: false,
+        };
         return publish_single(
             request,
             &source,
@@ -277,45 +294,56 @@ pub async fn run(request: &ConvertRequest, workspace: &Path) -> Result<()> {
 
     let index: Index = serde_json::from_slice(&fetched.bytes).context("parse source index")?;
     let selectors = if request.all_platforms {
-        nydus_platform_selectors(&index)
+        source_platform_selectors(&index)
     } else {
         parse_platform_list(&request.platforms)?
     };
     // Resolve every selector before converting anything, so a typo costs nothing.
     let entries = selectors
         .iter()
-        .map(|s| select_nydus_platform(&index, s).cloned())
+        .map(|s| select_source_platform(&index, s).cloned())
         .collect::<Result<Vec<_>>>()?;
+    let beside_nydus = index.manifests.iter().any(registry_client::is_nydus_entry);
+    let fetch = async |entry: &Descriptor| -> Result<SourceManifest> {
+        let fetched = client
+            .get_manifest(&source_ref.repo, &entry.digest)
+            .await
+            .with_context(|| format!("fetch manifest {}", entry.digest))?;
+        Ok(SourceManifest {
+            bytes: fetched.bytes,
+            beside_nydus,
+        })
+    };
     match entries.as_slice() {
         [] => bail!("source index {source_ref} lists no platform-tagged manifests"),
         [entry] => {
-            let manifest = fetch_manifest(&client, &source_ref, entry).await?;
+            let manifest = fetch(entry).await?;
             publish_single(request, &source, &manifest, None, workspace, &retry).await
         }
         _ => {
             let target = target_client(request)?;
             let mut converted = Vec::with_capacity(entries.len());
             for (i, entry) in entries.iter().enumerate() {
-                let manifest = fetch_manifest(&client, &source_ref, entry).await?;
+                let manifest = fetch(entry).await?;
                 let work = workspace.join(format!("p{i}"));
-                let (bytes, media_type, blobs) =
-                    convert_manifest(request, &source, &manifest, None, &work).await?;
-                let digest = push(&target, &bytes, &media_type, &blobs, false, &retry).await?;
+                let image = convert_manifest(request, &source, &manifest, None, &work).await?;
+                let digest = push(&target, &image, false, &retry).await?;
                 // Pushed: its layers need not wait on disk for the other platforms.
                 if let Err(e) = std::fs::remove_dir_all(&work) {
                     tracing::warn!(dir = %work.display(), error = %e, "remove converted platform");
                 }
                 converted.push(Converted {
                     manifest: Descriptor {
-                        media_type,
+                        media_type: image.media_type,
                         digest,
-                        size: bytes.len() as u64,
+                        size: image.manifest.len() as u64,
+                        annotations: entry.annotations.clone(),
                         ..Descriptor::default()
                     },
                     platform: entry.platform.clone(),
                 });
             }
-            let index = reverse_index(converted);
+            let index = reverse_index(converted, index.annotations);
             let bytes = serde_json::to_vec(&index).context("serialize index")?;
             let media_type = index.media_type.clone().unwrap_or_default();
             let (target_ref, client) = &target;
@@ -336,39 +364,13 @@ pub async fn run(request: &ConvertRequest, workspace: &Path) -> Result<()> {
     }
 }
 
-/// `--all-platforms` of a nydus index: its nydus entries when it marks any (a dual
-/// index, or one whose every entry carries the nydus marker), else every entry.
-fn nydus_platform_selectors(index: &Index) -> Vec<String> {
-    if !index.manifests.iter().any(registry_client::is_nydus_entry) {
-        return all_platform_selectors(index);
-    }
-    // Unmarked, so that `all_platform_selectors` stops filtering them out as the nydus half.
-    let nydus = Index {
-        manifests: index
-            .manifests
-            .iter()
-            .filter(|d| registry_client::is_nydus_entry(d))
-            .map(|d| Descriptor {
-                artifact_type: None,
-                platform: d.platform.clone().map(|p| Platform {
-                    os_features: None,
-                    ..p
-                }),
-                ..d.clone()
-            })
-            .collect(),
-        ..index.clone()
-    };
-    all_platform_selectors(&nydus)
-}
-
 /// The index of the converted platforms. The nydus marker in `os.features`
 /// described the source entry, not the OCI image; os, arch and variant stay.
-fn reverse_index(converted: Vec<Converted>) -> Index {
+fn reverse_index(converted: Vec<Converted>, annotations: Option<Annotations>) -> Index {
     let docker = converted
-        .first()
-        .is_some_and(|c| c.manifest.media_type == MEDIA_TYPE_DOCKER_MANIFEST);
-    assemble_index(
+        .iter()
+        .all(|c| c.manifest.media_type == MEDIA_TYPE_DOCKER_MANIFEST);
+    let mut index = assemble_index(
         !docker,
         converted
             .into_iter()
@@ -380,19 +382,23 @@ fn reverse_index(converted: Vec<Converted>) -> Index {
                 ..c.manifest
             })
             .collect(),
-    )
+    );
+    index.annotations = annotations;
+    index
 }
 
-async fn fetch_manifest(
-    client: &RegistryClient,
-    source_ref: &ImageReference,
-    entry: &Descriptor,
-) -> Result<Manifest> {
-    let fetched = client
-        .get_manifest(&source_ref.repo, &entry.digest)
-        .await
-        .with_context(|| format!("fetch manifest {}", entry.digest))?;
-    serde_json::from_slice(&fetched.bytes).context("parse source manifest")
+/// Fails if the nydus image `source` is to be replaced by what is made from it: its layers are
+/// built anew, so nothing of the image under the tag would be left to go back to.
+pub(crate) fn refuse_same_tag(source: &ImageReference, target: &str) -> Result<()> {
+    let target =
+        ImageReference::parse(target).with_context(|| format!("parse --target {target}"))?;
+    if is_same_tag(source, &target) {
+        bail!(
+            "--target {target} is the nydus image to convert, which would be lost; choose another \
+             tag"
+        );
+    }
+    Ok(())
 }
 
 fn target_client(request: &ConvertRequest) -> Result<(ImageReference, RegistryClient)> {
@@ -414,21 +420,26 @@ fn target_client(request: &ConvertRequest) -> Result<(ImageReference, RegistryCl
 async fn publish_single(
     request: &ConvertRequest,
     source: &Source<'_>,
-    manifest: &Manifest,
+    manifest: &SourceManifest,
     platform: Option<&str>,
     workspace: &Path,
     retry: &RetryPolicy,
 ) -> Result<()> {
-    let (bytes, media_type, blobs) =
-        convert_manifest(request, source, manifest, platform, workspace).await?;
+    let image = convert_manifest(request, source, manifest, platform, workspace).await?;
     if let Some(archive) = &request.target_archive {
-        oci_archive::export(archive, &bytes, &media_type, &request.target, &blobs)
-            .with_context(|| format!("write --target-archive {}", archive.display()))?;
+        oci_archive::export(
+            archive,
+            &image.manifest,
+            &image.media_type,
+            &request.target,
+            &image.blobs,
+        )
+        .with_context(|| format!("write --target-archive {}", archive.display()))?;
         info!(archive = %archive.display(), "reverse convert complete: wrote OCI archive");
         return Ok(());
     }
     let target = target_client(request)?;
-    push(&target, &bytes, &media_type, &blobs, true, retry).await?;
+    push(&target, &image, true, retry).await?;
     info!(target = %target.0, "reverse convert complete: pushed OCI image");
     Ok(())
 }
@@ -436,13 +447,11 @@ async fn publish_single(
 /// Push blobs then the manifest, at the tag or by digest. Returns the manifest digest.
 async fn push(
     (target_ref, client): &(ImageReference, RegistryClient),
-    manifest: &[u8],
-    media_type: &str,
-    blobs: &[ArchiveBlob],
+    image: &OciImage,
     at_tag: bool,
     retry: &RetryPolicy,
 ) -> Result<String> {
-    for blob in blobs {
+    for blob in &image.blobs {
         retry
             .run("push blob", || {
                 client.push_blob_file(&target_ref.repo, &blob.path)
@@ -450,7 +459,7 @@ async fn push(
             .await
             .with_context(|| format!("push {}", blob.digest))?;
     }
-    let digest = registry_client::types::sha256_digest(manifest);
+    let digest = registry_client::types::sha256_digest(&image.manifest);
     let reference = if at_tag {
         target_ref.manifest_reference()
     } else {
@@ -458,29 +467,81 @@ async fn push(
     };
     retry
         .run("push manifest", || {
-            client.push_manifest(&target_ref.repo, reference, media_type, manifest)
+            client.push_manifest(
+                &target_ref.repo,
+                reference,
+                &image.media_type,
+                &image.manifest,
+            )
         })
         .await
         .with_context(|| format!("push manifest to {target_ref}"))?;
     Ok(digest)
 }
 
-/// Rebuild one nydus manifest as an OCI one. `platform`, when given, must be the
-/// one the image config declares. Returns the manifest bytes, its media type,
-/// and every blob it needs (layers then config), staged on disk.
+/// A manifest to convert.
+struct SourceManifest {
+    bytes: Vec<u8>,
+    /// See [`ImportedImage::beside_nydus`].
+    beside_nydus: bool,
+}
+
+/// An OCI image staged on disk.
+pub(crate) struct OciImage {
+    pub manifest: Vec<u8>,
+    pub media_type: String,
+    /// The layers in order, then the config.
+    pub blobs: Vec<ArchiveBlob>,
+    /// The access pattern the nydus image was optimized with, for `nydus-image optimize`.
+    pub prefetch: Option<PathBuf>,
+}
+
+/// The OCI image the nydus manifest `bytes` was made from, staged in `workspace` for a forward
+/// conversion that reads `client`'s `reference` or else `archive`.
+pub(crate) async fn stage_source(
+    request: &ConvertRequest,
+    registry: Option<(&RegistryClient, &ImageReference)>,
+    archive: Option<ImportedImage>,
+    bytes: &[u8],
+    workspace: &Path,
+) -> Result<OciImage> {
+    let source = match (registry, archive) {
+        (Some((client, reference)), _) => Source::Registry { client, reference },
+        (None, Some(image)) => Source::Archive(Box::new(image)),
+        (None, None) => bail!("no source to read the nydus image from"),
+    };
+    let manifest = SourceManifest {
+        bytes: bytes.to_vec(),
+        beside_nydus: false,
+    };
+    convert_manifest(request, &source, &manifest, None, workspace).await
+}
+
+/// Rebuild one nydus manifest as an OCI one, staged on disk. `platform`, when given, must be
+/// the one the image config declares. The OCI half of a dual image is taken as it is.
 async fn convert_manifest(
     request: &ConvertRequest,
     source: &Source<'_>,
-    manifest: &Manifest,
+    source_manifest: &SourceManifest,
     platform: Option<&str>,
     workspace: &Path,
-) -> Result<(Vec<u8>, String, Vec<ArchiveBlob>)> {
-    let bootstrap_desc = validate_nydus_manifest(manifest)?.clone();
-    refuse_v3(&bootstrap_desc, "nydusify convert --reverse")?;
+) -> Result<OciImage> {
+    let manifest: Manifest =
+        serde_json::from_slice(&source_manifest.bytes).context("parse source manifest")?;
     let blob_dir = workspace.join("blobs");
     let out_dir = workspace.join("layers");
     for dir in [&blob_dir, &out_dir] {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    if source_manifest.beside_nydus && find_bootstrap_layer(&manifest).is_none() {
+        info!("the source holds the original OCI image beside the nydus one; taking it as it is");
+        return stage_original(source, &manifest, &source_manifest.bytes, &blob_dir).await;
+    }
+    let bootstrap_desc = validate_nydus_manifest(&manifest)?.clone();
+    let v3 = is_v3(&bootstrap_desc);
+    // Known before the data is downloaded.
+    if request.driver.oci_ref && v3 {
+        bail!(NO_ORIGINALS);
     }
 
     let config_path = source.blob(&manifest.config, workspace).await?;
@@ -525,47 +586,68 @@ async fn convert_manifest(
 
     let blob_ids = bootstrap_blob_ids(nydus_image, &bootstrap, workspace, cancel)?;
     let mut docker = docker;
-    let (layers, flattened) =
-        if let Some(originals) = original_layers(&data, &blob_ids, docker, cancel)? {
+    let originals = if v3 {
+        None
+    } else {
+        original_layers(&data, &blob_ids, docker, cancel)?
+    };
+    if request.driver.oci_ref && originals.is_none() {
+        bail!(NO_ORIGINALS);
+    }
+    let rebuilt = originals.is_none();
+    let rebuild = |name: String, from: &Path| {
+        let tar = out_dir.join(&name);
+        unpack(nydus_image, from, &blob_dir, &tar, cancel)?;
+        let out = out_dir.join(name + ".gz");
+        gzip_layer(&tar, &out, layer_media_type, cancel)
+    };
+    let per_layer = if let Some(originals) = originals {
+        info!(
+            layers = originals.layers.len(),
+            "nydus image references its original OCI layers; reusing them"
+        );
+        docker = originals.docker;
+        Some(originals.layers)
+    } else {
+        let blobs = if v3 {
+            v3_layer_blobs(&data, &blob_ids, history_layers)?
+        } else {
+            per_layer_blobs(&data, history_layers, |blob| {
+                inline_blob_table(nydus_image, blob, &data, &workspace.join("toc"), cancel)
+            })?
+        };
+        let layers = blobs.map(|blobs| {
             info!(
-                layers = originals.layers.len(),
-                "nydus image references its original OCI layers; reusing them"
-            );
-            docker = originals.docker;
-            (originals.layers, false)
-        } else if let Some(per_layer) = per_layer_blobs(&data, history_layers, |blob| {
-            inline_blob_table(nydus_image, blob, &data, &workspace.join("toc"), cancel)
-        })? {
-            info!(
-                layers = per_layer.len(),
+                layers = blobs.len(),
                 "every layer's data blob carries its layer bootstrap; unpacking per layer"
             );
-            let mut layers = Vec::with_capacity(per_layer.len());
-            for (i, (_, blob)) in per_layer.iter().enumerate() {
-                let tar = out_dir.join(format!("l{i}.tar"));
-                unpack(nydus_image, blob, &blob_dir, &tar, cancel)?;
-                layers.push(gzip_layer(
-                    &tar,
-                    &out_dir.join(format!("l{i}.tar.gz")),
-                    layer_media_type,
-                    cancel,
-                )?);
+            let layers = blobs.iter().enumerate();
+            layers
+                .map(|(i, (_, blob))| rebuild(format!("l{i}.tar"), blob))
+                .collect::<Result<Vec<_>>>()
+        });
+        match layers.transpose() {
+            Err(e) if v3 && format!("{e:#}").contains("merge markers") => {
+                tracing::warn!("{e:#}: flattening into one layer");
+                None
             }
-            (layers, false)
-        } else {
+            layers => layers?,
+        }
+    };
+    let flattened = per_layer.is_none();
+    let layers = match per_layer {
+        Some(layers) => layers,
+        None => {
             info!("unpacking the merged bootstrap into one flattened layer");
-            let tar = out_dir.join("rootfs.tar");
-            unpack(nydus_image, &bootstrap, &blob_dir, &tar, cancel)?;
-            (
-                vec![gzip_layer(
-                    &tar,
-                    &out_dir.join("rootfs.tar.gz"),
-                    layer_media_type,
-                    cancel,
-                )?],
-                true,
-            )
-        };
+            vec![rebuild("rootfs.tar".to_string(), &bootstrap)?]
+        }
+    };
+    if rebuilt {
+        tracing::warn!(
+            "the layers are rebuilt from the nydus image and have new digests: signatures and \
+             attestations of the original image do not cover them"
+        );
+    }
     // A flattened image gets a history of its own.
     if !flattened {
         check_layers_match_history(layers.len(), history_layers)?;
@@ -575,7 +657,10 @@ async fn convert_manifest(
     let config = reverse_image_config(&config_bytes, &diff_ids, flattened)?;
     let config_file = workspace.join("config.json");
     std::fs::write(&config_file, &config).context("stage image config")?;
-    let oci = oci_manifest(docker, &config, &layers);
+    let oci = Manifest {
+        annotations: manifest.annotations.clone(),
+        ..oci_manifest(docker, &config, &layers)
+    };
     let media_type = oci.media_type.clone().unwrap_or_default();
     let bytes = serde_json::to_vec(&oci).context("serialize OCI manifest")?;
 
@@ -592,7 +677,143 @@ async fn convert_manifest(
         size: oci.config.size,
         path: config_file,
     });
-    Ok((bytes, media_type, blobs))
+    let prefetch = match request.mode {
+        ConversionMode::Reverse => None,
+        ConversionMode::Forward => {
+            prefetch_pattern(nydus_image, &bootstrap, &blob_dir, workspace, cancel).unwrap_or_else(
+                |e| {
+                    tracing::warn!("cannot read the prefetch list of the source: {e:#}");
+                    None
+                },
+            )
+        }
+    };
+    Ok(OciImage {
+        manifest: bytes,
+        media_type,
+        blobs,
+        prefetch,
+    })
+}
+
+/// Why `--oci-ref` cannot convert a nydus image, and what to do instead.
+const NO_ORIGINALS: &str = "--oci-ref refers to the original OCI layers, which this nydus image \
+     does not hold; use the original OCI image as --source, or drop --oci-ref to store the data \
+     in new blobs (--fs-version 6)";
+
+/// Stages the image of `manifest` with every blob as it is.
+async fn stage_original(
+    source: &Source<'_>,
+    manifest: &Manifest,
+    bytes: &[u8],
+    dir: &Path,
+) -> Result<OciImage> {
+    let mut blobs = Vec::with_capacity(manifest.layers.len() + 1);
+    for desc in manifest.layers.iter().chain([&manifest.config]) {
+        blobs.push(ArchiveBlob {
+            digest: desc.digest.clone(),
+            size: desc.size,
+            path: source.blob(desc, dir).await?,
+        });
+    }
+    let media_type = manifest.media_type.as_deref();
+    Ok(OciImage {
+        manifest: bytes.to_vec(),
+        media_type: media_type
+            .unwrap_or(registry_client::types::MEDIA_TYPE_OCI_MANIFEST)
+            .to_string(),
+        blobs,
+        prefetch: None,
+    })
+}
+
+/// The data blobs of a v3 image that are its layers, in manifest order, or `None` when the
+/// image is to be flattened. Every layer blob holds the bootstrap of its layer; a prefetch blob
+/// has only copies of data.
+fn v3_layer_blobs<'a>(
+    data: &'a [(Descriptor, PathBuf)],
+    blob_ids: &[String],
+    history_layers: Option<usize>,
+) -> Result<Option<Vec<&'a (Descriptor, PathBuf)>>> {
+    for id in blob_ids {
+        if !data.iter().any(|(desc, _)| blob_hex(&desc.digest) == id) {
+            bail!("the bootstrap names blob {id}, which the manifest does not list");
+        }
+    }
+    let mut layers = Vec::with_capacity(data.len());
+    for blob in data {
+        if BlobFooter::from_blob_path(&blob.1)
+            .with_context(|| format!("read the footer of {}", blob.0.digest))?
+            .bootstrap_size()
+            > 0
+        {
+            layers.push(blob);
+        }
+    }
+    if layers.is_empty() || history_layers.is_some_and(|n| n != layers.len()) {
+        tracing::warn!(
+            layer_blobs = layers.len(),
+            history_layers,
+            "the layer blobs do not match the history of the image: flattening into one layer"
+        );
+        return Ok(None);
+    }
+    Ok(Some(layers))
+}
+
+/// The access pattern a nydus image was optimized with, written for `nydus-image optimize`.
+fn prefetch_pattern(
+    nydus_image: &Path,
+    bootstrap: &Path,
+    blob_dir: &Path,
+    workspace: &Path,
+    cancel: Cancel,
+) -> Result<Option<PathBuf>> {
+    #[derive(serde::Deserialize)]
+    struct Prefetched {
+        /// Every path of the inode.
+        path: Vec<String>,
+        /// Only in the v3 format.
+        ranges: Option<Vec<[u64; 2]>>,
+    }
+    let out = run_nydus_image(
+        nydus_image,
+        &[
+            "inspect".as_ref(),
+            "-D".as_ref(),
+            blob_dir.as_os_str(),
+            "-B".as_ref(),
+            bootstrap.as_os_str(),
+            "-R".as_ref(),
+            "prefetch".as_ref(),
+        ],
+        "inspect",
+        cancel,
+    )?;
+    let files: Vec<Prefetched> =
+        serde_json::from_slice(&out).context("parse the prefetch list nydus-image printed")?;
+    let files: Vec<_> = files
+        .into_iter()
+        .filter_map(|file| {
+            // The root stands for no list at all.
+            let path = file.path.into_iter().next().filter(|path| path != "/")?;
+            Some(serde_json::json!({"path": path, "ranges": file.ranges}))
+        })
+        .collect();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    info!(
+        files = files.len(),
+        "keeping the prefetch list of the source"
+    );
+    let path = workspace.join("prefetch-list.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({"version": "v1", "files": files}))?,
+    )
+    .with_context(|| format!("write {}", path.display()))?;
+    Ok(Some(path))
 }
 
 /// The OCI manifest for `layers` and `config`: Docker schema-2 media types for
@@ -639,21 +860,22 @@ fn check_config_platform(config: &[u8], selector: &str) -> Result<()> {
     Ok(())
 }
 
-/// The forward conversion's history entry for the bootstrap layer.
-fn is_bootstrap_history(h: &History) -> bool {
-    h.created_by.as_deref() == Some(BOOTSTRAP_HISTORY_CREATED_BY)
-        && h.comment.as_deref() == Some(BOOTSTRAP_HISTORY_COMMENT)
+/// The history entries of layers a conversion adds: the bootstrap and the prefetch blob.
+fn is_nydus_history(h: &History) -> bool {
+    let entry = h.created_by.as_deref().zip(h.comment.as_deref());
+    entry == Some((BOOTSTRAP_HISTORY_CREATED_BY, BOOTSTRAP_HISTORY_COMMENT))
+        || entry == Some(OPTIMIZED_HISTORY)
 }
 
 /// How many layers the image config's history names (entries not marked
-/// `empty_layer`, the bootstrap's left out), or `None` if it names none.
+/// `empty_layer`, those of nydus layers left out), or `None` if it names none.
 fn history_layer_count(config: &[u8]) -> Result<Option<usize>> {
     let config: ImageConfig =
         serde_json::from_slice(config).context("parse source image config")?;
     let n = config
         .history
         .iter()
-        .filter(|h| h.empty_layer != Some(true) && !is_bootstrap_history(h))
+        .filter(|h| h.empty_layer != Some(true) && !is_nydus_history(h))
         .count();
     Ok((n > 0).then_some(n))
 }
@@ -1251,7 +1473,7 @@ fn gzip_layer(tar: &Path, out: &Path, media_type: &str, cancel: Cancel) -> Resul
 
 /// The nydus image's config with the OCI layer set in place of the nydus one.
 ///
-/// Drops the history entry the forward conversion appended for the bootstrap.
+/// Drops the history entries the forward conversion appended.
 /// A flattened image has one layer standing for all of the original history, so
 /// every original entry becomes `empty_layer` and one entry is added for the
 /// layer, keeping non-empty history entries and layers one to one.
@@ -1264,7 +1486,7 @@ pub fn reverse_image_config(
         serde_json::from_slice(config).context("parse source image config")?;
     config.rootfs.type_ = "layers".to_string();
     config.rootfs.diff_ids = diff_ids.to_vec();
-    config.history.retain(|h| !is_bootstrap_history(h));
+    config.history.retain(|h| !is_nydus_history(h));
     if flattened {
         for h in &mut config.history {
             h.empty_layer = Some(true);
@@ -1919,26 +2141,28 @@ mod tests {
     }
 
     #[test]
-    fn all_platforms_of_an_index_whose_every_entry_is_marked_nydus() {
+    fn every_platform_of_an_index_is_a_source_the_oci_image_first() {
         let index = |entries: Vec<Descriptor>| Index {
             manifests: entries,
             ..Index::default()
         };
         let want = ["linux/amd64", "linux/arm64"];
         let marked = index(vec![index_entry("amd64", true), index_entry("arm64", true)]);
-        assert_eq!(nydus_platform_selectors(&marked), want);
+        assert_eq!(source_platform_selectors(&marked), want);
         let dual = index(vec![
-            index_entry("amd64", false),
             index_entry("amd64", true),
-            index_entry("arm64", false),
+            index_entry("amd64", false),
             index_entry("arm64", true),
         ]);
-        assert_eq!(nydus_platform_selectors(&dual), want);
+        assert_eq!(source_platform_selectors(&dual), want);
+        let picked = |platform| select_source_platform(&dual, platform).unwrap();
+        assert_eq!(picked("linux/amd64"), &dual.manifests[1]);
+        assert_eq!(picked("linux/arm64"), &dual.manifests[2]);
         let plain = index(vec![
             index_entry("amd64", false),
             index_entry("arm64", false),
         ]);
-        assert_eq!(nydus_platform_selectors(&plain), want);
+        assert_eq!(source_platform_selectors(&plain), want);
     }
 
     #[test]
@@ -1953,7 +2177,10 @@ mod tests {
                 platform: Some(platform.clone()),
             }]
         };
-        let oci = reverse_index(converted(registry_client::types::MEDIA_TYPE_OCI_MANIFEST));
+        let oci = reverse_index(
+            converted(registry_client::types::MEDIA_TYPE_OCI_MANIFEST),
+            None,
+        );
         assert_eq!(
             oci.media_type.as_deref(),
             Some(registry_client::types::MEDIA_TYPE_OCI_INDEX)
@@ -1968,7 +2195,7 @@ mod tests {
             ("linux", "arm", Some("v7"))
         );
         assert_eq!(got.os_features, None);
-        let docker = reverse_index(converted(MEDIA_TYPE_DOCKER_MANIFEST));
+        let docker = reverse_index(converted(MEDIA_TYPE_DOCKER_MANIFEST), None);
         assert_eq!(
             docker.media_type.as_deref(),
             Some(registry_client::types::MEDIA_TYPE_DOCKER_MANIFEST_LIST)
@@ -2099,7 +2326,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dual_manifest_archive_is_read_through_its_nydus_half() {
+    fn a_dual_manifest_archive_is_read_through_its_oci_half() {
         let dir = tempfile::tempdir().unwrap();
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         let mut put = |media_type: &str, bytes: Vec<u8>| {
@@ -2121,16 +2348,16 @@ mod tests {
         let nested = Index {
             schema_version: 2,
             media_type: Some(registry_client::types::MEDIA_TYPE_OCI_INDEX.to_string()),
-            // `--attach-oci-manifest` puts the OCI half first.
+            // The markers tell the halves apart, not their order.
             manifests: vec![
                 Descriptor {
                     platform: platform.clone(),
-                    ..oci.clone()
+                    artifact_type: Some(registry_client::NYDUS_MANIFEST_ARTIFACT_TYPE.to_string()),
+                    ..nydus.clone()
                 },
                 Descriptor {
                     platform,
-                    artifact_type: Some(registry_client::NYDUS_MANIFEST_ARTIFACT_TYPE.to_string()),
-                    ..nydus.clone()
+                    ..oci.clone()
                 },
             ],
             ..Index::default()
@@ -2162,12 +2389,19 @@ mod tests {
             &archive,
             &dir.path().join("a"),
             "linux/amd64",
-            select_nydus_platform,
+            select_source_platform,
+        )
+        .unwrap();
+        assert_eq!(got.descriptor.digest, oci.digest);
+        assert!(got.beside_nydus);
+        let got = oci_archive::import_with(
+            &archive,
+            &dir.path().join("b"),
+            "linux/amd64",
+            crate::engine::oci::select_nydus_platform,
         )
         .unwrap();
         assert_eq!(got.descriptor.digest, nydus.digest);
-        let got = oci_archive::import(&archive, &dir.path().join("b"), "linux/amd64").unwrap();
-        assert_eq!(got.descriptor.digest, oci.digest);
     }
 
     #[test]
@@ -2466,6 +2700,18 @@ mod tests {
     }
 
     async fn convert(nydus_image: &str, work: &Path, from: &Path, to: &Path, extra: &[&str]) {
+        try_convert(nydus_image, work, from, to, extra)
+            .await
+            .unwrap();
+    }
+
+    async fn try_convert(
+        nydus_image: &str,
+        work: &Path,
+        from: &Path,
+        to: &Path,
+        extra: &[&str],
+    ) -> Result<()> {
         let mut argv = vec![
             "nydusify".to_string(),
             "convert".to_string(),
@@ -2488,7 +2734,7 @@ mod tests {
         let Commands::Convert(args) = Cli::parse_from(argv).command else {
             panic!("expected convert")
         };
-        crate::commands::convert::run(*args).await.unwrap();
+        crate::commands::convert::run(*args).await
     }
 
     /// OCI -> nydus -> OCI for each forward mode, comparing the applied trees.
@@ -2537,6 +2783,62 @@ mod tests {
                 assert_eq!(digests(&manifest), digests(&src_manifest));
             } else {
                 assert_eq!(manifest.layers.len(), 1, "standard mode flattens");
+            }
+        }
+    }
+
+    /// Every nydus format as the source of every other, by way of its OCI layers. Those of a v3
+    /// image come back one by one, and `--oci-ref` takes the originals or nothing. The whole
+    /// matrix with devices, xattrs and mounts is `misc/v3-images/convert-matrix.py`. Needs
+    /// NYDUS_IMAGE.
+    #[compio::test]
+    #[cfg_attr(miri, ignore = "Miri does not support timerfd (compio runtime)")]
+    async fn a_nydus_image_converts_to_every_other_format() {
+        let Some(nydus_image) = nydus_image_for_e2e() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let archive = |name: String| dir.path().join(name + ".tar");
+        let oci = archive("oci".to_string());
+        let layers = fixture_layers();
+        write_oci_archive(&oci, &layers);
+        let want = apply(&layers);
+        let formats = [
+            ("v6", &["--fs-version", "6"][..], 1),
+            ("zran", &["--oci-ref"], 2),
+            ("v3", &["--fs-version", "7"], 2),
+        ];
+        for (name, options, _) in formats {
+            convert(
+                &nydus_image,
+                dir.path(),
+                &oci,
+                &archive(name.into()),
+                options,
+            )
+            .await;
+        }
+        let back = archive("back".to_string());
+        for (from, _, from_layers) in formats {
+            for (to, options, to_layers) in formats {
+                let made = archive(format!("{from}-{to}"));
+                let source = archive(from.into());
+                let done = try_convert(&nydus_image, dir.path(), &source, &made, options).await;
+                if to == "zran" && from != "zran" {
+                    let err = format!("{:#}", done.unwrap_err());
+                    assert!(err.contains("use the original OCI image"), "{err}");
+                    assert!(!made.exists());
+                    continue;
+                }
+                done.unwrap();
+                convert(&nydus_image, dir.path(), &made, &back, &["--reverse"]).await;
+                let (manifest, got, config) = read_oci_archive(&back);
+                assert_eq!(apply(&got), want, "{from} to {to}");
+                assert_eq!(manifest.layers.len(), from_layers.min(to_layers));
+                assert_eq!(config["config"]["Cmd"], serde_json::json!(["/bin/tool"]));
+                if from == "zran" && to == "zran" {
+                    assert_eq!(got, layers);
+                }
             }
         }
     }

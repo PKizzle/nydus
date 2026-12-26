@@ -9,7 +9,9 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use registry_client::{Descriptor, FetchedManifest, Index, RegistryClient, RegistryClientOptions};
+use registry_client::{
+    Descriptor, FetchedManifest, ImageReference, Index, RegistryClient, RegistryClientOptions,
+};
 use tracing::debug;
 
 use crate::engine::retry::RetryPolicy;
@@ -31,6 +33,18 @@ pub fn client_options(
             .collect(),
         ..RegistryClientOptions::default()
     }
+}
+
+/// Whether pushing to `target` replaces what the tag in `source` names.
+pub fn is_same_tag(source: &ImageReference, target: &ImageReference) -> bool {
+    let tag = |r: &ImageReference| match (&r.tag, &r.digest) {
+        (None, Some(_)) => None,
+        (tag, _) => Some(tag.clone().unwrap_or_else(|| "latest".to_string())),
+    };
+    source.api_host == target.api_host
+        && source.repo == target.repo
+        && tag(source).is_some()
+        && tag(source) == tag(target)
 }
 
 /// Bare lowercase hex of an OCI digest (strips an `algo:` prefix). This is how
@@ -203,6 +217,48 @@ pub fn select_nydus_platform<'a>(
         Ok(found) => Ok(found),
         Err(_) => select_platform(index, platform_selector),
     }
+}
+
+/// Select the manifest matching `platform_selector` to convert from: the OCI image where the
+/// index has one, for nothing is lost then, else the nydus image.
+pub fn select_source_platform<'a>(
+    index: &'a Index,
+    platform_selector: &str,
+) -> Result<&'a Descriptor> {
+    let is_oci = |d: &Descriptor| !registry_client::is_nydus_entry(d);
+    match select_matching_platform(index, platform_selector, is_oci) {
+        Ok(found) => Ok(found),
+        Err(_) => select_platform(index, platform_selector),
+    }
+}
+
+/// Every platform of an index an image can be converted from, as [`select_source_platform`]
+/// picks them: those of its OCI images, then those there is only a nydus image for.
+pub fn source_platform_selectors(index: &Index) -> Vec<String> {
+    let mut selectors = all_platform_selectors(index);
+    // Unmarked, so that `all_platform_selectors` does not filter them out as the nydus half.
+    let nydus = Index {
+        manifests: index
+            .manifests
+            .iter()
+            .filter(|d| registry_client::is_nydus_entry(d))
+            .map(|d| Descriptor {
+                artifact_type: None,
+                platform: d.platform.clone().map(|p| registry_client::Platform {
+                    os_features: None,
+                    ..p
+                }),
+                ..d.clone()
+            })
+            .collect(),
+        ..index.clone()
+    };
+    selectors.extend(
+        all_platform_selectors(&nydus).into_iter().filter(|s| {
+            select_source_platform(index, s).is_ok_and(registry_client::is_nydus_entry)
+        }),
+    );
+    selectors
 }
 
 fn select_matching_platform<'a>(
@@ -407,6 +463,20 @@ pub(crate) mod tests {
             None,
             br#"{"config":{"digest":"sha256:c"},"layers":[]}"#
         ));
+    }
+
+    #[test]
+    fn a_tag_is_the_same_however_it_is_written() {
+        let same = |a: &str, b: &str| {
+            let parse = |r: &str| ImageReference::parse(r).unwrap();
+            is_same_tag(&parse(a), &parse(b))
+        };
+        let digest = format!("app@sha256:{}", "a".repeat(64));
+        assert!(same("app", "docker.io/library/app:latest"));
+        assert!(same("localhost:5000/app:v1", "localhost:5000/app:v1"));
+        assert!(!same("localhost:5000/app:v1", "localhost:5000/app:v2"));
+        assert!(!same("localhost:5000/app:v1", "localhost:5001/app:v1"));
+        assert!(!same(&digest, "app"));
     }
 
     fn platform_desc(os: &str, arch: &str, variant: Option<&str>, digest: &str) -> Descriptor {

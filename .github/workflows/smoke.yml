@@ -894,7 +894,7 @@ jobs:
   v3-images:
     runs-on: ${{ vars.RUNNER_OS || 'ubuntu-latest' }}
     needs: [contrib-build, nydus-build]
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
     - name: Checkout
       uses: actions/checkout@v6
@@ -913,6 +913,15 @@ jobs:
         chmod +x target/release/nydus-image target/release/nydusify
         sudo modprobe erofs && sudo modprobe loop
         sudo python3 misc/v3-images/test.py
+    - name: Convert between all formats
+      run: |
+        # Only a Nydus v2 release still builds RAFS v5 images.
+        version=$(GITHUB_TOKEN="${{ secrets.GITHUB_TOKEN }}" bash misc/upstream-stable-v2.sh)
+        archive="nydus-static-${version}-linux-amd64.tgz"
+        curl -sSfLO "https://github.com/dragonflyoss/nydus/releases/download/${version}/${archive}"
+        tar xzf "${archive}"
+        chmod +x target/release/nydusd
+        sudo NYDUS_IMAGE_V2=nydus-static/nydus-image python3 misc/v3-images/convert-matrix.py
 
   # The ignored containerd gRPC tests: the content/images client across a containerd restart,
   # and the layer backfill through the Transfer service against a registry with basic auth.

@@ -222,3 +222,43 @@ pub(crate) fn optimize(
     info!("successfully optimized v3 image: \n{output}");
     OutputSerializer::dump(matches, output, build_info, "", v3::FS_VERSION)
 }
+
+pub(crate) fn unpack(
+    matches: &ArgMatches,
+    path: &Path,
+    output: &Path,
+    max_output: Option<u64>,
+) -> Result<()> {
+    let reason = "its data blobs are read from --blob-dir";
+    refuse(
+        matches,
+        &[
+            ("blob", None, reason),
+            ("backend-type", None, reason),
+            ("backend-config", None, reason),
+            ("backend-config-file", None, reason),
+        ],
+    )?;
+    let blob_dir = matches.get_one::<String>("blob-dir").map(Path::new);
+    v3::unpack(path, blob_dir, output, max_output)
+        .with_context(|| format!("failed to unpack {}", path.display()))
+}
+
+/// Answers the `prefetch` request, the only one there is for the v3 format.
+pub(crate) fn inspect(matches: &ArgMatches, bootstrap: &Path) -> Result<()> {
+    let request = matches.get_one::<String>("request").map(String::as_str);
+    ensure!(
+        request == Some("prefetch"),
+        "{} is an image in the v3 format, for which `inspect` only supports `--request prefetch`",
+        bootstrap.display()
+    );
+    let blob_dir = matches
+        .get_one::<String>("blob-dir")
+        .context("--blob-dir must be specified")?;
+    let files: Vec<_> = v3::prefetch_list(bootstrap, Path::new(blob_dir))
+        .context("failed to read the prefetch list")?
+        .into_iter()
+        .map(|(path, ranges)| serde_json::json!({"path": [path], "ranges": ranges}))
+        .collect();
+    serde_json::to_writer(std::io::stdout(), &files).context("write the prefetch list")
+}

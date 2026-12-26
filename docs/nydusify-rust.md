@@ -180,7 +180,59 @@ other image.
 A v3 image has a tag of its own. Nothing in an index tells it from an ordinary OCI image, so
 `--attach-oci-manifest` is refused with `--fs-version 7`, and refuses to add a RAFS image to a tag
 that holds a v3 one. `--oci-ref` and `--with-referrer` do not apply to the format.
-`convert --reverse`, `commit` and `chunkdict generate` take RAFS images only.
+`commit` and `chunkdict generate` take RAFS images only.
+
+## Converting between formats
+
+`convert` takes an OCI image or a nydus image of any format as `--source`. A nydus image is turned
+back into OCI layers first, in `--work-dir`, and converted from those; nothing is pushed but the
+result.
+
+```shell
+nydusify convert \
+  --source myregistry/repo:tag-nydus \
+  --target myregistry/repo:tag-v3 \
+  --fs-version 7
+```
+
+| source | to OCI: `--reverse` | to RAFS v6: `--fs-version 6` (default) | to zran: `--oci-ref` | to v3: `--fs-version 7` |
+|---|---|---|---|---|
+| OCI | refused, it is one | all files | all files, refers to the original layers | all files |
+| zran, or a dual image (`--attach-oci-manifest`) | the **original** layers, byte-identical | as from OCI | as from OCI | as from OCI |
+| v3 | all layers with their whiteouts, **new digests** | all files, merged from those layers | refused | all files, layer by layer |
+| RAFS v5 or v6 | all files in **one** layer, new digests | all files in one layer | refused | all files in one layer |
+| RAFS v6 whose blobs carry a layer bootstrap (Go nydusify) | all layers with their whiteouts, new digests | all files, merged from those layers | refused | all files, layer by layer |
+
+"All files" means content, mode, owner, xattrs, times, hard links, symlinks, device files and
+FIFOs. What a conversion does not keep:
+
+- **Layers and signatures.** Without the original layers, the OCI layers are built anew. They get
+  other digests, so signatures and attestations of the original image do not cover the result, and
+  digest pins do not find it. A log line says so, and another when layers are flattened into one.
+- **Fractions of a second** in file times, in RAFS and zran images. The v3 format keeps them.
+- **`trusted.*` xattrs**, in v3 images.
+- **Annotations of the manifest**, in RAFS and zran images. `--reverse` and `--fs-version 7` carry
+  those the source has.
+- **The prefetch list** of an optimized RAFS image, which does not record it; pass
+  `--prefetch-pattern-file` again. That of a v3 image, and the prefetch table of a RAFS image, are
+  used for the new image unless a `--prefetch-*` option names another. The list of a v3 image is as
+  coarse as its chunk groups: it names all files with data in a group that was prefetched. A zran
+  image has no prefetch list.
+
+`--oci-ref` refers to the original layers, so a source without them is refused before anything is
+built: use the original OCI image as the source, or drop `--oci-ref`. `--attach-oci-manifest` and
+`--with-referrer` need the OCI image as well and are refused for a source without it. RAFS v5 is
+only read; `--fs-version 5` takes the `nydus-image` of a Nydus v2 release (`--nydus-image`).
+
+The image config, its history and the platform stay as they are, but for the diff ids and the
+history entries of the layers. With `--all-platforms`, a platform of an index is converted from its
+OCI image if there is one, else from its nydus image.
+
+A nydus image is never replaced by what is made from it: a `--target` naming the same tag is
+refused, with `--reverse` too. An OCI image can be converted onto its own tag, with a warning that
+the tag then names only the nydus image; `--attach-oci-manifest` keeps both.
+
+The work directory needs room for the source, its uncompressed files and the result.
 
 ## `nydusify optimize`
 
@@ -306,7 +358,8 @@ Useful flags (see `--help` for the full list; `nydusify/src/cli.rs` is the sourc
 
 - `--target-suffix <suffix>` — derive `--target` from `--source` by appending a suffix, instead of
   specifying `--target` explicitly (mutually exclusive with `--target`).
-- `--fs-version {5,6,7}` (default `6`; `7` is the [v3 format](#images-in-the-v3-format)),
+- `--fs-version {5,6,7}` (default `6`; `7` is the [v3 format](#images-in-the-v3-format), and `5`
+  takes a `nydus-image` of Nydus v2),
   `--compressor` (default `zstd`), `--fs-chunk-size` / `--chunk-size` (default `0x100000`).
 - `--prefetch-dir` / `--prefetch-patterns` (read patterns from stdin) / `--prefetch-pattern-file`
   — honored via `nydus-image optimize --prefetch-files`, which packs the listed files into a data
@@ -334,9 +387,10 @@ Useful flags (see `--help` for the full list; `nydusify/src/cli.rs` is the sourc
 - `--push-retry-count` (default `3`) / `--push-retry-delay` (default `5s`).
 - `--platform <os/arch[/variant]>` — a single selector, or a comma-separated list to convert
   several architectures of a multi-arch source. `--all-platforms` converts every
-  Linux image in the source index. It skips entries that are not convertible images: other
-  operating systems (Windows images carry foreign layers), entries with an `artifactType`
-  (other than a nydus manifest, which is skipped too), and buildkit attestations (annotated
+  Linux platform in the source index, from its OCI image where there is one, else from its nydus
+  image. It skips entries that are not convertible images: other
+  operating systems (Windows images carry foreign layers), entries with an `artifactType` other than
+  a nydus manifest, and buildkit attestations (annotated
   `vnd.docker.reference.type: attestation-manifest`, platform `unknown/unknown`). Platform
   selection never picks an artifact or attestation entry. Converting more than one platform requires
   `--merge-platform`, which publishes the per-platform manifests (by digest) under one pushed
@@ -378,14 +432,17 @@ without the cap. A termination signal stops the unpack (its `nydus-image` child 
 gzip and hashing passes, and the `--source-archive`/`--target-archive` import and export within a
 fraction of a second, and the temporary work directory is removed. The image config keeps
 everything the runtime reads (env, entrypoint, platform); `rootfs.diff_ids` is replaced and the
-history entry the forward conversion added for the bootstrap is dropped.
+history entries the forward conversion added for the bootstrap and a prefetch blob are dropped.
+Annotations of the manifest and the index are kept.
 
 How the layers come back depends on what the nydus image still carries, tried in this order:
 
 | the nydus image | result |
 |---|---|
+| the tag or archive holds the OCI image, too (`--attach-oci-manifest` or the Go `--merge-platform`) | that image, **byte-identical**, manifest and config included |
 | `--oci-ref` (zran): this tool's carries the source image's own layers in its manifest; the Go nydusify's names each one in a `nydus-ref` annotation | those layers, **byte-identical**, with their original digests and encoding (gzip, zstd or plain tar); nothing is unpacked |
 | every layer's data blob carries its own layer bootstrap (a RAFS blob TOC: `--blob-inline-meta --features blob-toc`, what the Go nydusify and nydus-snapshotter's `pkg/converter` write for RAFS v6 tar layers) | **one OCI layer per nydus layer**, whiteouts included: a layer bootstrap still records the layer's `.wh.*` entries |
+| a [v3 image](#images-in-the-v3-format), whose layer blobs all carry their bootstrap | **one OCI layer per nydus layer**, whiteouts included |
 | anything else (this tool's standard-mode output) | **one flattened layer** unpacked from the merged bootstrap, with a warning saying why |
 
 The last case flattens because there is nothing else to work from: a standard-mode image publishes
@@ -425,15 +482,19 @@ more means blobs that are neither, and the image is refused. So is an image whos
 partly with and partly without a blob TOC. In every mode except flattening, the conversion fails
 if the rebuilt layers and the history's non-empty entries do not line up one to one.
 
+The layers of a v3 image are the blobs with a bootstrap; a prefetch blob has none. All data is
+checked against the digests of the image as it is unpacked. The merged bootstrap is flattened, with
+a warning, if the layer blobs do not line up with the history, or if they carry merge markers of
+upstream's `nydus` tool.
+
 A `--target-archive` is written to a temporary file beside it and moved into place only when
 complete, so a failed or interrupted conversion leaves any previous archive as it was.
 
 Flags behave as in a forward conversion where they apply: `--platform`, `--all-platforms`, the
 `--source-*`/`--target-*` registry flags, `--source-archive`/`--target-archive`, `--work-dir`,
-`--nydus-image`, `--push-retry-*`. A dual-manifest tag (`--attach-oci-manifest` or the Go
-`--merge-platform`) and a dual-manifest `--source-archive` are read through their nydus half, and
-`--all-platforms` lists the nydus entries of an index that marks any. A single-manifest source has
-one platform: a `--platform` naming another is an error. Manifest and config media types follow
+`--nydus-image`, `--push-retry-*`. `--all-platforms` lists every platform of the index, whether it
+has an OCI image or only a nydus one. A `--target` that names the source tag is refused. A
+single-manifest source has one platform: a `--platform` naming another is an error. Manifest and config media types follow
 the source (Docker schema 2 stays Docker unless `--oci` is passed). Options that shape a nydus
 image are refused: `--oci-ref`, `--with-referrer`, `--attach-oci-manifest`, `--prefetch-*`,
 `--append-in-bootstrap`, `--merge-platform`, `--chunk-dict`, `--build-cache*`,
