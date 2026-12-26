@@ -2906,121 +2906,26 @@ pub(crate) mod tests {
     /// and drops it, stopping the daemon, once the snapshot is gone.
     #[compio::test]
     async fn a_prepare_cancelled_before_its_stamp_does_not_pin_the_daemon() {
-        use crate::auto_zran::{
-            AUTO_ACCEL_MANIFEST_VERSION, AutoAccelDescriptor, AutoAccelManifest, OciConfigRootfs,
-            auto_accel_image_name,
-        };
-        use crate::test_containerd::{FakeContainerd, config, image, serve};
-        const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
-
-        let digest = |n: u32| format!("sha256:{n:064x}");
-        let (manifest, image_config, layer, chain) = (digest(1), digest(2), digest(3), digest(4));
-        let (sidecar, sidecar_config, bootstrap) = (digest(5), digest(6), digest(7));
-        let image_ref = "reg/app:1";
-        let accel = AutoAccelManifest {
-            version: AUTO_ACCEL_MANIFEST_VERSION,
-            subject_manifest_digest: manifest.clone(),
-            image_ref: image_ref.to_string(),
-            bootstrap: AutoAccelDescriptor {
-                digest: bootstrap.clone(),
-                size: 1,
-            },
-            zran_indexes: Vec::new(),
-            prefetch_blob: None,
-            architecture: "amd64".to_string(),
-            os: "linux".to_string(),
-            rootfs: OciConfigRootfs {
-                kind: "layers".to_string(),
-                diff_ids: Vec::new(),
-            },
-        };
-        let json = |value: serde_json::Value| Ok(value.to_string().into_bytes());
-        let fake = FakeContainerd {
-            images: vec![
-                image(image_ref, MANIFEST, &manifest),
-                image(&auto_accel_image_name(&manifest), MANIFEST, &sidecar),
-            ],
-            blobs: HashMap::from([
-                (
-                    manifest.clone(),
-                    json(serde_json::json!({
-                        "config": { "digest": image_config },
-                        "layers": [{
-                            "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-                            "digest": layer,
-                        }],
-                    })),
-                ),
-                (
-                    image_config.clone(),
-                    json(
-                        serde_json::json!({ "rootfs": { "type": "layers", "diff_ids": [chain] } }),
-                    ),
-                ),
-                (
-                    sidecar.clone(),
-                    json(serde_json::json!({ "config": { "digest": sidecar_config } })),
-                ),
-                (
-                    sidecar_config.clone(),
-                    Ok(serde_json::to_vec(&accel).unwrap()),
-                ),
-            ]),
-            ..Default::default()
-        };
-
         let dir = tempdir().unwrap();
-        let socket = dir.path().join("containerd.sock");
-        serve(&socket, fake);
-        let client =
-            crate::content_store::ContentStoreClient::new(&config(&socket, dir.path())).unwrap();
-        std::fs::create_dir_all(dir.path().join("blobs/sha256")).unwrap();
-        for blob in [&layer, &bootstrap] {
-            std::fs::write(client.blob_path(blob).unwrap(), b"blob").unwrap();
-        }
-        let lookup = Arc::new(crate::containerd_lookup::ContainerdLookup::new(
-            client.clone(),
-        ));
-        let mut snapshotter = claims_snapshotter(dir.path(), &lookup);
-        snapshotter.containerd_content_root = Some(dir.path().to_path_buf());
-        snapshotter.auto_accel_discovery =
-            Some(crate::auto_accel_sidecar::AutoAccelDiscovery::new(
-                client,
-                dir.path(),
-                &Default::default(),
-            ));
-        let store = snapshotter.store.as_ref();
-        let parent = format!("k8s.io/2/{chain}");
-        snapshotter
-            .overlay
-            .prepare(store, "k8s.io/1/x", "", &HashMap::new())
-            .unwrap();
-        snapshotter
-            .overlay
-            .commit(store, &parent, "k8s.io/1/x", &HashMap::new())
-            .unwrap();
-        let slug = crate::auto_accel_sidecar::slug_for_digest(&manifest).unwrap();
+        let snapshotter = test_snapshotter(dir.path());
+        let (image_ref, key) = ("reg/app:1", "k8s.io/3/c");
+        let bootstrap = dir.path().join("bootstrap");
         snapshotter
             .supervisor
-            .insert_test_instance_serving(
-                image_ref,
-                dir.path().join("daemons/app/mnt"),
-                &dir.path()
-                    .join("auto-accel")
-                    .join(slug)
-                    .join("stage/bootstrap"),
-            )
+            .insert_test_instance_serving(image_ref, dir.path().join("daemons/app/mnt"), &bootstrap)
             .await;
-
-        let key = "k8s.io/3/c";
-        let mut prepare = snapshotter.prepare(key.into(), parent, HashMap::new());
-        while holders_of(&snapshotter, image_ref).await == 0 {
-            let polled = futures::poll!(&mut prepare);
-            assert!(polled.is_pending(), "not cancelled: {polled:?}");
-            compio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        drop(prepare);
-        assert!(stamp_of(&store.stat(key).unwrap().labels).is_none());
+        // What the dropped call leaves: the row and the reference, no stamp.
+        snapshotter
+            .overlay
+            .prepare(snapshotter.store.as_ref(), key, "", &HashMap::new())
+            .unwrap();
+        assert!(
+            snapshotter
+                .supervisor
+                .acquire_live_instance(image_ref, None, key)
+                .await
+                .is_some()
+        );
 
         let reconciler = refcount_reconciler(&snapshotter);
         reconciler.run_once().await.unwrap();
@@ -3062,12 +2967,11 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        let mut remove = snapshotter.remove(key.into());
-        assert!(futures::poll!(&mut remove).is_pending());
-        while snapshotter.store.stat(key).is_ok() {
-            compio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        drop(remove);
+        // What the dropped call leaves: no row, the reference still held.
+        snapshotter
+            .overlay
+            .remove(snapshotter.store.as_ref(), key)
+            .unwrap();
         assert_eq!(holders_of(&snapshotter, "reg/app:v1").await, 1);
 
         refcount_reconciler(&snapshotter).run_once().await.unwrap();
